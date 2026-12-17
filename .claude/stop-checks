@@ -1,0 +1,14 @@
+# Checks that must pass before Claude can end a turn: one shell command per line, run
+# from the repo root by .claude/hooks/stop-check.sh. Lines starting with # are ignored,
+# and while every line is a comment the hook does nothing.
+#
+# Keep them fast, since they run whenever the working tree changed since they last
+# passed, and local: they run on this machine outside guard-bash.sh. Claude cannot edit
+# this file (protect-files.sh blocks it). STOP_CHECKS=off in the env of
+# .claude/settings.local.json pauses the hook for one machine.
+#
+# Examples. Replace with this repo's commands from the CLAUDE.md Commands table.
+# npm run typecheck
+# npm run lint
+# npm run test -- --changed
+# zizmor .github/workflows docs/ci

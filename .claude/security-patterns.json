@@ -1,0 +1,47 @@
+{
+  "patterns": [
+    {
+      "rule_name": "hardcoded_key_prefix",
+      "substrings": ["sk_live_", "AKIA", "ghp_", "xoxb-", "-----BEGIN PRIVATE KEY-----"],
+      "reminder": "This looks like a real credential. Load it from the environment or the secret manager; never inline it."
+    },
+    {
+      "rule_name": "dangerous_eval",
+      "regex": "(eval\\(|new Function\\(|child_process\\.exec\\(|os\\.system\\()",
+      "reminder": "Dynamic code execution. Use a parameterized alternative, or justify in a comment why this input can never be attacker-controlled."
+    },
+    {
+      "rule_name": "unsafe_dom",
+      "regex": "(dangerouslySetInnerHTML|\\.innerHTML\\s*=|document\\.write\\()",
+      "reminder": "DOM injection sink. Sanitize with the project's sanitizer or render as text."
+    },
+    {
+      "rule_name": "unsafe_deserialization",
+      "regex": "(pickle\\.loads?\\(|Marshal\\.load\\()",
+      "reminder": "Unsafe deserialization. Use a safe loader."
+    },
+    {
+      "rule_name": "logged_secret",
+      "regex": "(console\\.log|logger?\\.(info|debug|warn|error))\\([^)]*\\b(token|password|secret|apiKey|api_key)\\b",
+      "reminder": "Possible credential in a log statement. Redact before logging."
+    },
+    {
+      "rule_name": "ci_workflow_edit",
+      "regex": ".",
+      "paths": ["**/.github/workflows/**"],
+      "reminder": "CI workflow change. Confirm this does not add permissions, secrets access, or a new third-party action."
+    },
+    {
+      "rule_name": "unpinned_action",
+      "regex": "uses:\\s*[\"']?[A-Za-z0-9_.-]+/[A-Za-z0-9_./-]+@(v?[0-9][^\\s\"'#]*|main|master|latest)\\b",
+      "paths": ["**/.github/workflows/**", "**/.github/actions/**", "**/docs/ci/**"],
+      "reminder": "Action referenced by a tag or branch, which its owner can move. Pin it to the full 40-character commit SHA from the action's own repository, with the version in a trailing comment."
+    },
+    {
+      "rule_name": "dependency_cooldown_changed",
+      "regex": "min-release-age|minimumReleaseAge|npmMinimalAgeGate|exclude-newer|default-days",
+      "paths": ["**/.npmrc", "**/pnpm-workspace.yaml", "**/.yarnrc.yml", "**/bunfig.toml", "**/uv.toml", "**/pyproject.toml", "**/.github/dependabot.yml"],
+      "reminder": "This touches the dependency cooldown. Lowering or removing it needs a stated reason; Dependabot security updates already bypass it."
+    }
+  ]
+}
