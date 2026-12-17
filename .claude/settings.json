@@ -1,0 +1,174 @@
+{
+  "$schema": "https://json.schemastore.org/claude-code-settings.json",
+
+  "sandbox": {
+    "enabled": false
+  },
+
+  "permissions": {
+    "disableBypassPermissionsMode": "disable",
+    "blockReadsOutsideWorkingDirectories": true,
+    "blockWritesOutsideWorkingDirectories": true,
+
+    "deny": [
+      "Edit(~/.claude/**)",
+      "Read(~/.claude/.credentials.json)",
+      "Edit(//etc/claude-code/**)",
+      "Read(~/.ssh/**)",
+      "Edit(~/.ssh/**)",
+      "Read(~/.agent-env)",
+      "Read(~/.aws/**)",
+      "Read(~/.config/gh/**)",
+      "Read(.env)",
+      "Read(.env.local)",
+      "Read(.env.*.local)",
+      "Read(.env.production)",
+      "Read(.env.staging)",
+      "Read(secrets/**)",
+      "Read(*.pem)",
+      "Read(*.key)",
+      "Read(*.p12)",
+      "Read(id_rsa)",
+      "Read(id_ed25519)",
+      "Edit(//etc/**)",
+      "Edit(~/.bashrc)",
+      "Edit(~/.bash_profile)",
+      "Edit(~/.bash_login)",
+      "Edit(~/.profile)",
+      "Edit(~/.zshrc)",
+      "Edit(~/.zprofile)",
+      "Edit(~/.zshenv)",
+      "Edit(~/.gitconfig)",
+      "Edit(~/.local/bin/**)",
+      "Edit(~/bin/**)",
+      "Edit(~/.nvm/**)",
+      "Bash(sudo *)",
+      "Bash(su *)",
+      "Edit(//**/.git/hooks/**)",
+      "Edit(//**/.git/config)",
+      "Edit(//**/.claude/settings.json)",
+      "Edit(//**/.claude/settings.local.json)",
+      "Edit(//**/.claude/hooks/**)",
+      "Edit(//**/.claude/stop-checks)",
+      "Edit(//**/.claude/scaffold-manifest)",
+      "Edit(//**/.github/workflows/**)",
+      "Edit(//**/CODEOWNERS)",
+      "Edit(//**/.gitleaksignore)",
+      "Edit(//**/.gitleaks.toml)",
+      "Edit(//**/.npmrc)",
+      "Edit(//**/.yarnrc.yml)",
+      "Edit(//**/bunfig.toml)",
+      "Edit(//**/uv.toml)",
+      "Edit(//**/pip.conf)",
+      "Edit(//**/.mcp.json)",
+      "Bash(chmod 777 *)"
+    ],
+
+    "allow": [
+      "Bash(git status)",
+      "Bash(git diff *)",
+      "Bash(git log *)",
+      "Bash(git add *)",
+      "Bash(git commit *)",
+      "Bash(npm run test *)",
+      "Bash(npm run lint *)",
+      "Bash(npm run typecheck *)",
+      "Bash(pytest *)"
+    ],
+
+    "ask": [
+      "Bash(git push *)",
+      "Bash(npm publish *)",
+      "Bash(docker *)",
+      "Bash(gh pr merge *)",
+      "Bash(gh release *)",
+      "Bash(gh repo delete *)",
+      "Bash(curl *)",
+      "Bash(wget *)",
+      "Bash(git config *)",
+      "Bash(git -c *)",
+      "Bash(claude *)",
+      "Bash(npm install -g *)",
+      "Bash(npm install --global *)",
+      "Bash(npm i -g *)",
+      "Bash(npm i --global *)",
+      "Edit(//**/CLAUDE.md)",
+      "Edit(//**/CLAUDE.local.md)",
+      "Edit(//**/AGENTS.md)",
+      "Edit(//**/.claude/skills/**)",
+      "Edit(//**/.claude/agents/**)",
+      "Edit(//**/.claude/rules/**)",
+      "Edit(//**/.claude/commands/**)"
+    ]
+  },
+
+  "env": {
+    "SECURITY_REVIEW_MODEL": "claude-opus-5-5",
+    "SG_AGENTIC_MODEL": "claude-opus-5-5"
+  },
+
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "Edit|Write|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/bin/bash",
+            "args": ["${CLAUDE_PROJECT_DIR}/.claude/hooks/protect-files.sh"],
+            "timeout": 15,
+            "onFailure": "block"
+          }
+        ]
+      },
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/bin/bash",
+            "args": ["${CLAUDE_PROJECT_DIR}/.claude/hooks/guard-bash.sh"],
+            "timeout": 15,
+            "onFailure": "block"
+          },
+          {
+            "type": "command",
+            "command": "/bin/bash",
+            "args": ["${CLAUDE_PROJECT_DIR}/.claude/hooks/scan-secrets.sh"],
+            "timeout": 60,
+            "onFailure": "block"
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Edit|Write",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/bin/bash",
+            "args": ["${CLAUDE_PROJECT_DIR}/.claude/hooks/format.sh"],
+            "timeout": 60
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "/bin/bash",
+            "args": ["${CLAUDE_PROJECT_DIR}/.claude/hooks/stop-check.sh"],
+            "timeout": 600
+          }
+        ]
+      }
+    ]
+  },
+
+  "enabledPlugins": {
+    "security-guidance@claude-plugins-official": true
+  }
+}

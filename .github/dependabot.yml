@@ -1,0 +1,24 @@
+# Written by init-claude-repo.sh. Dependabot proposes version updates as pull requests,
+# which go through review like any other change.
+#
+# cooldown: a release is only proposed once it has been public this many days, so a
+# compromised release is usually caught and pulled first. Security updates are not
+# delayed. Use the same 7 days as the package manager's own cooldown
+# (.claude/rules/dependencies.md).
+version: 2
+updates:
+  # Keeps the full-length commit SHAs in .github/workflows current.
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
+
+  # Add one entry per package ecosystem this repo uses, for example:
+  # - package-ecosystem: "npm"    # or "pip", "uv", "gomod", "cargo", "bundler", ...
+  #   directory: "/"
+  #   schedule:
+  #     interval: "weekly"
+  #   cooldown:
+  #     default-days: 7

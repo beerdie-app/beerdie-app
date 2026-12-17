@@ -1,0 +1,34 @@
+# Agent configuration is code. It steers every Claude Code session and, through hooks
+# and settings, runs commands on every machine that opens this repository, so changes
+# need review from its owners. Written by init-claude-repo.sh.
+#
+# Takes effect once the default branch's ruleset requires review from Code Owners.
+# Owners need write access, or GitHub ignores their entry. The last matching pattern
+# wins, so keep this block at the end of the file.
+
+# Instructions and settings that coding agents load, and files that run code when a
+# container or shell opens the repository (.devcontainer/, .envrc)
+CLAUDE.md                          @cypherbean-io
+AGENTS.md                          @cypherbean-io
+.claude/                           @cypherbean-io
+.mcp.json                          @cypherbean-io
+.worktreeinclude                   @cypherbean-io
+.github/copilot-instructions.md    @cypherbean-io
+.cursor/                           @cypherbean-io
+.vscode/                           @cypherbean-io
+.devcontainer/                     @cypherbean-io
+.envrc                             @cypherbean-io
+
+# Secret scanning: an ignore entry or a rule change can switch the commit scan off
+.gitleaksignore                    @cypherbean-io
+.gitleaks.toml                     @cypherbean-io
+
+# Package manager settings, including the dependency cooldown
+.npmrc                             @cypherbean-io
+.yarnrc.yml                        @cypherbean-io
+bunfig.toml                        @cypherbean-io
+uv.toml                            @cypherbean-io
+pnpm-workspace.yaml                @cypherbean-io
+
+# CI, Dependabot, review templates, and this file
+/.github/                          @cypherbean-io
