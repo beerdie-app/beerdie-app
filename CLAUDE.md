@@ -14,15 +14,16 @@ four players must confirm the game.
 
 | Task | Command |
 | --- | --- |
-| Install | `TODO` |
-| Dev server | `TODO` |
-| Test (all) | `TODO` |
-| Test (single file) | `TODO` |
-| Lint | `TODO` |
-| Typecheck | `TODO` |
-| Build | `TODO` |
+| Install | `npm ci` |
+| Dev server | `npm run dev` (wrangler dev, http://localhost:8787) |
+| Test (all) | `npm test` |
+| Test (single file) | `npm run test -- test/health.test.ts` |
+| Lint | `npm run lint` (Biome lint + format check; `npm run format` fixes) |
+| Typecheck | `npm run typecheck` (regenerates `worker-configuration.d.ts`, then `tsc --noEmit`) |
+| Build | `npm run build` (`wrangler deploy --dry-run --outdir dist`; no account needed) |
 
-Prefer running a single test file over the whole suite while iterating.
+Prefer running a single test file over the whole suite while iterating. Toolchain:
+Node 26 with its bundled npm 11. Tests run inside workerd via `@cloudflare/vitest-plugin`.
 
 ## Decisions and invariants
 
@@ -30,14 +31,31 @@ Prefer running a single test file over the whole suite while iterating.
      invariants that must hold, and places where the code misleads. Not a directory
      listing or an architecture tour: Claude reads the tree itself. -->
 
-- TODO: the one or two invariants that must never be violated
-- TODO: decisions with their reason (e.g. which error helper, why not library X)
+`SPEC.md` is the source of truth for v1; build it slice by slice (§7).
+
+- **Invariant:** a game counts toward standings and stats only once all four players
+  have confirmed its *current* revision. No admin force-confirm; a confirmed game is
+  never edited, only voided and re-entered.
+- **Invariant:** one bundle runs on Cloudflare Workers and in standalone workerd
+  (Docker). No `nodejs_compat`, no bindings standalone workerd lacks (D1, KV, Static
+  Assets). `compatibility_date` in `wrangler.jsonc` and `docker/config.capnp` must match.
+- The Worker entry (`src/index.ts`) stays thin (free plan: 10 ms CPU per invocation);
+  from S1 on, all logic runs in the League Durable Object.
+- Runtime dependency is `hono` only. WebAuthn and CBOR are hand-written
+  (`@simplewebauthn/server` pulls 10 transitive packages). Biome, not ESLint + Prettier.
+- Tests use `@cloudflare/vitest-plugin`, not `@cloudflare/vitest-pool-workers`: the
+  latter is deprecated and pins vulnerable dependencies (swapped at kickoff, 2026-12-17).
 - TODO: misleading code: a pattern that is everywhere but must not be copied
 
 ## Conventions
 
-- TODO: naming, error handling, module style — only where it differs from the
-  language default.
+- All timestamps are integer ms from the DO's injected clock (`now()`), never
+  `Date.now()` in logic, so tests control time. Nothing else is mocked in tests.
+- HTML is Hono JSX only: no `dangerouslySetInnerHTML`, no raw HTML, no inline script.
+- Every route declares an access level (`public`/`member`/`participant`/`submitter`/
+  `admin`); participant, submitter and admin checks also live in the service layer.
+- Logs carry the route pattern, never bodies, headers, query strings, tokens or display
+  names.
 
 ## Workflow
 
@@ -62,4 +80,12 @@ Prefer running a single test file over the whole suite while iterating.
 <!-- Append here whenever a correction has to be given twice. Over time this becomes
      the highest-signal part of the file. -->
 
-- TODO
+- `worker-configuration.d.ts` is generated and gitignored. Run `npm run types` after
+  changing `wrangler.jsonc` so the editor sees the new `Env`.
+- `compatibility_date` can't be newer than the workerd that runs it: the one under
+  `@cloudflare/vitest-plugin`'s miniflare (tests) and the Docker base image.
+- npm 11's `allowScripts` skips the esbuild and workerd postinstalls. Nothing needs
+  them: the binaries come from the optional platform packages.
+- Killing `npx wrangler dev` leaves its `wrangler` and `workerd` children running.
+  Stop those PIDs too.
+- Biome skips Markdown (`!**/*.md` in `biome.json`); it would rewrap prose.

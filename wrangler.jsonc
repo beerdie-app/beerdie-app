@@ -1,0 +1,8 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "beerdie-app",
+  "main": "src/index.ts",
+  // Must match docker/config.capnp once S1 adds it (a test will assert this).
+  // No nodejs_compat: Cloudflare and standalone workerd must expose the same API surface.
+  "compatibility_date": "2026-12-01"
+}

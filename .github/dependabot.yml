@@ -15,10 +15,10 @@ updates:
     cooldown:
       default-days: 7
 
-  # Add one entry per package ecosystem this repo uses, for example:
-  # - package-ecosystem: "npm"    # or "pip", "uv", "gomod", "cargo", "bundler", ...
-  #   directory: "/"
-  #   schedule:
-  #     interval: "weekly"
-  #   cooldown:
-  #     default-days: 7
+  # package.json / package-lock.json. Mirrors min-release-age=7 in .npmrc.
+  - package-ecosystem: "npm"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7

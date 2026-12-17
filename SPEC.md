@@ -448,11 +448,14 @@ docs/self-hosting.md, docs/ci/release.yml, README.md
 **Dependencies.**
 
 - Runtime: `hono` only, which has 0 dependencies of its own.
-- Dev: `typescript`, `wrangler`, `vitest`, `@cloudflare/vitest-pool-workers`,
+- Dev: `typescript`, `wrangler`, `vitest`, `@cloudflare/vitest-plugin`,
   `@biomejs/biome`.
-- `vitest` stays on 4.x. `@cloudflare/vitest-pool-workers` 0.23.0 (the latest, checked
-  2026-12-17) declares the peer dependency `vitest ^4.1.0`; vitest 5 is out but not
-  yet supported.
+- `@cloudflare/vitest-plugin` replaced `@cloudflare/vitest-pool-workers` at kickoff
+  (2026-12-17): npm marks the old name deprecated ("renamed … will not receive future
+  updates"), and its 0.23.0 pins transitive dependencies with 7 high-severity advisories.
+  The plugin comes from the same `cloudflare/workers-sdk` repo and audits clean.
+- `vitest` stays on 4.x for now. The plugin accepts `vitest ^4.1.0 || ^5.0.0`, so moving
+  to vitest 5 is a separate, reviewed bump.
 - The toolchain is Node 26 LTS with its bundled npm 11. CI's setup-node uses the same
   major, so local and CI lockfiles agree.
 - Each is checked with the dependency rules (registry name, age, maintainers,
@@ -589,7 +592,7 @@ console.
 
 ## 5. Test plan
 
-Tests run in the Workers runtime with `@cloudflare/vitest-pool-workers` against a real
+Tests run in the Workers runtime with `@cloudflare/vitest-plugin` against a real
 DO SQLite database. The clock is injected. Passkeys use `test/helpers/soft-authenticator.ts`.
 Nothing is mocked except the clock.
 
