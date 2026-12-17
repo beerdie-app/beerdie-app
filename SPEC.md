@@ -454,8 +454,8 @@ docs/self-hosting.md, docs/ci/release.yml, README.md
   (2026-12-17): npm marks the old name deprecated ("renamed … will not receive future
   updates"), and its 0.23.0 pins transitive dependencies with 7 high-severity advisories.
   The plugin comes from the same `cloudflare/workers-sdk` repo and audits clean.
-- `vitest` stays on 4.x for now. The plugin accepts `vitest ^4.1.0 || ^5.0.0`, so moving
-  to vitest 5 is a separate, reviewed bump.
+- `vitest` is on 5.x (moved from 4.x on 2026-12-17, after the suite passed on 5.1.2).
+  The plugin accepts `vitest ^4.1.0 || ^5.0.0`.
 - The toolchain is Node 26 LTS with its bundled npm 11. CI's setup-node uses the same
   major, so local and CI lockfiles agree.
 - Each is checked with the dependency rules (registry name, age, maintainers,
