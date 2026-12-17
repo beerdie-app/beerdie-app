@@ -12,3 +12,7 @@
 # npm run lint
 # npm run test -- --changed
 # zizmor .github/workflows docs/ci
+
+npm run lint
+npm run typecheck
+npm run test -- --changed
