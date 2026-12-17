@@ -1,0 +1,996 @@
+# SPEC: beerdie-app v1 — confirmed 2v2 results, standings, one-click self-hosting
+
+Status: in progress (spec written 2026-12-17)
+
+## 1. Problem
+
+A 2v2 beer die league keeps its results in a group chat, a spreadsheet, or someone's
+memory. Anyone can claim a score, nobody can check it, and the standings are whatever
+the person holding the spreadsheet says. There is nothing small, free and private that a
+league can run on its own: hosted apps want accounts, ads, or a subscription, and they
+publish players' names next to a drinking game.
+
+Who it hurts: the players, who argue about results that were never agreed, and the
+organiser, who ends up as the unpaid referee of a shared spreadsheet.
+
+What v1 fixes: a league deploys its own copy (one click on Cloudflare's free plan, or a
+Docker container). A result counts only once all four players have confirmed it, and
+standings and stats follow from confirmed results alone.
+
+## 2. Scope
+
+### In
+
+- One deployment = one league, stored in one SQLite-backed Durable Object.
+- The same Worker bundle runs on Cloudflare Workers (free plan) and in Docker on the
+  `cloudflare/workerd` image, with data persisted to a volume.
+- First-admin bootstrap with a `SETUP_TOKEN` secret, plus admin recovery by rotating it.
+- Passkey (WebAuthn) sign-in. Players join through single-use invite links. No email,
+  no passwords.
+- Roles: player and admin. Multiple admins; the last admin can't be demoted or removed.
+- Admin: invite players, re-enroll a player (lost device), promote/demote admins, remove
+  a player (with optional anonymization), league rules, seasons, void a confirmed game,
+  audit log, export.
+- Recording a game: four distinct active players in two teams, the final score, and each
+  player's points and sinks.
+- League rules: target score, win by 1 or 2, sink rule (tally only / worth N points / ends
+  the game). Scores are validated against the rules in effect.
+- Game lifecycle: pending → confirmed when all four confirm. Any confirmer can reject
+  (→ disputed). The submitter can edit, which clears all confirmations, or withdraw.
+  Open games expire 7 days after their last submit or edit. Admins can void confirmed
+  games.
+- An in-app badge and a "waiting for you" list on the home screen (no push).
+- Standings per season and all-time: Elo, recomputed from scratch, with W–L, win %,
+  points for/against, +/-, points per game and sinks.
+- Pair standings for any two players with at least 3 confirmed games together.
+- Player page: stats row, Elo history (a table), partners, opponents (head-to-head),
+  recent games.
+- Admin-defined seasons. Each season resets standings and Elo; "All time" is always
+  available.
+- Members only: every page except sign-in, setup, invite acceptance, `/health` and
+  static assets needs a session.
+- PWA: installable, service worker caches the shell and the last fetched pages (shown
+  "as of <time>" when offline). Writes need a connection. App-badge count where
+  supported.
+- JSON export (admins) and import (only during `/setup` on a fresh instance).
+- Distribution: a "Deploy to Cloudflare" button, a published multi-arch image on GHCR
+  (release workflow drafted under `docs/ci/` for a person to move into
+  `.github/workflows/`), and documented update and HTTPS recipes.
+
+### Out (explicitly)
+
+- Push notifications, email, SMS, or any third-party messaging service.
+- Public or read-only standings, share links, search-engine indexing.
+- Recording games offline (no offline submit queue, no Background Sync).
+- Registered fixed teams, team management, tournaments, brackets, scheduling.
+- More than one league per deployment.
+- Detailed stat events (catches, drops, self-sinks, tinks…) or configurable counters.
+- Backdating games: `played_at` is the server time of the first submission.
+- Admin force-confirm, and editing a confirmed game (only void and re-enter).
+- Self-service "add another device" (synced passkeys and cross-device QR sign-in cover
+  this; otherwise the admin issues a re-enroll invite).
+- Moving a league to a new domain and keeping its passkeys (the RP ID is fixed; players
+  re-enroll).
+- Charts and graphs (Elo history is a table).
+- A TLS proxy or `cloudflared` inside the Docker setup (bring your own HTTPS; recipes
+  documented).
+- workerd cluster mode, or more than one container sharing a volume.
+- Scheduled or automatic backups, and tooling for Cloudflare's point-in-time recovery.
+- WebAuthn attestation formats other than `none`; algorithms other than ES256 and RS256.
+- A browser-automation test suite (Playwright etc.); a PR CI workflow (only the release
+  workflow is drafted).
+- IP-based rate limiting, and storing IP addresses or user agents.
+- Internationalisation.
+
+## 3. Design
+
+### 3.1 Runtime architecture
+
+```
+browser ──HTTPS──▶ Worker entry (src/index.ts)
+                     ├─ GET static assets (embedded in the bundle) ─▶ respond
+                     └─ everything else ─▶ env.LEAGUE.get(idFromName("league")).fetch(req)
+                                              └─ League Durable Object (src/league.ts)
+                                                  Hono app + SQLite (ctx.storage.sql)
+```
+
+- **One Durable Object holds the whole league.** Every read and write is serialized
+  and strongly consistent, so counting confirmations has no race.
+- **The Worker entry stays thin.** The free plan allows 10 ms CPU per Worker
+  invocation; Durable Object requests get 30 s. All logic, rendering included, runs
+  inside the DO.
+- **Static assets are embedded in the bundle.** Standalone workerd has no Workers
+  Static Assets binding. A `build.command` in `wrangler.jsonc` runs
+  `scripts/build-assets.mjs`, which writes `src/generated/assets.ts` (path → bytes,
+  content type, hash for the ETag; gitignored). The result is one self-contained
+  `dist/index.js`.
+- **One build, two hosts.** `wrangler deploy --dry-run --outdir dist` produces the
+  bundle the Docker image runs. Cloudflare Workers Builds runs `wrangler deploy` from
+  the same source and config. No `nodejs_compat`, so both runtimes expose the same API
+  surface.
+- **Docker.** `Dockerfile` is `FROM cloudflare/workerd:<version>@sha256:<digest>`. It
+  copies in `dist/index.js` and `docker/config.capnp`, whose settings are:
+  - `enableSql = true`;
+  - `durableObjectStorage = (localDisk = "data")`, a disk service on the `/data` volume;
+  - an HTTP socket on 8080;
+  - `SETUP_TOKEN` and `PUBLIC_ORIGIN` read with `fromEnvironment`;
+  - `RUNTIME = "docker"`.
+
+  A test asserts that `config.capnp` and `wrangler.jsonc` use the same compatibility
+  date.
+- **No alarms or cron.** Expiry is applied lazily: before any query that reads games,
+  `UPDATE games SET status='expired' WHERE status IN ('pending','disputed') AND
+  expires_at <= now`. The clock is injected (`now()` on the DO) so tests control it.
+
+### 3.2 Storage and migrations
+
+- Migrations live in `src/db/migrations.ts` as an ordered array of `{ version, sql }`.
+  The DO constructor applies them inside `ctx.blockConcurrencyWhile`, each one in a
+  transaction, and records progress in `PRAGMA user_version`.
+- Forward-only. If the database's `user_version` is higher than the code's latest
+  migration (a downgrade), every request gets `503 schema newer than code`, never a
+  silent run.
+- A new image or redeploy migrates the database on first request, with no manual step.
+
+### 3.3 Data model (SQLite)
+
+| Table | Columns (all timestamps are integer ms) |
+| --- | --- |
+| `meta` | `key` PK, `value` — `instance_id`, `origin`, `setup_token_hash`, `created_at` |
+| `players` | `id` PK, `display_name` UNIQUE COLLATE NOCASE, `webauthn_user_id` BLOB (16 random bytes), `is_admin`, `status` (`active`/`removed`), `anonymized`, `created_at`, `removed_at` |
+| `passkeys` | `id` PK, `player_id` FK, `credential_id` BLOB UNIQUE, `public_key_jwk`, `alg` (-7/-257), `sign_count`, `created_at`, `last_used_at` |
+| `sessions` | `token_hash` BLOB PK, `player_id` FK, `created_at`, `expires_at`, `last_seen_at` |
+| `invites` | `token_hash` BLOB PK, `kind` (`new`/`reenroll`), `display_name` (new), `player_id` (reenroll), `created_by`, `created_at`, `expires_at`, `used_at`, `revoked_at` |
+| `challenges` | `id` PK, `challenge` BLOB, `purpose` (`setup`/`invite`/`signin`), `context` (invite hash, etc.), `expires_at` |
+| `rules` | `id` PK, `target`, `win_by` (1/2), `sink_rule` (`tally`/`points`/`ends_game`), `sink_points`, `created_by`, `created_at` — rows are immutable; the current rules are the latest row |
+| `seasons` | `id` PK, `name`, `started_at`, `started_by` — "Season 1" is created at setup |
+| `games` | `id` PK, `status` (`pending`/`disputed`/`confirmed`/`expired`/`withdrawn`/`voided`), `revision`, `submitted_by`, `season_id`, `rules_id`, `played_at`, `updated_at`, `expires_at`, `score_a`, `score_b`, `winner` (`A`/`B`), `dispute_by`, `dispute_reason`, `confirmed_at`, `voided_by`, `voided_at`, `void_reason` |
+| `game_players` | (`game_id`, `player_id`) PK, `team` (`A`/`B`), `points`, `sinks` |
+| `confirmations` | (`game_id`, `player_id`) PK, `revision`, `confirmed_at` |
+| `audit_log` | `id` PK, `at`, `actor_id`, `action`, `target`, `detail` (JSON, no secrets) |
+| `rate_limits` | `bucket` PK, `window_start`, `count` |
+
+`season_id` and `rules_id` are fixed when a game is submitted. Edits update `rules_id`
+to the current rules. `winner` is stored because under "ends the game" the winner can be
+behind on points.
+
+### 3.4 Identity, sessions and roles
+
+**Origin pinning.** If `PUBLIC_ORIGIN` is set (required in Docker), that is the
+league's origin. Otherwise the origin of the first successful `/setup` request is stored
+in `meta.origin` (Cloudflare). The RP ID is that origin's hostname.
+
+- On a request to a different host, GETs get a 308 to the pinned origin and other
+  methods get a 403.
+- In Docker, `RUNTIME=docker` with no `PUBLIC_ORIGIN` serves a configuration-error page.
+
+**Setup (`/setup`).**
+
+- If `SETUP_TOKEN` is unset or shorter than 24 characters, the page explains this and
+  refuses.
+- Otherwise the user enters the token. The server compares SHA-256 hashes in constant
+  time. Failed attempts are rate-limited to 5 per 15 minutes globally (`rate_limits`).
+- On success: the user enters a display name (or picks an imported player, see §3.9)
+  and registers a passkey. That player becomes admin, "Season 1" and the default rules
+  are created, and the token's hash is stored in `meta.setup_token_hash`.
+- After that, `/setup` returns 404 while `hash(SETUP_TOKEN)` equals the stored hash.
+
+**Recovery.** If the hosting-account holder changes `SETUP_TOKEN`, `/setup` opens once
+more. The holder enters the new token, picks an active player, and registers a passkey
+for them. That player becomes admin and their old passkeys and sessions are revoked.
+This is audited.
+
+**Invites.**
+
+- An admin creates an invite: `new` (with a display name) or `reenroll` (for an
+  existing active player).
+- The token is 32 random bytes, base64url. Only its SHA-256 is stored. It expires after
+  7 days and works once.
+- The link is `<origin>/invite#<token>`. The token is in the fragment, so it never
+  reaches the server in a URL, a log line, or a `Referer`. `public/app.js` reads the
+  fragment and POSTs it.
+- A successful `reenroll` revokes the player's existing passkeys and sessions.
+- Failed token redemptions are rate-limited to 20 per 15 minutes globally.
+- Admins can list and revoke unused invites.
+
+**WebAuthn (`src/auth/webauthn.ts`, `src/auth/cbor.ts`) — hand-written, no
+dependency.**
+
+- Registration: `attestation: "none"`, `residentKey: "required"`,
+  `userVerification: "required"`, `pubKeyCredParams` ES256 (-7) and RS256 (-257).
+- Sign-in uses discoverable credentials, so there is no username field. The
+  `userHandle` maps to `players.webauthn_user_id`.
+- Verification:
+  - `clientDataJSON` has the right `type`, a `challenge` that exists, is unexpired and
+    is used once, and an `origin` equal to the pinned origin;
+  - `authenticatorData` has an `rpIdHash` equal to SHA-256(RP ID), and the UP and UV
+    flags are set;
+  - the COSE key is parsed by a minimal CBOR decoder (maps, ints, byte/text strings,
+    arrays; anything else is rejected) and converted to a JWK, then imported with
+    WebCrypto;
+  - ES256 signatures are converted from DER to raw r‖s before `verify`;
+  - sign-count regression is rejected when the stored count is above 0;
+  - credentials of removed players are rejected.
+- Challenges expire after 5 minutes and are deleted when used.
+
+**Sessions.** On successful registration or sign-in the server issues a 32-byte random
+token. It is stored as SHA-256 and sent as the cookie `__Host-bd_session`: `HttpOnly`,
+`Secure`, `SameSite=Lax`, `Path=/`. The session lasts 90 days and slides: `expires_at`
+is extended when more than a day has passed since `last_seen_at`. Sign-out deletes the
+row and the cookie.
+
+**CSRF.** Every non-GET/HEAD request must carry an `Origin` header equal to the pinned
+origin, or it gets 403. Together with `SameSite=Lax`, that is the CSRF defence. There
+are no CSRF tokens.
+
+**Authorization.** Every route is registered with an explicit access level: `public`,
+`member`, `participant` (resolved per game), `submitter`, or `admin`. A route without
+one fails at startup. A test walks the route table and checks each level against an
+anonymous, a member, and an admin request.
+
+### 3.5 Game lifecycle
+
+```
+submit ──▶ pending ──(4/4 confirmations at current revision)──▶ confirmed ──(admin void)──▶ voided
+             │  ▲
+   reject    │  │ edit (submitter; revision+1, confirmations cleared, submitter auto-confirms)
+             ▼  │
+           disputed
+pending|disputed ──(submitter withdraw)──▶ withdrawn
+pending|disputed ──(now ≥ expires_at)──▶ expired
+```
+
+- **Submitting.**
+  - The submitter must be one of the four players. All four must be distinct and
+    active, two per team.
+  - The submitter's confirmation is recorded automatically.
+  - `played_at = updated_at = now`, `expires_at = now + 7 days`. The current season and
+    rules are attached.
+- **Open-game cap.** A submitter can have at most 10 open (`pending` + `disputed`)
+  games. The 11th submission gets 429 with a message.
+- **Confirming.**
+  - Only participants who haven't confirmed yet, and only while the game is `pending`.
+  - The request carries `revision`. If it doesn't match, the response is 409 "this game
+    changed — review it again".
+  - Confirming twice is idempotent: 200, no change.
+  - When the fourth confirmation is recorded, in the same transaction, the game becomes
+    `confirmed` and `confirmed_at` is set.
+- **Rejecting.** Any participant except the submitter can reject a `pending` game, with
+  an optional reason (≤ 200 characters). The game becomes `disputed`. `expires_at` is
+  not extended.
+- **Editing.**
+  - Submitter only, while `pending` or `disputed`. The edit can change players, teams,
+    scores, points and sinks.
+  - It is validated against the current rules.
+  - `revision` goes up by 1, every confirmation row is deleted, and the submitter
+    auto-confirms the new revision.
+  - The status becomes `pending`, the dispute fields are cleared,
+    `expires_at = now + 7 days`, and `played_at` is unchanged.
+- **Withdrawing.** Submitter only, while `pending` or `disputed`.
+- **Voiding.** Admin only, on `confirmed` games, with a required reason (≤ 200
+  characters). Voided games are excluded from all stats and still show as voided.
+  Audited.
+- **Removed players.** A removed player can't confirm, so their open games expire. No
+  special case.
+
+### 3.6 League rules and score validation (`src/games/validate.ts`, pure)
+
+**Rules settings (admin).**
+
+| Setting | Range | Default |
+| --- | --- | --- |
+| `target` | 1–21 | 7 |
+| `win_by` | 1 or 2 | 2 |
+| `sink_rule` | `tally`, `points` (with `sink_points` 1–5), `ends_game` | `tally` |
+
+Changing the rules inserts a new immutable row and writes an audit entry. Confirmed and
+open games keep their own `rules_id`.
+
+**Common checks.**
+
+- Exactly 4 distinct active players, 2 per team, and the submitter is one of them.
+- Scores and per-player points are integers 0–99. Sinks are integers 0–9.
+- Each team's per-player points add up to its score.
+
+**Definitions.** With T = `target` and M = `win_by`:
+
+```
+finished(x, y) := x ≥ T  and  x − y ≥ M
+in_play(x, y)  := max(x, y) < T  or  (M = 2 and |x − y| ≤ 1)
+```
+
+`in_play` is the set of scores a game can reach and still be going. `open` (merely "not
+finished") isn't enough. Under win-by-1, 7–7 is "not finished" but can never occur,
+because 7–6 already ended the game.
+
+**Rule by sink setting.** W and L are the winning and losing scores.
+
+- **`tally`:** the winner has the higher score (a tie is invalid). Valid iff
+  `finished(W, L)` and `in_play(W − 1, L)`. Sinks have no effect on the score.
+- **`points` (N):** every player has `points ≥ N × sinks`. The winner has the higher
+  score. Valid iff `finished(W, L)` and either `in_play(W − 1, L)`, or the winning team
+  has at least one sink, `W ≥ N`, and `in_play(W − N, L)`.
+- **`ends_game`:**
+  - With no sinks, the `tally` rule applies.
+  - Otherwise there must be exactly one sink in the game, and the team that made it is
+    the winner. Valid iff `in_play(score_winner, score_loser)`: the game was still going
+    when the sink happened. The winner may be behind on points.
+
+The validator returns `{ ok: true, winner } | { ok: false, errors: [{ field, message }] }`,
+and the form re-renders with the errors next to the fields.
+
+### 3.7 Standings and stats (`src/stats/`)
+
+- **Period.** A season (games whose `season_id` matches) or all-time. Only `confirmed`
+  games count.
+- **Elo.**
+  - Every player starts the period at 1000, with K = 32.
+  - Games are processed in `(played_at, id)` order. A team's rating is the mean of its
+    two players. `E_A = 1 / (1 + 10^((R_B − R_A)/400))` and
+    `Δ = K × (S_A − E_A)`; each A player gains Δ and each B player loses Δ.
+  - Ratings are computed from scratch on every read, so the order in which games were
+    confirmed never matters. This is computed on read, with no cache; a test bounds
+    5,000 games.
+- **Standings row:** rank (by Elo), player, Elo (rounded), GP, W, L, win %, PF, PA, +/-,
+  individual points per game, sinks. Players with no games in the period are left out.
+  Removed players appear as "(removed)"; anonymized ones as "Former player N".
+- **Pairs table:** unordered pairs with at least 3 confirmed games together in the
+  period, showing GP, W, L, win % and +/-.
+- **Player page:** the standings row, Elo after each game (a table), partners (GP/W/L
+  with each), opponents (W/L against each), and the last 20 games, all statuses
+  visible to members.
+- **Seasons.** An admin starts a new season (name, 1–40 characters). It begins now, and
+  new submissions take its id. Pending games keep the season they were submitted in.
+  The season picker lists every season plus "All time"; the current season is the
+  default.
+
+### 3.8 UI and PWA
+
+- Server-rendered HTML from Hono JSX, which escapes everything. `dangerouslySetInnerHTML`
+  and raw HTML are banned.
+- Plain forms with POST-redirect-GET. One small script, `public/app.js` (`// @ts-check`),
+  handles the WebAuthn ceremonies, the invite fragment, the offline banner, and
+  `navigator.setAppBadge`. There is no inline script.
+- **Pages:**
+  - public: `/setup`, `/signin`, `/invite`;
+  - members: `/` (home: "Waiting for you" list, your open games, recent results, a
+    "Record a game" button), `/games/new`, `/games/:id` (detail with
+    confirm/reject/edit/withdraw/void as permitted), `/games/:id/edit`,
+    `/standings?season=`, `/players/:id`;
+  - admins: `/admin` (players & invites, rules, seasons, audit log, export).
+- The nav bar on every member page shows the count of games waiting for you. The app
+  sets the app badge to the same number.
+- **Service worker (`public/sw.js`):**
+  - It precaches the shell (CSS, JS, icons, offline page).
+  - Member GET navigations are network-first. The response is cached, and the cached
+    copy is served offline with an "Offline — showing data as of <time>" banner.
+  - It never caches `/setup`, `/invite`, `/signin`, `/admin/export` or non-GET
+    requests.
+  - Forms with a write action are disabled with "Needs a connection" while
+    `navigator.onLine` is false.
+  - Sign-out clears every cache (`caches.delete`) before redirecting.
+- If the page is not a secure context (`!window.isSecureContext`), auth pages show
+  "Passkeys need HTTPS" and link to the Docker HTTPS recipes.
+
+### 3.9 Export and import (`src/export/`)
+
+- **Export.** `GET /admin/export` (admin) returns
+  `beerdie-export-<date>.json` with `Content-Disposition: attachment`:
+  `{ format: "beerdie-export", version: 1, exported_at, players, rules, seasons, games,
+  game_players, confirmations, audit_log }`.
+  - Players are exported without `webauthn_user_id`.
+  - Passkeys, sessions, invites, challenges, rate limits and `meta` are never exported.
+- **Import.** Allowed only during `/setup` on an instance with no players, after the
+  `SETUP_TOKEN` check.
+  - The upload must be ≤ 5 MB with `format` and `version` exactly as expected (a newer
+    version is refused).
+  - Every row is validated: types, enums, ranges, and referential integrity (every FK
+    resolves, game players are 4 distinct with 2 per team, confirmation revisions are
+    ≤ the game's revision).
+  - Everything is inserted in one transaction, keeping the original ids.
+  - The importer then picks which imported active player they are. That player is made
+    admin and registers a passkey. Every other player has no passkey until an admin
+    sends them a `reenroll` invite.
+  - Pending games keep their timestamps and may expire immediately. This is expected.
+
+### 3.10 Distribution and updates
+
+- **Cloudflare.**
+  - The README has a "Deploy to Cloudflare" button. The Deploy flow clones the repo
+    into the league's own Git account as a new repo, not a fork, and provisions the DO
+    from `wrangler.jsonc`, whose `migrations` include `new_sqlite_classes: ["League"]`.
+  - It prompts for the secret named in `.dev.vars.example` (`SETUP_TOKEN=`; name only).
+  - To update, follow `docs/self-hosting.md`: `git remote add upstream …`,
+    `git pull upstream main`, `git push`. Workers Builds then redeploys.
+- **Docker.**
+  - `docker-compose.yml` runs `ghcr.io/<owner>/beerdie-app:<version>` with the `/data`
+    volume and the `SETUP_TOKEN` and `PUBLIC_ORIGIN` env vars.
+  - To update, bump the tag and run `docker compose up -d`.
+  - The image runs workerd as a non-root user (verified in S1 against the upstream
+    image).
+- **HTTPS for Docker** is brought by the league, never bundled. `docs/self-hosting.md`
+  has tested recipes for Cloudflare Tunnel, Caddy, and Tailscale Serve.
+- **Release workflow.** It is drafted at `docs/ci/release.yml`, because Claude cannot
+  write `.github/workflows/`; a person reviews it and moves it there.
+  - Trigger: a `v*` tag push.
+  - Steps: `npm ci`, the tests, the bundle build, then a buildx multi-arch
+    (amd64/arm64) image pushed to GHCR.
+  - It follows `.claude/rules/ci.md`: actions pinned by SHA, `permissions: {}` at the
+    top level, `packages: write` only on the publish job, `persist-credentials: false`,
+    the base image pinned by digest, and `zizmor` clean.
+- **Dependabot.** Add the `npm` and `docker` ecosystems with `cooldown: default-days: 7`.
+
+### 3.11 Files and interfaces
+
+```
+package.json, package-lock.json, tsconfig.json, biome.json, vitest.config.ts
+wrangler.jsonc                 # DO binding LEAGUE → class League, sqlite migration, build.command
+.dev.vars.example              # SETUP_TOKEN=   (name only)
+Dockerfile, docker/config.capnp, docker-compose.yml
+src/index.ts                   # Worker entry: assets + forward to DO
+src/league.ts                  # League DO: migrations, clock, Hono app
+src/db/migrations.ts, src/db/migrate.ts
+src/http/routes.ts             # route table with access levels
+src/http/middleware.ts         # host pinning, Origin check, session, headers, request log
+src/auth/{cbor,webauthn,session,setup,invites}.ts
+src/games/{validate,service}.ts, src/games/routes.tsx
+src/stats/{elo,standings,player}.ts
+src/admin/*.tsx, src/views/*.tsx
+src/export/{export,import}.ts
+src/generated/assets.ts        # build output, gitignored
+public/{app.js,sw.js,manifest.webmanifest,styles.css,offline.html,icons/}
+scripts/{build-assets.mjs,e2e.mjs,verify.sh}
+test/helpers/soft-authenticator.ts   # WebCrypto authenticator: makes "none" attestations and assertions
+test/**/*.test.ts
+docs/self-hosting.md, docs/ci/release.yml, README.md
+```
+
+**Dependencies.**
+
+- Runtime: `hono` only, which has 0 dependencies of its own.
+- Dev: `typescript`, `wrangler`, `vitest`, `@cloudflare/vitest-pool-workers`,
+  `@biomejs/biome`.
+- `vitest` stays on 4.x. `@cloudflare/vitest-pool-workers` 0.23.0 (the latest, checked
+  2026-12-17) declares the peer dependency `vitest ^4.1.0`; vitest 5 is out but not
+  yet supported.
+- The toolchain is Node 26 LTS with its bundled npm 11. CI's setup-node uses the same
+  major, so local and CI lockfiles agree.
+- Each is checked with the dependency rules (registry name, age, maintainers,
+  `npm audit`) before it is added.
+
+### 3.12 Alternatives rejected
+
+| Alternative | Why rejected |
+| --- | --- |
+| D1 | Not available in standalone workerd; we'd need a shim, so not the same bundle. |
+| Workers KV | Eventually consistent; 1k writes/day on the free plan. |
+| Magic-link email | Needs a third-party mail API key per league; not one click. |
+| Invite-link-as-session, PINs | A forwarded link or a watched PIN lets someone confirm for another player. |
+| First visitor claims admin | Takeover race on a guessable `workers.dev` URL. |
+| Logging a setup code | Clunky to find in Cloudflare's dashboard logs. |
+| `@simplewebauthn/server` | 10 transitive packages (ASN.1/X.509) we don't need with `none` attestation. |
+| Web Push | Hand-written RFC 8291 or a dependency; iOS only delivers to installed PWAs. Deferred. |
+| QR handoff at the table | Not chosen. |
+| Admin force-confirm | Breaks "all four confirmed". |
+| Reject voids the game | The reject → edit flow was chosen for friendlier fixes. |
+| Win % ranking | Rewards whoever partners the strongest player. |
+| Per-league ranking choice | Two ranking systems to build and test. |
+| Fixed registered teams | Pairs are inferred instead. |
+| Offline submission queue | Duplicate and conflict handling; no Background Sync on iOS. |
+| Bundled Caddy / cloudflared | Doesn't help LAN/CGNAT setups (Caddy); ties Docker leagues back to Cloudflare (cloudflared). |
+| Build-from-source-only Docker | Not chosen: the published image is easier to update. |
+| Tarball + stock image | Not chosen: the published image is easier to update. |
+| Playwright | A heavy dev dependency; the soft authenticator covers the API flows. |
+| ESLint + Prettier | Hundreds of transitive packages; Biome instead. |
+
+### 3.13 Defaults chosen without asking (review these)
+
+1. The submitter must be one of the four players.
+2. At most 10 open games per submitter.
+3. Open games expire 7 days after their last submit or edit. A reject doesn't extend
+   that.
+4. The submitter can withdraw their own open game.
+5. A confirm must match the game's current `revision`, or it gets 409.
+6. Sessions last 90 days, sliding, and the cookie is `SameSite=Lax` (`Strict` would
+   drop the cookie when someone taps a link from a chat app).
+7. Elo starts at 1000 with K = 32. A team's rating is the mean of its two players, and
+   both players gain or lose the same amount.
+8. Pairs appear in the pairs table after 3 games together.
+9. Default rules: target 7, win by 2, sinks are tally only.
+10. `played_at` is the time of the first submission; edits keep it.
+11. Display names are 1–24 characters after trimming, unique case-insensitively, with no
+    control characters.
+12. Using a `reenroll` invite revokes the player's old passkeys and sessions.
+13. User verification is required on every passkey ceremony.
+14. The origin is pinned from `PUBLIC_ORIGIN`, otherwise from the first successful
+    `/setup`.
+15. `SETUP_TOKEN` must be at least 24 characters. Failed attempts: 5 per 15 minutes
+    globally. Invite failures: 20 per 15 minutes.
+16. Invites last 7 days; WebAuthn challenges 5 minutes.
+17. Imports are capped at 5 MB and allowed only on a fresh instance.
+18. Removed players stay in history. Anonymizing renames them to "Former player N".
+19. The last admin can't be demoted or removed.
+
+## 4. Security & privacy
+
+**Data stored.**
+
+- Display names (nicknames recommended in the UI).
+- Game results, with per-player points and sinks.
+- Passkey credential IDs, public keys and sign counts.
+- Random WebAuthn user handles.
+- SHA-256 hashes of session, invite and setup tokens.
+- Session timestamps.
+- The audit log: actor, action, target, time.
+
+**Never stored:** email, phone, IP address, user agent, biometrics (they never leave the
+device), plaintext tokens.
+
+**Trust boundaries.**
+
+1. **Browser → Worker.** All input is untrusted. Each route validates its body with
+   explicit parsers. Body limits: 16 KB for forms and JSON, 5 MB for imports.
+2. **Worker → League DO.** An internal binding the internet can't reach directly. The
+   DO performs every auth check itself; the Worker entry enforces nothing beyond
+   serving assets.
+3. **Hosting account → app.** `SETUP_TOKEN` and `PUBLIC_ORIGIN` come from secrets or
+   env. Whoever controls the hosting account can always recover admin by rotating the
+   token. This is the documented root of trust.
+4. **Reverse proxy → workerd (Docker).** TLS ends outside the container. The app trusts
+   the configured `PUBLIC_ORIGIN`, never `Host` or `X-Forwarded-*`.
+5. **Export leaving the system.** The file holds names and results; admins only, sent as
+   an attachment. It holds no credentials. The README warns that it's personal data.
+6. **Import entering the system.** Untrusted JSON. Only after the `SETUP_TOKEN` check,
+   only on an empty instance, with a strict schema and integrity validation, all in one
+   transaction.
+7. **Supply chain.**
+   - The only runtime dependency is `hono`.
+   - The `cloudflare/workerd` base image is pinned by digest.
+   - npm uses `min-release-age=7`, with a 7-day Dependabot cooldown.
+   - Actions are pinned by SHA in the drafted workflow.
+
+**New attack surface and mitigations.**
+
+| Surface | Mitigation |
+| --- | --- |
+| `/setup` | Needs a ≥ 24-character token, compared as hashes in constant time. Global failure rate limit. Disabled once used; reopens only when the token is rotated. Refuses if the token is unset. |
+| Invite links | 256-bit tokens, hashed at rest, single-use, 7-day expiry, revocable. Carried in the URL fragment, with `Referrer-Policy: no-referrer`. |
+| Hand-written WebAuthn | Full checks as in §3.4. A negative test for every check. `security-reviewer` runs on S2 and S3. |
+| Sessions | 256-bit tokens, hashed at rest, `__Host-` cookie with `HttpOnly`, `Secure` and `SameSite=Lax`. Revoked on removal, re-enroll and sign-out. |
+| CSRF | The `Origin` header must equal the pinned origin on every unsafe method. |
+| XSS | Hono JSX escaping, no raw HTML, and the CSP `default-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'`. |
+| Clickjacking | `frame-ancestors 'none'`. |
+| Other headers | `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and a `Permissions-Policy` that disables camera, mic and geolocation. |
+| Authorization | Each route declares its access level, enforced and tested by walking the route table (§3.4). Participant, submitter and admin checks happen in the service layer, not only in the UI. |
+| Host confusion | Requests to other hosts get a 308 redirect (GET) or a 403. |
+| Abuse by a member | Open-game cap, body limits, rate limits on setup and invites. |
+| Shared device | The service-worker cache holds member pages; sign-out clears every cache. |
+| Downgrade | A database newer than the code gets 503, never a write. |
+
+**Privacy.**
+
+- Members only.
+- `X-Robots-Tag: noindex, nofollow` on every response, and `robots.txt` disallows
+  everything.
+- Removing a player can anonymize their display name. Their results stay, so other
+  players' standings stay correct.
+
+**Logged.** One JSON line per request:
+`{ method, route (pattern, e.g. /games/:id), status, ms, runtime }`.
+
+Errors log `{ route, name, message }`.
+
+**Redacted (never logged):** request bodies, headers, cookies, query strings, setup,
+invite and session tokens, WebAuthn challenges, credentials and client data, display
+names.
+
+Admin actions and game state changes go to `audit_log` in the database, not to the
+console.
+
+## 5. Test plan
+
+Tests run in the Workers runtime with `@cloudflare/vitest-pool-workers` against a real
+DO SQLite database. The clock is injected. Passkeys use `test/helpers/soft-authenticator.ts`.
+Nothing is mocked except the clock.
+
+**Runtime and storage**
+
+- Migrations apply in order to an empty database and set `user_version`.
+- Re-running migrations on an up-to-date database changes nothing.
+- A database with a newer `user_version` gets 503 on every route.
+- `/health` returns `ok`, `schemaVersion` and `instanceId`.
+- `docker/config.capnp` and `wrangler.jsonc` declare the same compatibility date.
+- Static assets are served with the correct content type and an ETag, and a matching
+  `If-None-Match` gets 304.
+- Every response carries the CSP, `nosniff`, `no-referrer` and `noindex` headers.
+- A request log line contains the route pattern, not the raw path, query or body.
+
+**Setup and recovery**
+
+- Setup refuses when `SETUP_TOKEN` is unset, and when it is shorter than 24 characters.
+- A wrong token gets 403. The sixth failure within 15 minutes gets 429. The window
+  resets after 15 minutes.
+- The correct token plus passkey registration creates an admin, Season 1, default rules,
+  and a session.
+- `/setup` gets 404 after setup while the token is unchanged.
+- A rotated token reopens setup once. The chosen player becomes admin and their old
+  passkeys and sessions stop working.
+- Without `PUBLIC_ORIGIN`, the origin is pinned from the setup request. A request to
+  another host gets 308 (GET) or 403 (POST).
+- Docker mode without `PUBLIC_ORIGIN` serves the configuration-error page.
+
+**WebAuthn (each case is a separate test)**
+
+- Registration and authentication succeed with ES256 and with RS256.
+- Rejected:
+  - wrong origin;
+  - wrong `rpIdHash`;
+  - wrong `type`;
+  - unknown, expired or reused challenge;
+  - UP flag missing;
+  - UV flag missing;
+  - unsupported alg (e.g. -8);
+  - malformed CBOR (truncated, unsupported major type);
+  - a bad signature;
+  - an unknown credential;
+  - a removed player's credential;
+  - a sign-count regression when the stored count is above 0.
+- A zero sign count on both sides is accepted (synced passkeys).
+
+**Sessions and authorization**
+
+- An expired session redirects to `/signin`.
+- Sign-out deletes the session server-side.
+- Removing a player revokes their sessions immediately.
+- A POST without `Origin`, or with a foreign `Origin`, gets 403.
+- The route-table walk: anonymous requests reach only public routes, members get 403 on
+  admin routes, and every route declares an access level.
+- A display name containing `<script>` renders escaped.
+
+**Invites and admin**
+
+- A new-player invite enrolls a player and signs them in.
+- Using the same invite twice fails the second time. An expired invite fails. A revoked
+  invite fails.
+- The 21st failed redemption within 15 minutes gets 429.
+- The invite token appears in no log line (logs captured).
+- A re-enroll invite revokes old passkeys and sessions.
+- Promote and demote work. Demoting or removing the last admin is refused.
+- Remove with anonymize shows "Former player N" in standings; the history stays intact.
+- A duplicate display name that differs only in case is rejected.
+- Every admin action writes an audit row.
+
+**Validation (table-driven, `validate.ts`)**
+
+- Win by 2, target 7:
+  - valid: 7–5, 7–0, 8–6, 12–10;
+  - invalid: 7–6, 9–6, 6–4, 7–7, 100–5.
+- Win by 1, target 7: 7–6 is valid; 8–6 is invalid; 8–7 is invalid (7–7 is
+  unreachable).
+- Win by 2, target 1: 2–0 is valid.
+- Points mode, N = 3, win by 2, target 7:
+  - a player with 2 points and 1 sink is invalid;
+  - 9–5 with a sink on the winning team is valid;
+  - 9–5 without a sink is invalid;
+  - 10–5 with a sink is invalid.
+- Ends-game mode:
+  - 3–6 with one sink by team A is valid, and A is the winner;
+  - 6–6 with one sink (win by 2) is valid;
+  - 7–5 with a sink by the leader is invalid (already over);
+  - one sink by each team is invalid;
+  - two sinks by the same team are invalid;
+  - no sinks falls back to the tally rule.
+- Tally mode: sinks never affect validity.
+- Per-player points that don't add up to the team score are invalid.
+- These are invalid: a duplicate player, fewer than 4 players, a submitter who isn't a
+  participant, a removed player.
+
+**Lifecycle**
+
+- Submit creates a pending game with the submitter confirmed.
+- Confirmations 2 and 3 leave the game pending and out of standings. The 4th makes it
+  confirmed and it appears in standings.
+- Confirming twice is idempotent.
+- A non-participant who tries to confirm gets 403.
+- A confirm with a stale revision gets 409.
+- Reject → disputed. A submitter edit clears every confirmation, increments the
+  revision, and the others must confirm again.
+- Only the submitter can edit or withdraw.
+- A game is still pending at exactly `expires_at − 1 ms` and expired at `expires_at`.
+- Confirming an expired game gets 409. So does confirming a withdrawn one.
+- An 11th open game for the same submitter gets 429.
+- A rules change leaves a pending game with its old `rules_id`. Editing that game
+  revalidates it against the new rules.
+- An admin void needs a reason, removes the game from standings, and writes an audit
+  row. Voiding a non-confirmed game gets 409.
+
+**Standings and stats**
+
+- Elo is zero-sum per game. Between equal teams the ratings move by exactly ±16.
+- Confirming game 2 before game 1 gives the same ratings as the reverse order.
+- Voided, expired, withdrawn and pending games are excluded.
+- The pairs table shows a pair only once it has 3 games, and treats (A,B) and (B,A) as
+  the same pair.
+- Partner and opponent tables are correct on a fixture.
+- A season reset starts everyone at 1000 again.
+- A game submitted in Season 1 and confirmed after Season 2 starts counts in Season 1.
+- "All time" covers every season.
+- Standings for 5,000 confirmed games render within a fixed CPU budget (asserted
+  timing, run with the injected clock).
+
+**PWA**
+
+- `sw.js` is served with `Cache-Control: no-cache` and the right scope.
+- The service worker's cache policy (a pure function) rejects `/setup`, `/invite`,
+  `/signin`, `/admin/export` and non-GET requests, and accepts member navigations.
+- The manifest is valid JSON with the required fields.
+- Every member page shows the pending-count badge.
+- A manual checklist (in `docs/self-hosting.md`): install, offline banner, write buttons
+  disabled offline, sign-out clears the cache, the HTTPS warning over plain HTTP.
+
+**Export and import**
+
+- The export contains every listed table, and no passkey, session, invite, challenge or
+  `meta` fields, and no `webauthn_user_id`.
+- An export → fresh import → export round trip is equal apart from `exported_at`.
+- Imported standings are identical.
+- Import is rejected when:
+  - the instance already has players;
+  - the file is over 5 MB;
+  - the format or version is wrong;
+  - the version is newer than supported;
+  - a foreign key dangles;
+  - a game has 3 players;
+  - a confirmation's revision is above the game's revision;
+  - an enum value is invalid.
+- A rejected import leaves the database empty (transaction rollback).
+
+## 6. Verification
+
+**One command:**
+
+```bash
+npm run verify        # runs scripts/verify.sh
+```
+
+`scripts/verify.sh` exits non-zero on the first failure. It:
+
+1. Runs `npm run lint && npm run typecheck && npm test`.
+2. Builds the bundle with `wrangler deploy --dry-run --outdir dist`, then builds the
+   image with `docker build -t beerdie-app:verify .`.
+3. Generates a throwaway `SETUP_TOKEN` (random per run, never a real credential). It
+   starts the container on a fresh volume with
+   `PUBLIC_ORIGIN=http://localhost:8080`.
+4. Runs `node scripts/e2e.mjs --base http://localhost:8080 --phase full`:
+   - setup as Ada (soft authenticator), then 3 invites; Bo, Cy and Di enroll;
+   - Ada submits A(Ada, Bo) 7–5 B(Cy, Di). Bo and Cy confirm, and standings are still
+     empty;
+   - Di rejects, so the game is disputed. Ada edits it to 8–6, and Bo, Cy and Di
+     confirm, so it is confirmed;
+   - standings: Ada and Bo are 1016, Cy and Di are 984, and the pairs table is empty;
+   - a stale-revision confirm gets 409; a non-participant confirm gets 403; an
+     anonymous `/standings` redirects to `/signin`;
+   - an admin export contains no credential fields, and is saved to a temp file.
+5. Restarts the container, then runs `--phase after-restart`: the sessions still work,
+   `instanceId` is unchanged, and the standings are identical.
+6. Starts a second container on a fresh volume and runs `--phase import` with the saved
+   export: setup with import, pick Ada, and the standings are identical.
+7. Starts `wrangler dev` on port 8787 and runs `--phase full` against it.
+8. Stops everything it started.
+
+**Manual (once, before archiving):**
+
+- Click the Deploy button on a test Cloudflare account. Run
+  `node scripts/e2e.mjs --base https://<worker>.<sub>.workers.dev --phase full`
+  yourself, entering the setup token at its prompt.
+- Walk through the PWA checklist in `docs/self-hosting.md` on a phone.
+
+## 7. Slices
+
+**Before S1, run `/kickoff` in a fresh session.** It builds the walking skeleton the
+slices grow from:
+
+- the npm toolchain named in §3.11 (`package.json`, `tsconfig.json`, Biome,
+  `vitest.config.ts`, a minimal `wrangler.jsonc`);
+- the 7-day cooldown: it gives you the `.npmrc` line to add yourself, and adds the
+  `npm` entry to `.github/dependabot.yml`;
+- one end-to-end path, a Worker answering a hardcoded `/health`, with one real test
+  running in the Workers pool;
+- test, lint, typecheck and build scripts;
+- the CLAUDE.md Commands table, filled in.
+
+It does not build S1.
+
+- [ ] **S1: Dual-runtime skeleton** — grows the kickoff `/health` path. `/health` and a
+  static index page are served by one bundle from a migrated DO SQLite database, both
+  under `wrangler dev` and in the workerd container, with data surviving a container
+  restart. This slice includes:
+  - the League DO binding and SQLite migration in `wrangler.jsonc`;
+  - the migration runner and migration 0001 (`meta`);
+  - the embedded-asset build (`scripts/build-assets.mjs`);
+  - the security-headers and request-log middleware;
+  - `Dockerfile`, `docker/config.capnp` and `docker-compose.yml`;
+  - `scripts/e2e.mjs` with a `health` phase;
+  - the Dependabot `docker` entry;
+  - the Docker commands added to the CLAUDE.md Commands table.
+  - Depends on: none (the `/kickoff` skeleton must exist)
+  - Tests: "applies migrations to an empty database", "re-running migrations is a
+    no-op", "refuses to serve when the database schema is newer than the code",
+    "health reports ok, schema version and instance id", "docker config and wrangler
+    config share a compatibility date", "serves embedded assets with ETag and 304",
+    "every response carries the security headers", "request log contains the route
+    pattern only"
+  - Done when: `npm test` passes, and `node scripts/e2e.mjs --phase health` passes
+    against `wrangler dev` and against the container. `instanceId` is unchanged after
+    `docker compose restart`.
+
+- [ ] **S2: First admin via setup token and passkey registration** — a deployer with
+  `SETUP_TOKEN` registers the first admin's passkey and lands signed in on a
+  members-only home page. This slice includes:
+  - hand-written CBOR and WebAuthn registration;
+  - the soft authenticator (registration);
+  - origin pinning and the Origin check;
+  - sessions;
+  - the route table with access levels and the walk test.
+  - Depends on: S1
+  - Tests: "setup refuses when the token is unset or short", "wrong token is 403 and
+    the sixth failure is 429", "setup creates an admin, season 1, default rules and a
+    session", "setup is 404 once used", "origin is pinned from the setup request",
+    "foreign host is redirected or refused", every WebAuthn registration negative case
+    in §5, "POST without matching Origin is 403", "every route declares an access
+    level", "anonymous requests reach only public routes"
+  - Done when: the tests pass, `e2e.mjs --phase setup` passes against `wrangler dev`
+    and the container, and `security-reviewer` findings on the WebAuthn code are
+    resolved.
+
+- [ ] **S3: Passkey sign-in and sign-out** — a registered player signs in with a
+  discoverable passkey (no username) and signs out; sessions slide and expire.
+  - Depends on: S2
+  - Tests: "signs in with ES256", "signs in with RS256", every WebAuthn authentication
+    negative case in §5, "accepts zero sign counts", "rejects sign-count regression",
+    "expired session redirects to sign-in", "session expiry slides after a day",
+    "sign-out deletes the session server-side"
+  - Done when: the tests pass, `e2e.mjs` signs the admin out and back in against both
+    runtimes, and `security-reviewer` findings are resolved.
+
+- [ ] **S4: Invite players** — an admin creates a new-player invite link (token in the
+  fragment), and the invitee enrolls a passkey and is signed in. Members see the player
+  list. Admins list and revoke unused invites.
+  - Depends on: S3
+  - Tests: "invite enrolls a new player and signs them in", "invite works once",
+    "expired invite fails", "revoked invite fails", "21st failed redemption is 429",
+    "invite token never appears in logs", "duplicate display name differing only in
+    case is rejected", "display name with markup renders escaped", "members cannot
+    create invites"
+  - Done when: the tests pass, and `e2e.mjs --phase full` enrolls Bo, Cy and Di
+    against both runtimes.
+
+- [ ] **S5: Admin management and recovery** — admins promote/demote, issue re-enroll
+  invites, remove (optionally anonymize) players and view the audit log. A rotated
+  `SETUP_TOKEN` reopens setup once to recover admin.
+  - Depends on: S4
+  - Tests: "promote and demote admins", "cannot demote or remove the last admin",
+    "re-enroll invite revokes old passkeys and sessions", "removing a player revokes
+    their sessions", "anonymized player shows as Former player N", "rotated token
+    reopens setup once and revokes the chosen player's old passkeys", "every admin
+    action writes an audit row"
+  - Done when: the tests pass, and the recovery flow works in the container (restarted
+    with a new `SETUP_TOKEN`).
+
+- [ ] **S6: Record a game** — a player submits a game (4 players, teams, score,
+  per-player points and sinks) validated against the default rules (target 7, win by
+  2, tally). The other three see it under "Waiting for you" with a nav badge count.
+  - Depends on: S4
+  - Tests: the win-by-2 and win-by-1 validation tables, "tally mode ignores sinks",
+    "points must sum to team score", "rejects duplicate players, non-participant
+    submitter and removed players", "submit records the submitter's confirmation",
+    "11th open game is 429", "pending game appears in the other three's waiting list
+    and badge"
+  - Done when: the tests pass, and `e2e.mjs` submits the 7–5 game against both
+    runtimes.
+
+- [ ] **S7: League rules settings** — admins set the target, win-by and sink rule
+  (tally / worth N / ends game). New games snapshot the rules, and validation follows
+  the rules.
+  - Depends on: S6
+  - Tests: the points-mode and ends-game validation tables in §5, "rules change
+    inserts an immutable row and an audit entry", "pending game keeps its rules_id",
+    "members cannot change rules", "out-of-range settings are rejected"
+  - Done when: the tests pass, and a game invalid under the defaults is accepted once
+    the matching rule is set.
+
+- [ ] **S8: Confirm, reject, edit, withdraw, expire** — the full lifecycle in §3.5: a
+  game counts as confirmed only when all four confirm the current revision.
+  - Depends on: S6
+  - Tests: "fourth confirmation confirms the game", "three confirmations leave it
+    pending", "confirming twice is idempotent", "non-participant confirm is 403",
+    "stale revision is 409", "reject makes it disputed", "edit clears confirmations
+    and bumps revision", "only the submitter edits or withdraws", "expires exactly at
+    expires_at", "confirming an expired or withdrawn game is 409", "edit revalidates
+    against current rules"
+  - Done when: the tests pass, and `e2e.mjs` runs the reject → edit → confirm sequence
+    against both runtimes.
+
+- [ ] **S9: Standings** — `/standings` shows all-time Elo standings with W–L, win %,
+  PF/PA, +/-, points per game and sinks, from confirmed games only.
+  - Depends on: S8
+  - Tests: "elo is zero-sum", "equal teams move by exactly 16", "confirmation order
+    does not change ratings", "only confirmed games count", "5,000 games render within
+    budget", "removed and anonymized players are labelled"
+  - Done when: the tests pass, and `e2e.mjs` sees 1016/984 against both runtimes.
+
+- [ ] **S10: Player pages and pair standings** — the player page (stats row, Elo
+  history table, partners, opponents, recent games) and a pairs table for pairs with 3
+  or more games.
+  - Depends on: S9
+  - Tests: "pairs appear only at 3 games", "pair order is irrelevant", "partner and
+    opponent tables match the fixture", "elo history lists rating after each game"
+  - Done when: the tests pass, and the pages render for the e2e league.
+
+- [ ] **S11: Seasons** — admins start a named season. Games are tied to the season they
+  were submitted in, and standings, pairs and player pages take a season picker with
+  "All time". Migration backfills existing games into Season 1.
+  - Depends on: S10
+  - Tests: "migration backfills games into season 1", "new season resets elo to
+    1000", "game submitted in season 1 and confirmed in season 2 counts in season 1",
+    "all time spans seasons", "members cannot start seasons"
+  - Done when: the tests pass, and starting a season in the e2e league empties the
+    current table while "All time" is unchanged.
+
+- [ ] **S12: Void confirmed games** — admins void a confirmed game with a required
+  reason. It leaves all stats, shows as voided, and is audited.
+  - Depends on: S9
+  - Tests: "void requires a reason", "voided game leaves standings", "voiding a
+    non-confirmed game is 409", "members cannot void", "void writes an audit row"
+  - Done when: the tests pass.
+
+- [ ] **S13: PWA shell and offline reading** — installable manifest and icons, a
+  service worker with network-first cached member pages and an "as of" banner, write
+  forms disabled offline, sign-out clearing caches, the HTTPS-needed page, and the app
+  badge.
+  - Depends on: S8
+  - Tests: "sw.js is served no-cache", "cache policy rejects setup, invite, signin,
+    export and non-GET", "cache policy accepts member navigations", "manifest has the
+    required fields", "insecure context shows the passkeys-need-HTTPS page"
+  - Done when: the tests pass, and the manual PWA checklist passes in Chrome on
+    `wrangler dev` (localhost).
+
+- [ ] **S14: Export** — admins download a versioned JSON export with no credential
+  material.
+  - Depends on: S11, S12
+  - Tests: "export includes every listed table", "export contains no passkey,
+    session, invite, challenge, meta or user-handle fields", "members cannot export"
+  - Done when: the tests pass, and `e2e.mjs` saves an export against both runtimes.
+
+- [ ] **S15: Import during setup** — on a fresh instance, `/setup` accepts an export,
+  validates and imports it in one transaction, and the importer picks which player
+  they are. Others re-enroll through invites.
+  - Depends on: S14, S5
+  - Tests: "export → import → export round-trips", "imported standings are
+    identical", each import rejection case in §5, "a rejected import leaves the
+    database empty"
+  - Done when: the tests pass, and `e2e.mjs --phase import` passes in a fresh
+    container.
+
+- [ ] **S16: Distribution and end-to-end verification** — `npm run verify` passes. This
+  slice includes:
+  - the README Deploy button;
+  - `.dev.vars.example`;
+  - `docs/self-hosting.md` (update steps, HTTPS recipes for Cloudflare Tunnel, Caddy
+    and Tailscale Serve, the PWA checklist);
+  - `docs/ci/release.yml` drafted and `zizmor` clean, for a person to move into
+    `.github/workflows/`;
+  - the image running as non-root;
+  - `scripts/verify.sh`.
+  - Depends on: S1–S15
+  - Tests: "e2e full phase passes in the container", "after-restart phase passes",
+    "import phase passes in a fresh container", "full phase passes on wrangler dev",
+    `zizmor docs/ci` reports nothing
+  - Done when: `npm run verify` exits 0 with its output shown, and the manual
+    Cloudflare Deploy-button run passes.
+
+- [ ] **Final: Verify the spec is fully implemented** — every item in this spec is
+  checked against the code, with evidence, and the results recorded below.
+  - Depends on: every numbered slice
+  - Tests: the full suite, and the Verification procedure end to end
+  - Done when: the Verification report shows nothing missing or different
