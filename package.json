@@ -1,0 +1,27 @@
+{
+  "name": "beerdie-app",
+  "version": "0.0.0",
+  "private": true,
+  "description": "Tracks a 2v2 beer die league: confirmed results, standings and player stats.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=26"
+  },
+  "scripts": {
+    "dev": "wrangler dev",
+    "build": "wrangler deploy --dry-run --outdir dist",
+    "test": "vitest run",
+    "lint": "biome check .",
+    "format": "biome check --write .",
+    "types": "wrangler types",
+    "typecheck": "wrangler types && tsc --noEmit"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.10",
+    "@cloudflare/vitest-plugin": "^1.11.3",
+    "typescript": "^7.0.2",
+    "vitest": "^4.1.12",
+    "wrangler": "^4.173.1"
+  }
+}
