@@ -2,7 +2,20 @@
   "$schema": "./node_modules/wrangler/config-schema.json",
   "name": "beerdie-app",
   "main": "src/index.ts",
-  // Must match docker/config.capnp once S1 adds it (a test will assert this).
+  // Must match docker/config.capnp (test/config.test.ts asserts this), and can't be newer
+  // than the workerd that runs it: the Docker base image and the tests' miniflare.
   // No nodejs_compat: Cloudflare and standalone workerd must expose the same API surface.
-  "compatibility_date": "2026-12-01"
+  "compatibility_date": "2026-12-01",
+  // Embeds public/ into the bundle (src/generated/assets.ts). Watching public/ only:
+  // the script writes into src/, which wrangler's bundler already watches.
+  "build": {
+    "command": "node scripts/build-assets.mjs",
+    "watch_dir": "public"
+  },
+  "durable_objects": {
+    "bindings": [{ "name": "LEAGUE", "class_name": "League" }]
+  },
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["League"] }],
+  // docker/config.capnp sets "docker".
+  "vars": { "RUNTIME": "cloudflare" }
 }

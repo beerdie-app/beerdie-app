@@ -1,12 +1,25 @@
-// Worker entry. Kept thin: the free plan allows 10 ms CPU per Worker invocation, so
-// from S1 on everything except static assets is forwarded to the League Durable Object.
+// Worker entry. Kept thin: the free plan allows 10 ms CPU per Worker invocation, so it
+// serves embedded static assets and forwards everything else to the League Durable
+// Object, which performs every check itself.
+import { serveAsset } from "./assets";
+import { logErrorLine, withSecurityHeaders } from "./http/middleware";
+
+export { League } from "./league";
 
 export default {
-  fetch(request: Request): Response {
-    const { pathname } = new URL(request.url);
-    if (pathname === "/health" && request.method === "GET") {
-      return Response.json({ ok: true });
+  async fetch(request, env): Promise<Response> {
+    const asset = serveAsset(request, env.RUNTIME);
+    if (asset) return asset;
+    try {
+      return await env.LEAGUE.get(env.LEAGUE.idFromName("league")).fetch(request);
+    } catch (error) {
+      // The object failed (a migration threw, or it was reset). Answer with our headers
+      // rather than the runtime's bare 500.
+      logErrorLine("*", error);
+      return new Response("Internal Server Error", {
+        status: 500,
+        headers: withSecurityHeaders(new Headers({ "Content-Type": "text/plain; charset=utf-8" })),
+      });
     }
-    return new Response("Not Found", { status: 404 });
   },
 } satisfies ExportedHandler<Env>;

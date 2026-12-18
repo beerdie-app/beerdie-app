@@ -1,0 +1,5 @@
+# Allowlist: the image needs only the bundle and the workerd config. Everything else,
+# including node_modules, .env files and .wrangler state, stays out of the build context.
+*
+!dist/index.js
+!docker/config.capnp

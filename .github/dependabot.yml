@@ -22,3 +22,12 @@ updates:
       interval: "weekly"
     cooldown:
       default-days: 7
+
+  # The Dockerfile's cloudflare/workerd base image, pinned by tag and digest. A bump must
+  # stay at least as new as compatibility_date in wrangler.jsonc and docker/config.capnp.
+  - package-ecosystem: "docker"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 7
