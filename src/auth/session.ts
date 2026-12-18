@@ -56,17 +56,6 @@ export function insertSession(
   );
 }
 
-// Stores a new session for the player and returns its token.
-export async function createSession(
-  sql: SqlStorage,
-  playerId: number,
-  now: number,
-): Promise<string> {
-  const session = await newSession();
-  insertSession(sql, session, playerId, now);
-  return session.token;
-}
-
 export function setSessionCookie(c: Context, token: string): void {
   setCookie(c, COOKIE, token, { ...COOKIE_OPTIONS, maxAge: SESSION_TTL_MS / 1000 });
 }

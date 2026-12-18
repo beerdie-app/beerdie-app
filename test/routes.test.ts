@@ -3,7 +3,7 @@
 import { runInDurableObject } from "cloudflare:test";
 import { Hono } from "hono";
 import { expect, it } from "vitest";
-import { createSession } from "../src/auth/session";
+import { insertSession, newSession } from "../src/auth/session";
 import type { AppEnv } from "../src/http/context";
 import { ACCESS_LEVELS, mountRoutes, ROUTES, type Route } from "../src/http/routes";
 import { freshLeague, randomToken, setupAdmin, type TestLeague } from "./helpers/league";
@@ -67,10 +67,11 @@ async function leagueWithCallers(): Promise<{
     league,
     async cookie(caller) {
       if (caller === "anonymous") return undefined;
-      const sessionToken = await runInDurableObject(league.stub, (_instance, state) =>
-        createSession(state.storage.sql, ids[caller], league.clock.now),
+      const session = await newSession();
+      await runInDurableObject(league.stub, (_instance, state) =>
+        insertSession(state.storage.sql, session, ids[caller], league.clock.now),
       );
-      return `__Host-bd_session=${sessionToken}`;
+      return `__Host-bd_session=${session.token}`;
     },
   };
 }
