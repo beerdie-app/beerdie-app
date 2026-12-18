@@ -1,7 +1,7 @@
-// A software WebAuthn authenticator on WebCrypto: it makes "none" attestations the way a
-// platform authenticator would. The tests use it, and so does scripts/e2e.mjs, which
-// imports this file directly (Node strips the types). Keep it to erasable TypeScript and
-// import nothing.
+// A software WebAuthn authenticator on WebCrypto: it makes "none" attestations and
+// assertions the way a platform authenticator would. The tests use it, and so does
+// scripts/e2e.mjs, which imports this file directly (Node strips the types). Keep it to
+// erasable TypeScript and import nothing.
 //
 // Written independently of src/auth: it encodes what the server decodes, so a bug on one
 // side is not mirrored on the other.
@@ -67,9 +67,56 @@ export interface StoredCredential {
   signCount: number;
 }
 
+// The JSON form of PublicKeyCredentialRequestOptions, as the server sends it.
+export interface RequestOptionsJSON {
+  challenge: string;
+  rpId: string;
+  timeout?: number;
+  userVerification?: string;
+  allowCredentials?: { type: string; id: string }[];
+}
+
+// The JSON form of an authentication PublicKeyCredential, as public/app.js posts it.
+export interface AuthenticationResponseJSON {
+  id: string;
+  rawId: string;
+  type: string;
+  response: {
+    clientDataJSON: string;
+    authenticatorData: string;
+    signature: string;
+    userHandle: string;
+  };
+}
+
+export interface AuthenticateOptions {
+  // The page's origin, written into clientDataJSON.
+  origin: string;
+  // The passkey to use; by default the newest one registered for options.rpId.
+  credential?: StoredCredential;
+  // Each option below breaks one thing a relying party must check.
+  type?: string;
+  challenge?: string;
+  crossOrigin?: boolean;
+  // Hashed into authenticatorData instead of options.rpId.
+  rpId?: string;
+  // Rewrites the flags byte; UP (0x01) and UV (0x04) are set by default.
+  flags?: (flags: number) => number;
+  // The counter to report instead of the credential's own (0, as synced passkeys report).
+  signCount?: number;
+  // Rewrites authenticatorData before it is signed.
+  authData?: (authData: Uint8Array) => Uint8Array;
+  // Sends an ES256 signature as WebCrypto's raw r‖s instead of DER.
+  rawEcdsa?: boolean;
+  // Rewrites the finished signature.
+  signature?: (signature: Uint8Array) => Uint8Array;
+  userHandle?: Uint8Array;
+}
+
 export const FLAG_UP = 0x01;
 export const FLAG_UV = 0x04;
 export const FLAG_AT = 0x40;
+export const FLAG_ED = 0x80;
 
 export function toBase64url(bytes: Uint8Array): string {
   let binary = "";
@@ -137,6 +184,38 @@ export function encodeCbor(value: CborInput): Uint8Array {
   const out: number[] = [];
   encodeInto(out, value);
   return Uint8Array.from(out);
+}
+
+// A DER INTEGER: big-endian, no leading zero bytes, and a 0x00 in front when the high bit
+// is set so it doesn't read as negative.
+function derInteger(bytes: Uint8Array): number[] {
+  let start = 0;
+  while (start < bytes.length - 1 && bytes[start] === 0) start++;
+  const body = [...bytes.subarray(start)];
+  if ((body[0] ?? 0) & 0x80) body.unshift(0);
+  return [0x02, body.length, ...body];
+}
+
+// WebCrypto signs ECDSA as raw r‖s; WebAuthn sends a DER SEQUENCE of the two INTEGERs.
+export function ecdsaToDer(raw: Uint8Array): Uint8Array {
+  const half = raw.length / 2;
+  const body = [...derInteger(raw.subarray(0, half)), ...derInteger(raw.subarray(half))];
+  return Uint8Array.from([0x30, body.length, ...body]);
+}
+
+async function sign(
+  alg: CoseAlg,
+  privateKey: CryptoKey,
+  data: Uint8Array,
+  rawEcdsa = false,
+): Promise<Uint8Array> {
+  if (alg === -7) {
+    const signed = await crypto.subtle.sign({ name: "ECDSA", hash: "SHA-256" }, privateKey, data);
+    const raw = new Uint8Array(signed as ArrayBuffer);
+    return rawEcdsa ? raw : ecdsaToDer(raw);
+  }
+  const algorithm = alg === -257 ? "RSASSA-PKCS1-v1_5" : "Ed25519";
+  return new Uint8Array((await crypto.subtle.sign(algorithm, privateKey, data)) as ArrayBuffer);
 }
 
 interface KeyPair {
@@ -253,6 +332,49 @@ export class SoftAuthenticator {
       response: {
         clientDataJSON: toBase64url(new TextEncoder().encode(JSON.stringify(clientData))),
         attestationObject: toBase64url(attestationObject),
+      },
+    };
+  }
+
+  // navigator.credentials.get() for a discoverable credential, already in JSON form.
+  async authenticate(
+    options: RequestOptionsJSON,
+    tamper: AuthenticateOptions,
+  ): Promise<AuthenticationResponseJSON> {
+    const credential =
+      tamper.credential ?? this.credentials.findLast((stored) => stored.rpId === options.rpId);
+    if (!credential) throw new Error(`no credential for ${options.rpId}`);
+    const flags = (tamper.flags ?? ((value) => value))(FLAG_UP | FLAG_UV);
+    const count = tamper.signCount ?? credential.signCount;
+    const builtAuthData = concat(
+      await sha256(tamper.rpId ?? options.rpId),
+      [flags],
+      [count >>> 24, (count >>> 16) & 0xff, (count >>> 8) & 0xff, count & 0xff],
+    );
+    const authData = (tamper.authData ?? ((value) => value))(builtAuthData);
+    const clientDataJSON = new TextEncoder().encode(
+      JSON.stringify({
+        type: tamper.type ?? "webauthn.get",
+        challenge: tamper.challenge ?? options.challenge,
+        origin: tamper.origin,
+        crossOrigin: tamper.crossOrigin ?? false,
+      }),
+    );
+    // The signature covers authenticatorData followed by the hash of the client data.
+    const signed = concat(authData, await sha256(clientDataJSON));
+    const signature = (tamper.signature ?? ((value) => value))(
+      await sign(credential.alg, credential.privateKey, signed, tamper.rawEcdsa),
+    );
+    const id = toBase64url(credential.id);
+    return {
+      id,
+      rawId: id,
+      type: "public-key",
+      response: {
+        clientDataJSON: toBase64url(clientDataJSON),
+        authenticatorData: toBase64url(authData),
+        signature: toBase64url(signature),
+        userHandle: toBase64url(tamper.userHandle ?? credential.userHandle),
       },
     };
   }

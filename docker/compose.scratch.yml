@@ -1,0 +1,13 @@
+# Layered on docker-compose.yml for throwaway test instances: the browser smoke test
+# (scripts/browser-test.sh) and agents' e2e runs (CLAUDE.md).
+#
+#   docker compose -p <scratch> -f docker-compose.yml -f docker/compose.scratch.yml up -d --build
+#
+# Its own image name, so building the checked-out branch never retags the release image
+# that a real instance on the same Docker daemon would run. No restart, so an instance a
+# failed run leaves behind doesn't come back after a reboot.
+services:
+  beerdie:
+    image: beerdie-app:scratch
+    pull_policy: build
+    restart: "no"

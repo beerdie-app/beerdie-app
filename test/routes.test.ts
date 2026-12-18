@@ -3,7 +3,7 @@
 import { runInDurableObject } from "cloudflare:test";
 import { Hono } from "hono";
 import { expect, it } from "vitest";
-import { createSession } from "../src/auth/session";
+import { insertSession, newSession } from "../src/auth/session";
 import type { AppEnv } from "../src/http/context";
 import { ACCESS_LEVELS, mountRoutes, ROUTES, type Route } from "../src/http/routes";
 import { freshLeague, randomToken, setupAdmin, type TestLeague } from "./helpers/league";
@@ -23,9 +23,10 @@ async function call(league: TestLeague, route: Route, cookie?: string): Promise<
   if (route.method !== "GET") headers.set("Content-Type", "application/json");
   const response = await league.fetch(concretePath(route.path), init);
   const text = await response.text();
-  if (response.status === 303 && response.headers.get("location") === "/signin") {
-    return "redirect to sign-in";
-  }
+  // The guard redirects GETs only. A 303 to /signin from a POST is the handler's own
+  // answer (sign-out), and a guard that sent one would still fail: it isn't 401.
+  const redirected = response.status === 303 && response.headers.get("location") === "/signin";
+  if (route.method === "GET" && redirected) return "redirect to sign-in";
   if (response.status === 401 && text === "sign in first") return "sign in first";
   if (response.status === 403 && text === "admins only") return "admins only";
   return null;
@@ -39,16 +40,20 @@ function expected(route: Route, caller: Caller): Refusal {
   return route.access === "admin" ? "admins only" : null;
 }
 
-// A league after setup, with a session for its admin and for a member who isn't one.
+// A league after setup: its admin, and a member who isn't one. Each call to `cookie` makes
+// a new session, so a route that ends its session (sign-out) can't affect the next call.
 async function leagueWithCallers(): Promise<{
   league: TestLeague;
-  cookies: Record<Caller, string | undefined>;
+  cookie: (caller: Caller) => Promise<string | undefined>;
 }> {
   const token = randomToken();
   const league = await freshLeague({ SETUP_TOKEN: token });
-  const admin = await setupAdmin(league, { token });
-  const memberToken = await runInDurableObject(league.stub, async (_instance, state) => {
-    const { id } = state.storage.sql
+  await setupAdmin(league, { token });
+  const ids = await runInDurableObject(league.stub, (_instance, state) => {
+    const admin = state.storage.sql
+      .exec<{ id: number }>("SELECT id FROM players WHERE is_admin = 1")
+      .one();
+    const member = state.storage.sql
       .exec<{ id: number }>(
         `INSERT INTO players (display_name, webauthn_user_id, created_at)
          VALUES ('Bo', ?, ?) RETURNING id`,
@@ -56,14 +61,17 @@ async function leagueWithCallers(): Promise<{
         league.clock.now,
       )
       .one();
-    return createSession(state.storage.sql, id, league.clock.now);
+    return { admin: admin.id, member: member.id };
   });
   return {
     league,
-    cookies: {
-      anonymous: undefined,
-      member: `__Host-bd_session=${memberToken}`,
-      admin: admin.cookie,
+    async cookie(caller) {
+      if (caller === "anonymous") return undefined;
+      const session = await newSession();
+      await runInDurableObject(league.stub, (_instance, state) =>
+        insertSession(state.storage.sql, session, ids[caller], league.clock.now),
+      );
+      return `__Host-bd_session=${session.token}`;
     },
   };
 }
@@ -95,11 +103,11 @@ it("anonymous requests reach only public routes", async () => {
 });
 
 it("members reach every route except admin routes, and admins reach every route", async () => {
-  const { league, cookies } = await leagueWithCallers();
+  const { league, cookie } = await leagueWithCallers();
   for (const caller of ["member", "admin"] as const) {
     for (const route of ROUTES) {
       const label = `${caller}: ${route.method} ${route.path} (${route.access})`;
-      expect(await call(league, route, cookies[caller]), label).toBe(expected(route, caller));
+      expect(await call(league, route, await cookie(caller)), label).toBe(expected(route, caller));
     }
   }
 });
@@ -120,11 +128,12 @@ it("a session cookie that matches no session counts as anonymous", async () => {
 // Pages built from the session cookie must not be stored by a shared cache (a CDN or a
 // caching proxy in front of Docker) and replayed to someone else.
 it("responses from non-public routes are private to the session", async () => {
-  const { league, cookies } = await leagueWithCallers();
+  const { league, cookie } = await leagueWithCallers();
   for (const caller of ["anonymous", "member", "admin"] as const) {
     for (const route of ROUTES.filter(({ access }) => access !== "public")) {
       const label = `${caller}: ${route.method} ${route.path}`;
-      const headers = new Headers(cookies[caller] ? { Cookie: cookies[caller] } : {});
+      const value = await cookie(caller);
+      const headers = new Headers(value ? { Cookie: value } : {});
       const response = await league.fetch(concretePath(route.path), {
         method: route.method,
         headers,

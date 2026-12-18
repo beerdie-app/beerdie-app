@@ -12,6 +12,22 @@
   display names; request bodies, headers, cookies and query strings; error messages (V8
   copies input into parse errors). Log lines carry the route pattern only
   (`src/http/middleware.ts`).
+- Browser-test artifacts are data: Playwright traces, videos and error-context
+  snapshots record typed values, including the setup token. Turning one on in
+  `test/browser/playwright.config.ts` is a finding.
+
+## Forms and CSRF
+- `Referrer-Policy` stays `same-origin`. Under `no-referrer` browsers send `Origin: null`
+  with a plain form POST, and `originCheck` refuses every form. Changing it is a finding.
+- A new `<form method="post">` without a case in `test/browser/smoke.spec.ts` is a
+  finding: API tests set their own `Origin` and body encoding, so only a browser shows
+  what the form sends.
+
+## Queries
+- A query that runs on every request, sign-in, setup or invite redemption and filters or
+  deletes by a column must use an index, shown by an `EXPLAIN QUERY PLAN` test in
+  `test/migrations.test.ts`. A full scan there lets anyone who can repeat the request
+  make it cost more each time.
 
 ## Authorization
 - Every route in `src/` is registered through the route table in `src/http/routes.ts`

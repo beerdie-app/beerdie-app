@@ -77,8 +77,8 @@ standings and stats follow from confirmed results alone.
 - workerd cluster mode, or more than one container sharing a volume.
 - Scheduled or automatic backups, and tooling for Cloudflare's point-in-time recovery.
 - WebAuthn attestation formats other than `none`; algorithms other than ES256 and RS256.
-- A browser-automation test suite (Playwright etc.); a PR CI workflow (only the release
-  workflow is drafted).
+- A full browser-automation suite: one Chromium smoke test covers what only a browser
+  does (§5 "Browser"). A PR CI workflow (only the release workflow is drafted).
 - IP-based rate limiting, and storing IP addresses or user agents.
 - Internationalisation.
 
@@ -235,7 +235,7 @@ dependency.**
 token. It is stored as SHA-256 and sent as the cookie `__Host-bd_session`: `HttpOnly`,
 `Secure`, `SameSite=Lax`, `Path=/`. The session lasts 90 days and slides: `expires_at`
 is extended when more than a day has passed since `last_seen_at`. Sign-out deletes the
-row and the cookie.
+row and the cookie. Creating a session deletes the expired ones.
 
 **CSRF.** Every non-GET/HEAD request must carry an `Origin` header equal to the pinned
 origin, or it gets 403. Together with `SameSite=Lax`, that is the CSRF defence. There
@@ -450,6 +450,7 @@ package.json, package-lock.json, tsconfig.json, biome.json, vitest.config.ts
 wrangler.jsonc                 # DO binding LEAGUE → class League, sqlite migration, build.command
 .dev.vars.example              # SETUP_TOKEN=   (name only)
 Dockerfile, docker/config.capnp, docker-compose.yml
+docker/compose.scratch.yml     # throwaway test instances: own image name, no restart
 src/index.ts                   # Worker entry: assets + forward to DO
 src/league.ts                  # League DO: migrations, clock, Hono app
 src/db/migrations.ts, src/db/migrate.ts
@@ -462,9 +463,10 @@ src/admin/*.tsx, src/views/*.tsx
 src/export/{export,import}.ts
 src/generated/assets.ts        # build output, gitignored
 public/{app.js,sw.js,manifest.webmanifest,styles.css,offline.html,icons/}
-scripts/{build-assets.mjs,e2e.mjs,verify.sh}
+scripts/{build-assets.mjs,e2e.mjs,verify.sh,browser-test.sh}
 test/helpers/soft-authenticator.ts   # WebCrypto authenticator: makes "none" attestations and assertions
 test/**/*.test.ts
+test/browser/{smoke.spec.ts,playwright.config.ts,tsconfig.json}   # Chromium smoke test (Node)
 docs/self-hosting.md, docs/ci/release.yml, README.md
 ```
 
@@ -472,7 +474,14 @@ docs/self-hosting.md, docs/ci/release.yml, README.md
 
 - Runtime: `hono` only, which has 0 dependencies of its own.
 - Dev: `typescript`, `wrangler`, `vitest`, `@cloudflare/vitest-plugin`,
-  `@biomejs/biome`.
+  `@biomejs/biome`, `@playwright/test`.
+- `@playwright/test` was added in S3 (2026-12-18) for the browser smoke test.
+  - It brings `playwright` and `playwright-core`: three packages, no install scripts.
+  - It is pinned exactly, to the release of the `mcr.microsoft.com/playwright` image
+    that `scripts/browser-test.sh` pins by digest. The browsers come from that image,
+    never from `npx playwright install`, so no unpinned download sits outside npm's
+    cooldown and audit.
+  - The script refuses to run when the two versions differ; bump them together.
 - `@cloudflare/vitest-plugin` replaced `@cloudflare/vitest-pool-workers` at kickoff
   (2026-12-17): npm marks the old name deprecated ("renamed … will not receive future
   updates"), and its 0.23.0 pins transitive dependencies with 7 high-severity advisories.
@@ -506,7 +515,7 @@ docs/self-hosting.md, docs/ci/release.yml, README.md
 | Bundled Caddy / cloudflared | Doesn't help LAN/CGNAT setups (Caddy); ties Docker leagues back to Cloudflare (cloudflared). |
 | Build-from-source-only Docker | Not chosen: the published image is easier to update. |
 | Tarball + stock image | Not chosen: the published image is easier to update. |
-| Playwright | A heavy dev dependency; the soft authenticator covers the API flows. |
+| A full Playwright suite | The soft authenticator covers the API flows faster. Kept to a Chromium smoke test instead (changed in S3, 2026-12-18): S3's sign-out form failed in browsers while every API test passed, because the tests add the `Origin` header themselves. The npm cost turned out to be three packages; the browsers come from a pinned image. |
 | ESLint + Prettier | Hundreds of transitive packages; Biome instead. |
 
 ### 3.13 Defaults chosen without asking (review these)
@@ -518,7 +527,13 @@ docs/self-hosting.md, docs/ci/release.yml, README.md
 4. The submitter can withdraw their own open game.
 5. A confirm must match the game's current `revision`, or it gets 409.
 6. Sessions last 90 days, sliding, and the cookie is `SameSite=Lax` (`Strict` would
-   drop the cookie when someone taps a link from a chat app).
+   drop the cookie when someone taps a link from a chat app). A player's live sessions
+   have no cap (S3, 2026-12-18):
+   - A cap would sign real players out of their oldest devices.
+   - A member who scripts sign-ins only grows storage: the expiry index keeps other
+     sign-ins fast, and every row carries their player ID.
+   - Removing that member revokes their sessions.
+   - Revisit if the league ever admits strangers.
 7. Elo starts at 1000 with K = 32. A team's rating is the mean of its two players, and
    both players gain or lose the same amount.
 8. Pairs appear in the pairs table after 3 games together.
@@ -590,13 +605,13 @@ device), plaintext tokens.
 | Surface | Mitigation |
 | --- | --- |
 | `/setup` | Needs a token of ≥ 32 characters with ≥ 8 different ones, compared as hashes in constant time; its strength, not a rate limit, defeats guessing. Wrong tokens are counted (429 after 5 in 15 minutes), but the correct token always works, so nobody can lock the owner out. Disabled once used; reopens only when the token is rotated. Refuses if the token is unset or weak. |
-| Invite links | 256-bit tokens, hashed at rest, single-use, 7-day expiry, revocable. Carried in the URL fragment, with `Referrer-Policy: no-referrer`. Failed redemptions are counted (429 after 20 in 15 minutes), but a valid invite always works, so nobody can block new players. |
+| Invite links | 256-bit tokens, hashed at rest, single-use, 7-day expiry, revocable. Carried in the URL fragment, which no `Referer` ever includes, and `Referrer-Policy: same-origin` keeps any `Referer` from leaving the site. Failed redemptions are counted (429 after 20 in 15 minutes), but a valid invite always works, so nobody can block new players. |
 | Hand-written WebAuthn | Full checks as in §3.4. A negative test for every check. `security-reviewer` runs on S2 and S3. |
 | Sessions | 256-bit tokens, hashed at rest, `__Host-` cookie with `HttpOnly`, `Secure` and `SameSite=Lax`. Revoked on removal, re-enroll and sign-out. |
 | CSRF | The `Origin` header must equal the pinned origin on every unsafe method. |
 | XSS | Hono JSX escaping, no raw HTML, and the CSP `default-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'`. |
 | Clickjacking | `frame-ancestors 'none'`. |
-| Other headers | `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and a `Permissions-Policy` that disables camera, mic and geolocation. |
+| Other headers | `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`, and a `Permissions-Policy` that disables camera, mic and geolocation. `same-origin`, not `no-referrer`: under `no-referrer` browsers send `Origin: null` with a plain form POST, so the CSRF check refused every form (sign-out first); changed in S3, 2026-12-18. |
 | Authorization | Each route declares its access level, enforced and tested by walking the route table (§3.4). Participant, submitter and admin checks happen in the service layer, not only in the UI. |
 | Host confusion | Requests to other hosts get a 308 redirect (GET) or a 403. |
 | Abuse by a member | Open-game cap, body limits, rate limits on setup and invites. |
@@ -629,7 +644,8 @@ console.
 
 Tests run in the Workers runtime with `@cloudflare/vitest-plugin` against a real
 DO SQLite database. The clock is injected. Passkeys use `test/helpers/soft-authenticator.ts`.
-Nothing is mocked except the clock.
+Nothing is mocked except the clock. The browser smoke test (below) runs Chromium against a
+real container instead.
 
 **Runtime and storage**
 
@@ -642,7 +658,8 @@ Nothing is mocked except the clock.
 - `docker/config.capnp` and `wrangler.jsonc` declare the same compatibility date.
 - Static assets are served with the correct content type and an ETag, and a matching
   `If-None-Match` gets 304.
-- Every response carries the CSP, `nosniff`, `no-referrer` and `noindex` headers.
+- Every response carries the CSP, `nosniff`, `Referrer-Policy: same-origin` and `noindex`
+  headers.
 - A request log line contains the route pattern, not the raw path, query or body.
 
 **Setup and recovery**
@@ -684,6 +701,7 @@ Nothing is mocked except the clock.
 
 - An expired session redirects to `/signin`.
 - Sign-out deletes the session server-side.
+- A new session deletes the expired ones.
 - Removing a player revokes their sessions immediately.
 - A POST without `Origin`, or with a foreign `Origin`, gets 403.
 - The route-table walk: anonymous requests reach only public routes, members get 403 on
@@ -698,7 +716,7 @@ Nothing is mocked except the clock.
 - The 21st failed redemption within 15 minutes gets 429. A valid invite still works
   while the limit holds.
 - The invite token appears in no log line (logs captured).
-- A re-enroll invite revokes old passkeys and sessions.
+- A re-enroll invite revokes old passkeys and sessions; the old passkey can't sign in.
 - Promote and demote work. Demoting or removing the last admin is refused.
 - Remove with anonymize shows "Former player N" in standings; the history stays intact.
 - A display name that differs from an existing one only in case (non-ASCII too),
@@ -771,8 +789,16 @@ Nothing is mocked except the clock.
   `/signin`, `/admin/export` and non-GET requests, and accepts member navigations.
 - The manifest is valid JSON with the required fields.
 - Every member page shows the pending-count badge.
-- A manual checklist (in `docs/self-hosting.md`): install, offline banner, write buttons
-  disabled offline, sign-out clears the cache, the HTTPS warning over plain HTTP.
+- Browser cases (in `test/browser/`, see "Browser" below):
+  - offline, a cached member page shows the "as of" banner;
+  - write forms are disabled offline;
+  - sign-out clears every cache;
+  - Chrome reports the app installable.
+- A manual checklist (in `docs/self-hosting.md`) for what a browser test can't do:
+  setup and sign-in with a real platform passkey (iCloud Keychain on iOS, Google
+  Password Manager on Android), installing on a phone, the app badge, iOS Safari, and
+  the HTTPS warning over plain HTTP on a LAN address (`localhost` counts as secure, so
+  the browser test can't reach it).
 
 **Export and import**
 
@@ -791,6 +817,29 @@ Nothing is mocked except the clock.
   - an enum value is invalid.
 - A rejected import leaves the database empty (transaction rollback).
 
+**Browser (Chromium smoke test, `npm run test:browser`)**
+
+What the API tests can't see, because they choose the headers themselves.
+- **How it runs.** `scripts/browser-test.sh` starts a fresh container on a scratch
+  volume with a throwaway `SETUP_TOKEN`, then runs Chromium from the pinned Playwright
+  image. Chrome's virtual authenticator stands in for the device.
+- **What it can't touch.**
+  - The scratch instance is built under its own image name
+    (`docker/compose.scratch.yml`), never the release tag.
+  - The Playwright container mounts the checkout read-only, with only `test-results/`
+    writable.
+  - Failure output holds no page snapshot (`PLAYWRIGHT_NO_COPY_PROMPT`), because the
+    snapshot would copy the typed setup token.
+- **Shared check.** Every step fails on a console error or an uncaught exception: a CSP
+  violation, a failed request, or an error in `app.js`.
+- **Cases** (one page, in order):
+  - setup registers a passkey and lands signed in, with the session cookie stored as
+    `HttpOnly`, `Secure` and `SameSite=Lax`;
+  - sign-out, a plain form post, carries the page's `Origin` (not `null`) and ends the
+    session;
+  - the passkey signs back in with no username;
+  - from S13, the PWA cases listed under "PWA" above.
+
 ## 6. Verification
 
 **One command:**
@@ -801,7 +850,9 @@ npm run verify        # runs scripts/verify.sh
 
 `scripts/verify.sh` exits non-zero on the first failure. It:
 
-1. Runs `npm run lint && npm run typecheck && npm test`.
+1. Runs `npm run lint && npm run typecheck && npm test && npm run test:browser`. The
+   browser test starts and removes its own container, so it runs before step 3 claims
+   port 8080.
 2. Builds the bundle with `wrangler deploy --dry-run --outdir dist`, then builds the
    image with `docker build -t beerdie-app:verify .`.
 3. Generates a throwaway `SETUP_TOKEN` (random per run, never a real credential). It
@@ -898,15 +949,17 @@ It does not build S1.
     and the container, and `security-reviewer` findings on the WebAuthn code are
     resolved.
 
-- [ ] **S3: Passkey sign-in and sign-out** — a registered player signs in with a
+- [x] **S3: Passkey sign-in and sign-out** — a registered player signs in with a
   discoverable passkey (no username) and signs out; sessions slide and expire.
   - Depends on: S2
   - Tests: "signs in with ES256", "signs in with RS256", every WebAuthn authentication
     negative case in §5, "accepts zero sign counts", "rejects sign-count regression",
     "expired session redirects to sign-in", "session expiry slides after a day",
-    "sign-out deletes the session server-side"
+    "sign-out deletes the session server-side", "a new session deletes expired ones",
+    and the browser smoke test in §5 (both added in S3, 2026-12-18)
   - Done when: the tests pass, `e2e.mjs` signs the admin out and back in against both
-    runtimes, and `security-reviewer` findings are resolved.
+    runtimes, `npm run test:browser` passes, and `security-reviewer` findings are
+    resolved.
 
 - [ ] **S4: Invite players** — an admin creates a new-player invite link (token in the
   fragment), and the invitee enrolls a passkey and is signed in. Members see the player
@@ -932,10 +985,15 @@ It does not build S1.
   `SETUP_TOKEN` reopens setup once to recover admin.
   - Depends on: S4
   - Tests: "promote and demote admins", "cannot demote or remove the last admin",
-    "re-enroll invite revokes old passkeys and sessions", "removing a player revokes
-    their sessions", "anonymized player shows as Former player N", "rotated token
-    reopens setup once and revokes the chosen player's old passkeys", "every admin
-    action writes an audit row"
+    "re-enroll invite revokes old passkeys and sessions", "an old passkey can't sign in
+    after re-enroll", "removing a player revokes their sessions", "anonymized player
+    shows as Former player N", "rotated token reopens setup once and revokes the chosen
+    player's old passkeys", "every admin action writes an audit row"
+  - Note: "an old passkey can't sign in after re-enroll" reaches sign-in's "unknown
+    credential" check. A revocation that lands during the signature check's await
+    can't be staged deterministically. So sign-in's in-transaction re-check covers it
+    with the same query and error as a removed player ("removed player or revoked
+    passkey"), and the removed-player test pins that branch (S3, 2026-12-18).
   - Done when: the tests pass, and the recovery flow works in the container (restarted
     with a new `SETUP_TOKEN`).
 
@@ -1013,9 +1071,12 @@ It does not build S1.
   - Depends on: S8
   - Tests: "sw.js is served no-cache", "cache policy rejects setup, invite, signin,
     export and non-GET", "cache policy accepts member navigations", "manifest has the
-    required fields", "insecure context shows the passkeys-need-HTTPS page"
-  - Done when: the tests pass, and the manual PWA checklist passes in Chrome on
-    `wrangler dev` (localhost).
+    required fields", "insecure context shows the passkeys-need-HTTPS page", and the
+    browser cases in §5 "PWA": "offline, a cached member page shows the 'as of'
+    banner", "write forms are disabled offline", "sign-out clears every cache", "Chrome
+    reports the app installable" (moved from the manual checklist in S3, 2026-12-18)
+  - Done when: the tests pass, `npm run test:browser` passes, and the manual PWA
+    checklist, now only what a browser test can't do, passes on a phone.
 
 - [ ] **S14: Export** — admins download a versioned JSON export with no credential
   material.
@@ -1049,7 +1110,7 @@ It does not build S1.
   - Depends on: S1–S15
   - Tests: "e2e full phase passes in the container", "after-restart phase passes",
     "import phase passes in a fresh container", "full phase passes on wrangler dev",
-    `zizmor docs/ci` reports nothing
+    "browser smoke test passes" (§6 step 1), `zizmor docs/ci` reports nothing
   - Done when: `npm run verify` exits 0 with its output shown, the manual Cloudflare
     Deploy-button run passes, and `e2e.mjs --phase health` passes through each HTTPS
     recipe. That last check is manual, since Tunnel and Serve need accounts. A
