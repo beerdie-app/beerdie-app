@@ -2,7 +2,7 @@
 #
 # Put the settings in a `.env` file next to this one (`chmod 600 .env`), not on the command
 # line, where SETUP_TOKEN would land in your shell history:
-#   SETUP_TOKEN=<24 or more random characters>
+#   SETUP_TOKEN=<32 or more random characters: run `openssl rand -base64 32`>
 #   PUBLIC_ORIGIN=https://league.example
 # then run `docker compose up -d`.
 #

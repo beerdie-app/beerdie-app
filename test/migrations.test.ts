@@ -38,8 +38,17 @@ it("applies migrations to an empty database", async () => {
   await runInDurableObject(stub, (_instance, state) => {
     expect(appliedVersions(state.storage)).toEqual(ALL_VERSIONS);
     expect(schema(state.storage).map(({ type, name }) => `${type} ${name}`)).toEqual([
+      "index passkeys_player",
+      "index sessions_player",
+      "table challenges",
       "table meta",
+      "table passkeys",
+      "table players",
+      "table rate_limits",
+      "table rules",
       "table schema_migrations",
+      "table seasons",
+      "table sessions",
     ]);
     expect(metaRows(state.storage).map(({ key }) => key)).toEqual(["created_at", "instance_id"]);
   });

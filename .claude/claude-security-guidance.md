@@ -7,11 +7,25 @@
 ## Data handling
 - Never log request bodies, `email`, `password`, `token`, or any `*_secret` field at any
   level.
-- TODO: point at your data-classification doc and name the fields that must be redacted.
+- Data classification is SPEC.md §4 (Data stored, Never stored, Redacted). Never logged:
+  setup, invite and session tokens; WebAuthn challenges, credentials and client data;
+  display names; request bodies, headers, cookies and query strings; error messages (V8
+  copies input into parse errors). Log lines carry the route pattern only
+  (`src/http/middleware.ts`).
 
 ## Authorization
-- TODO: state the authorization invariant, e.g. "every route under /admin calls
-  requireRole('admin') before any data access" or "object lookups scope by tenant".
+- Every route in `src/` is registered through the route table in `src/http/routes.ts`
+  with an access level (`public`, `member`, `participant`, `submitter`, `admin`);
+  `mountRoutes` refuses to start without one. A route added any other way is a finding.
+- Participant, submitter and admin checks are repeated in the service layer, not only in
+  the route guard or the UI.
+- Responses from non-public routes carry `Cache-Control: private` and `Vary: Cookie`
+  (set by the guard), so no shared cache replays one member's page to someone else.
+
+## Authentication
+- A new or changed check in `src/auth/**` that rejects a request needs a test that fails
+  only that check and asserts which check fired (a specific error, or status plus error
+  code). Missing one is a finding.
 
 ## Cryptography
 - Token and signature comparison uses a constant-time function, never `===` or `==`.

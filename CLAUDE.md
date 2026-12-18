@@ -23,7 +23,8 @@ four players must confirm the game.
 | Build | `npm run build` (`wrangler deploy --dry-run --outdir dist`; no account needed) |
 | Docker (build + run) | `npm run build && PUBLIC_ORIGIN=http://localhost:8080 docker compose up -d --build` (http://localhost:8080) |
 | Docker restart / stop | `docker compose restart` / `docker compose down` (`-v` also deletes the data volume) |
-| E2E | `node scripts/e2e.mjs --base http://localhost:8080 --phase health [--state /tmp/e2e.json]` (8787 for `npm run dev`) |
+| E2E | `node scripts/e2e.mjs --base http://localhost:8080 --phase health [--state /tmp/e2e.json]` (8787 for `npm run dev`). `--phase setup` needs a fresh instance, and its token in `SETUP_TOKEN` or typed at the prompt |
+| E2E setup (agents) | Fresh instance, throwaway token: `export SETUP_TOKEN="$(openssl rand -base64 32)"`, then `npx wrangler dev --persist-to "$(mktemp -d)" --var "SETUP_TOKEN:$SETUP_TOKEN"` (or the same env for `docker compose -p <scratch> up`). Never read a token from `.env*`; running setup against a real deployment is the user's job, at the prompt. |
 
 Prefer running a single test file over the whole suite while iterating. Toolchain:
 Node 26 with its bundled npm 11. Tests run inside workerd via `@cloudflare/vitest-plugin`.
@@ -48,7 +49,16 @@ Node 26 with its bundled npm 11. Tests run inside workerd via `@cloudflare/vites
   (`@simplewebauthn/server` pulls 10 transitive packages). Biome, not ESLint + Prettier.
 - Tests use `@cloudflare/vitest-plugin`, not `@cloudflare/vitest-pool-workers`: the
   latter is deprecated and pins vulnerable dependencies (swapped at kickoff, 2026-12-17).
-- TODO: misleading code: a pattern that is everywhere but must not be copied
+- **Misleading:** the S1 tests call `exports.default.fetch` on the shared `league` DO.
+  Don't copy that for anything the DO answers: it follows redirects (a 303 comes back as
+  its target's 404), every test in the file shares one database with the default config,
+  and POSTs without `Origin` get 403. Use `freshLeague()` from `test/helpers/league.ts`
+  (own database, injected clock and config, `redirect: "manual"`, `Origin` set). Keep
+  `exports.default.fetch` for the Worker entry itself (assets, forwarding).
+- **Deliberate duplication:** test helpers re-implement what they check
+  (`soft-authenticator.ts` encodes CBOR/base64url; `headers.ts` writes out the headers)
+  instead of importing from `src/`, so tests don't check the code against itself.
+  `soft-authenticator.ts` must import nothing: `scripts/e2e.mjs` loads it in plain Node.
 
 ## Conventions
 

@@ -6,8 +6,13 @@
 // Phases are added slice by slice (SPEC.md §6). --state carries facts between runs: the
 // health phase records instanceId on its first run, and later runs (after a container
 // restart, say) assert it is unchanged. The file is written only when a phase passes.
+//
+// The setup phase needs a fresh instance and its setup token: from SETUP_TOKEN in the
+// environment, or typed at a prompt (not echoed) when run in a terminal.
 import { readFile, writeFile } from "node:fs/promises";
 import { parseArgs } from "node:util";
+// TypeScript, run directly: Node strips the types. The tests use the same authenticator.
+import { SoftAuthenticator } from "../test/helpers/soft-authenticator.ts";
 
 // SPEC.md §4: on every response.
 const SECURITY_HEADERS = {
@@ -45,20 +50,20 @@ async function health({ request, state }) {
   check(UUID.test(String(body.instanceId)), `/health: instanceId is ${body.instanceId}`);
   console.log(`ok   /health: schemaVersion ${body.schemaVersion}, instanceId ${body.instanceId}`);
 
-  const index = await request("/");
-  check(index.status === 200, `/: status ${index.status}, expected 200`);
-  checkSecurityHeaders(index, "/");
+  const asset = await request("/app.js");
+  check(asset.status === 200, `/app.js: status ${asset.status}, expected 200`);
+  checkSecurityHeaders(asset, "/app.js");
   check(
-    index.headers.get("content-type")?.startsWith("text/html"),
-    `/: content-type ${index.headers.get("content-type")}`,
+    asset.headers.get("content-type")?.startsWith("text/javascript"),
+    `/app.js: content-type ${asset.headers.get("content-type")}`,
   );
-  const etag = index.headers.get("etag");
-  check(etag, "/: no ETag");
-  await index.arrayBuffer();
-  const revalidated = await request("/", { headers: { "If-None-Match": etag } });
-  check(revalidated.status === 304, `/ with If-None-Match: status ${revalidated.status}`);
-  checkSecurityHeaders(revalidated, "/ (304)");
-  console.log("ok   /: static index page, ETag and 304");
+  const etag = asset.headers.get("etag");
+  check(etag, "/app.js: no ETag");
+  await asset.arrayBuffer();
+  const revalidated = await request("/app.js", { headers: { "If-None-Match": etag } });
+  check(revalidated.status === 304, `/app.js with If-None-Match: status ${revalidated.status}`);
+  checkSecurityHeaders(revalidated, "/app.js (304)");
+  console.log("ok   /app.js: embedded asset, ETag and 304");
 
   if (state) {
     if (state.instanceId === undefined) {
@@ -74,7 +79,112 @@ async function health({ request, state }) {
   }
 }
 
-const PHASES = { health };
+// Reads a line from the terminal without echoing it.
+function promptHidden(question) {
+  const { stdin, stdout } = process;
+  return new Promise((resolve, reject) => {
+    let value = "";
+    const finish = () => {
+      stdin.off("data", onData);
+      stdin.setRawMode(false);
+      stdin.pause();
+      stdout.write("\n");
+    };
+    const onData = (chunk) => {
+      for (const char of chunk) {
+        if (char === "\r" || char === "\n") {
+          finish();
+          resolve(value);
+          return;
+        }
+        if (char === "\u0003") {
+          finish();
+          reject(new Error("cancelled"));
+          return;
+        }
+        value = char === "\u007f" || char === "\b" ? value.slice(0, -1) : value + char;
+      }
+    };
+    stdout.write(question);
+    stdin.setEncoding("utf8");
+    stdin.setRawMode(true);
+    stdin.resume();
+    stdin.on("data", onData);
+  });
+}
+
+async function setupToken() {
+  if (process.env.SETUP_TOKEN) return process.env.SETUP_TOKEN;
+  check(process.stdin.isTTY, "setup: set SETUP_TOKEN, or run in a terminal to be prompted");
+  return promptHidden("Setup token: ");
+}
+
+// SPEC.md §3.4: the first admin registers a passkey with the setup token and lands signed
+// in on the members-only home page. Needs an instance where setup hasn't run.
+async function setup({ request, base }) {
+  const token = await setupToken();
+  const origin = base.origin;
+  const postJson = (path, body, headers = { Origin: origin }) =>
+    request(path, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", ...headers },
+      body: JSON.stringify(body),
+    });
+
+  const page = await request("/setup");
+  check(page.status === 200, `/setup: status ${page.status}, expected 200 (is setup done?)`);
+  checkSecurityHeaders(page, "/setup");
+  check((await page.text()).includes('data-webauthn="register"'), "/setup: no setup form");
+  console.log("ok   /setup: setup form");
+
+  const crossOrigin = await postJson("/setup/options", { token, displayName: "Ada" }, {});
+  check(
+    crossOrigin.status === 403,
+    `POST without Origin: status ${crossOrigin.status}, expected 403`,
+  );
+  await crossOrigin.arrayBuffer();
+  const wrong = await postJson("/setup/options", { token: `${token}-wrong`, displayName: "Ada" });
+  check(wrong.status === 403, `wrong setup token: status ${wrong.status}, expected 403`);
+  await wrong.arrayBuffer();
+  console.log("ok   POST without Origin and a wrong setup token are both 403");
+
+  const started = await postJson("/setup/options", { token, displayName: "Ada" });
+  check(started.status === 200, `/setup/options: status ${started.status}, expected 200`);
+  const options = await started.json();
+  check(options.rp?.id === base.hostname, `RP ID is ${options.rp?.id}, expected ${base.hostname}`);
+  const credential = await new SoftAuthenticator(-7).register(options, { origin });
+  const registered = await postJson("/setup/register", credential);
+  const reply = await registered.json();
+  check(
+    registered.status === 200,
+    `/setup/register: status ${registered.status}, ${JSON.stringify(reply)}`,
+  );
+  check(reply.redirect === "/", `/setup/register: redirect ${reply.redirect}`);
+  const session = /^__Host-bd_session=([A-Za-z0-9_-]{43});/.exec(
+    registered.headers.get("set-cookie") ?? "",
+  );
+  check(session, "/setup/register: no __Host-bd_session cookie");
+  console.log("ok   Ada registered an ES256 passkey and got a session");
+
+  const home = await request("/", { headers: { Cookie: `__Host-bd_session=${session[1]}` } });
+  check(home.status === 200, `/ signed in: status ${home.status}, expected 200`);
+  checkSecurityHeaders(home, "/");
+  check((await home.text()).includes("Signed in as Ada"), "/ signed in: no greeting for Ada");
+  const anonymous = await request("/");
+  check(
+    anonymous.status === 303 && anonymous.headers.get("location") === "/signin",
+    `/ anonymous: status ${anonymous.status}, location ${anonymous.headers.get("location")}`,
+  );
+  await anonymous.arrayBuffer();
+  console.log("ok   /: members only; Ada lands signed in");
+
+  const closed = await request("/setup");
+  check(closed.status === 404, `/setup after setup: status ${closed.status}, expected 404`);
+  await closed.arrayBuffer();
+  console.log("ok   /setup is 404 once used");
+}
+
+const PHASES = { health, setup };
 
 const USAGE = `usage: node scripts/e2e.mjs --base <url> --phase <${Object.keys(PHASES).join("|")}> [--state <file>]`;
 
@@ -104,7 +214,7 @@ async function main() {
   }
 
   const request = (path, init) => fetch(new URL(path, base), { redirect: "manual", ...init });
-  await PHASES[values.phase]({ request, state });
+  await PHASES[values.phase]({ request, state, base });
 
   if (values.state) await writeFile(values.state, `${JSON.stringify(state, null, 2)}\n`);
   console.log(`e2e ${values.phase}: passed against ${base.origin}`);

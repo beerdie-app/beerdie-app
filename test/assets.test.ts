@@ -1,19 +1,20 @@
 import { exports } from "cloudflare:workers";
 import { expect, it } from "vitest";
 
-const INDEX = "https://beerdie.test/";
+// Any embedded file will do; app.js is one the app always ships.
+const ASSET = "https://beerdie.test/app.js";
 
 it("serves embedded assets with ETag and 304", async () => {
-  const response = await exports.default.fetch(INDEX);
+  const response = await exports.default.fetch(ASSET);
   expect(response.status).toBe(200);
-  expect(response.headers.get("content-type")).toBe("text/html; charset=utf-8");
+  expect(response.headers.get("content-type")).toBe("text/javascript; charset=utf-8");
   expect(response.headers.get("cache-control")).toBe("no-cache");
   const etag = response.headers.get("etag") ?? "";
   expect(etag).toMatch(/^"[A-Za-z0-9_-]{16,}"$/);
-  expect(await response.text()).toMatch(/^<!doctype html>/i);
+  expect(await response.text()).toMatch(/^\/\/ @ts-check\n/);
 
   for (const ifNoneMatch of [etag, `W/${etag}`, `"stale", ${etag}`, "*"]) {
-    const notModified = await exports.default.fetch(INDEX, {
+    const notModified = await exports.default.fetch(ASSET, {
       headers: { "If-None-Match": ifNoneMatch },
     });
     expect(notModified.status, ifNoneMatch).toBe(304);
@@ -21,11 +22,11 @@ it("serves embedded assets with ETag and 304", async () => {
     expect(await notModified.text(), ifNoneMatch).toBe("");
   }
 
-  const changed = await exports.default.fetch(INDEX, { headers: { "If-None-Match": '"stale"' } });
+  const changed = await exports.default.fetch(ASSET, { headers: { "If-None-Match": '"stale"' } });
   expect(changed.status).toBe(200);
-  expect(await changed.text()).toMatch(/^<!doctype html>/i);
+  expect(await changed.text()).toMatch(/^\/\/ @ts-check\n/);
 
-  const head = await exports.default.fetch(INDEX, { method: "HEAD" });
+  const head = await exports.default.fetch(ASSET, { method: "HEAD" });
   expect(head.status).toBe(200);
   expect(head.headers.get("etag")).toBe(etag);
   expect(await head.text()).toBe("");

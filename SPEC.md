@@ -141,7 +141,7 @@ browser ──HTTPS──▶ Worker entry (src/index.ts)
 | --- | --- |
 | `schema_migrations` | `version` PK — one row per applied migration, written by the runner (§3.2) |
 | `meta` | `key` PK, `value` — `instance_id`, `origin`, `setup_token_hash`, `created_at` |
-| `players` | `id` PK, `display_name` UNIQUE COLLATE NOCASE, `webauthn_user_id` BLOB (16 random bytes), `is_admin`, `status` (`active`/`removed`), `anonymized`, `created_at`, `removed_at` |
+| `players` | `id` PK, `display_name` UNIQUE COLLATE NOCASE, `display_name_key` UNIQUE (added in S4; see §3.13 #11), `webauthn_user_id` BLOB (16 random bytes), `is_admin`, `status` (`active`/`removed`), `anonymized`, `created_at`, `removed_at` |
 | `passkeys` | `id` PK, `player_id` FK, `credential_id` BLOB UNIQUE, `public_key_jwk`, `alg` (-7/-257), `sign_count`, `created_at`, `last_used_at` |
 | `sessions` | `token_hash` BLOB PK, `player_id` FK, `created_at`, `expires_at`, `last_seen_at` |
 | `invites` | `token_hash` BLOB PK, `kind` (`new`/`reenroll`), `display_name` (new), `player_id` (reenroll), `created_by`, `created_at`, `expires_at`, `used_at`, `revoked_at` |
@@ -173,10 +173,16 @@ in `meta.origin` (Cloudflare). The RP ID is that origin's hostname.
 
 **Setup (`/setup`).**
 
-- If `SETUP_TOKEN` is unset or shorter than 24 characters, the page explains this and
-  refuses.
+- If `SETUP_TOKEN` is unset, shorter than 32 characters, or has fewer than 8 different
+  characters, the page explains this, suggests `openssl rand -base64 32`, and refuses.
 - Otherwise the user enters the token. The server compares SHA-256 hashes in constant
-  time. Failed attempts are rate-limited to 5 per 15 minutes globally (`rate_limits`).
+  time.
+- The correct token is always accepted. Wrong tokens are counted globally
+  (`rate_limits`), and after 5 in 15 minutes they get 429 instead of 403.
+  - The count is only a signal to clients, not a brute-force defence: anyone can fill a
+    global count, so refusing the correct token as well would let them lock the owner
+    out of setup and recovery indefinitely.
+  - Guessing is stopped by the token's strength instead (changed after S2, 2026-12-18).
 - On success: the user enters a display name (or picks an imported player, see §3.9)
   and registers a passkey. That player becomes admin, "Season 1" and the default rules
   are created, and the token's hash is stored in `meta.setup_token_hash`.
@@ -197,7 +203,12 @@ This is audited.
   reaches the server in a URL, a log line, or a `Referer`. `public/app.js` reads the
   fragment and POSTs it.
 - A successful `reenroll` revokes the player's existing passkeys and sessions.
-- Failed token redemptions are rate-limited to 20 per 15 minutes globally.
+- A valid invite (unused, unexpired, not revoked) is always accepted. Failed
+  redemptions are counted globally, and after 20 in 15 minutes they get 429.
+  - As with setup, the count is only a signal to clients. The token's 256 bits defeat
+    guessing.
+  - Refusing valid invites once the count is full would let anyone stop new players
+    from joining (changed after S2, 2026-12-18).
 - Admins can list and revoke unused invites.
 
 **WebAuthn (`src/auth/webauthn.ts`, `src/auth/cbor.ts`) — hand-written, no
@@ -418,6 +429,10 @@ and the form re-renders with the errors next to the fields.
     image).
 - **HTTPS for Docker** is brought by the league, never bundled. `docs/self-hosting.md`
   has tested recipes for Cloudflare Tunnel, Caddy, and Tailscale Serve.
+  - Each recipe forwards the original `Host` header, and says how that proxy does it.
+  - Host pinning (§3.4) redirects any other host to `PUBLIC_ORIGIN`. So a proxy that
+    rewrites `Host` (nginx's `proxy_pass` does by default) sends every request into a
+    redirect loop.
 - **Release workflow.** It is drafted at `docs/ci/release.yml`, because Claude cannot
   write `.github/workflows/`; a person reviews it and moves it there.
   - Trigger: a `v*` tag push.
@@ -509,14 +524,24 @@ docs/self-hosting.md, docs/ci/release.yml, README.md
 8. Pairs appear in the pairs table after 3 games together.
 9. Default rules: target 7, win by 2, sinks are tally only.
 10. `played_at` is the time of the first submission; edits keep it.
-11. Display names are 1–24 characters after trimming, unique case-insensitively, with no
-    control characters.
+11. Display names (tightened in S4, 2026-12-18):
+    - **Normalized:** trimmed, NFC, and runs of whitespace inside collapsed to one space.
+    - **Length:** 1–24 characters after that.
+    - **Rejected characters:** anything in Unicode category C: control, format
+      (zero-width and bidi marks), surrogate, private use, unassigned. This also
+      rejects emoji joined with a zero-width joiner; single emoji are fine.
+    - **Uniqueness:** checked on `display_name_key`, the name lowercased and then
+      NFKC-normalized. Names that differ only in case (non-ASCII too), width or
+      composed form are duplicates.
+    - **Not caught:** look-alikes across scripts, such as Cyrillic "А" and Latin "A".
 12. Using a `reenroll` invite revokes the player's old passkeys and sessions.
 13. User verification is required on every passkey ceremony.
 14. The origin is pinned from `PUBLIC_ORIGIN`, otherwise from the first successful
     `/setup`.
-15. `SETUP_TOKEN` must be at least 24 characters. Failed attempts: 5 per 15 minutes
-    globally. Invite failures: 20 per 15 minutes.
+15. `SETUP_TOKEN` must be at least 32 characters, at least 8 of them different. Wrong
+    tokens: 429 after 5 in 15 minutes globally, but the correct token is always
+    accepted. Failed invite redemptions: 429 after 20 in 15 minutes globally, but a
+    valid invite is always accepted.
 16. Invites last 7 days; WebAuthn challenges 5 minutes.
 17. Imports are capped at 5 MB and allowed only on a fresh instance.
 18. Removed players stay in history. Anonymizing renames them to "Former player N".
@@ -564,8 +589,8 @@ device), plaintext tokens.
 
 | Surface | Mitigation |
 | --- | --- |
-| `/setup` | Needs a ≥ 24-character token, compared as hashes in constant time. Global failure rate limit. Disabled once used; reopens only when the token is rotated. Refuses if the token is unset. |
-| Invite links | 256-bit tokens, hashed at rest, single-use, 7-day expiry, revocable. Carried in the URL fragment, with `Referrer-Policy: no-referrer`. |
+| `/setup` | Needs a token of ≥ 32 characters with ≥ 8 different ones, compared as hashes in constant time; its strength, not a rate limit, defeats guessing. Wrong tokens are counted (429 after 5 in 15 minutes), but the correct token always works, so nobody can lock the owner out. Disabled once used; reopens only when the token is rotated. Refuses if the token is unset or weak. |
+| Invite links | 256-bit tokens, hashed at rest, single-use, 7-day expiry, revocable. Carried in the URL fragment, with `Referrer-Policy: no-referrer`. Failed redemptions are counted (429 after 20 in 15 minutes), but a valid invite always works, so nobody can block new players. |
 | Hand-written WebAuthn | Full checks as in §3.4. A negative test for every check. `security-reviewer` runs on S2 and S3. |
 | Sessions | 256-bit tokens, hashed at rest, `__Host-` cookie with `HttpOnly`, `Secure` and `SameSite=Lax`. Revoked on removal, re-enroll and sign-out. |
 | CSRF | The `Origin` header must equal the pinned origin on every unsafe method. |
@@ -622,9 +647,11 @@ Nothing is mocked except the clock.
 
 **Setup and recovery**
 
-- Setup refuses when `SETUP_TOKEN` is unset, and when it is shorter than 24 characters.
+- Setup refuses when `SETUP_TOKEN` is unset, shorter than 32 characters, or has fewer
+  than 8 different characters.
 - A wrong token gets 403. The sixth failure within 15 minutes gets 429. The window
   resets after 15 minutes.
+- The correct token still completes setup while the failure limit holds.
 - The correct token plus passkey registration creates an admin, Season 1, default rules,
   and a session.
 - `/setup` gets 404 after setup while the token is unchanged.
@@ -668,12 +695,15 @@ Nothing is mocked except the clock.
 - A new-player invite enrolls a player and signs them in.
 - Using the same invite twice fails the second time. An expired invite fails. A revoked
   invite fails.
-- The 21st failed redemption within 15 minutes gets 429.
+- The 21st failed redemption within 15 minutes gets 429. A valid invite still works
+  while the limit holds.
 - The invite token appears in no log line (logs captured).
 - A re-enroll invite revokes old passkeys and sessions.
 - Promote and demote work. Demoting or removing the last admin is refused.
 - Remove with anonymize shows "Former player N" in standings; the history stays intact.
-- A duplicate display name that differs only in case is rejected.
+- A display name that differs from an existing one only in case (non-ASCII too),
+  width or composed form is rejected. So is one containing zero-width or bidi
+  characters.
 - Every admin action writes an audit row.
 
 **Validation (table-driven, `validate.ts`)**
@@ -840,7 +870,7 @@ It does not build S1.
     against `wrangler dev` and against the container. `instanceId` is unchanged after
     `docker compose restart`.
 
-- [ ] **S2: First admin via setup token and passkey registration** — a deployer with
+- [x] **S2: First admin via setup token and passkey registration** — a deployer with
   `SETUP_TOKEN` registers the first admin's passkey and lands signed in on a
   members-only home page. This slice includes:
   - hand-written CBOR and WebAuthn registration;
@@ -856,8 +886,9 @@ It does not build S1.
     members-only home page. The S1 asset and header tests and the e2e `health` phase use
     `/` as their embedded asset; point them at another file in `public/` first.
   - Depends on: S1
-  - Tests: "setup refuses when the token is unset or short", "wrong token is 403 and
-    the sixth failure is 429", "setup creates an admin, season 1, default rules and a
+  - Tests: "setup refuses when the token is unset or weak", "wrong token is 403 and
+    the sixth failure is 429", "the correct token works while the failure limit holds",
+    "setup creates an admin, season 1, default rules and a
     session", "setup is 404 once used", "origin is pinned from the setup request",
     "foreign host is redirected or refused", every WebAuthn registration negative case
     in §5, "POST without matching Origin is 403", "every route declares an access
@@ -880,12 +911,19 @@ It does not build S1.
 - [ ] **S4: Invite players** — an admin creates a new-player invite link (token in the
   fragment), and the invitee enrolls a passkey and is signed in. Members see the player
   list. Admins list and revoke unused invites.
+  - It also tightens display names (§3.13 #11), wherever a name is entered, setup
+    included.
+    - A migration adds `display_name_key` and fills it in for existing players.
+    - The migration runner only runs SQL today, and SQLite has no NFKC, so the backfill
+      needs a code step.
   - Depends on: S3
   - Tests: "invite enrolls a new player and signs them in", "invite works once",
     "expired invite fails", "revoked invite fails", "21st failed redemption is 429",
+    "a valid invite works while the failure limit holds",
     "invite token never appears in logs", "duplicate display name differing only in
-    case is rejected", "display name with markup renders escaped", "members cannot
-    create invites"
+    case, width or composed form is rejected", "display name with zero-width or bidi
+    characters is rejected", "display name with markup renders escaped", "members
+    cannot create invites"
   - Done when: the tests pass, and `e2e.mjs --phase full` enrolls Bo, Cy and Di
     against both runtimes.
 
@@ -1002,7 +1040,8 @@ It does not build S1.
   - the README Deploy button;
   - `.dev.vars.example`;
   - `docs/self-hosting.md` (update steps, HTTPS recipes for Cloudflare Tunnel, Caddy
-    and Tailscale Serve, the PWA checklist);
+    and Tailscale Serve, the PWA checklist). Each recipe forwards the original `Host`
+    header and says how (§3.10);
   - `docs/ci/release.yml` drafted and `zizmor` clean, for a person to move into
     `.github/workflows/`;
   - the image running as non-root;
@@ -1011,8 +1050,10 @@ It does not build S1.
   - Tests: "e2e full phase passes in the container", "after-restart phase passes",
     "import phase passes in a fresh container", "full phase passes on wrangler dev",
     `zizmor docs/ci` reports nothing
-  - Done when: `npm run verify` exits 0 with its output shown, and the manual
-    Cloudflare Deploy-button run passes.
+  - Done when: `npm run verify` exits 0 with its output shown, the manual Cloudflare
+    Deploy-button run passes, and `e2e.mjs --phase health` passes through each HTTPS
+    recipe. That last check is manual, since Tunnel and Serve need accounts. A
+    rewritten `Host` fails it, because `/health` then answers 308.
 
 - [ ] **Final: Verify the spec is fully implemented** — every item in this spec is
   checked against the code, with evidence, and the results recorded below.
