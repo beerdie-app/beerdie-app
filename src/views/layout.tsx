@@ -31,7 +31,14 @@ export function Layout({ title, player, children }: PropsWithChildren<PageProps>
         <header>
           <nav>
             <a href="/">beerdie</a>
-            {player && <span> · {player.displayName}</span>}
+            {player && (
+              <>
+                <span> · {player.displayName}</span>
+                <form method="post" action="/signout">
+                  <button type="submit">Sign out</button>
+                </form>
+              </>
+            )}
           </nav>
         </header>
         <main>{children}</main>

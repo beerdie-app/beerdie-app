@@ -2,7 +2,15 @@
 // refuses to start with one that doesn't. The guard here only knows who is signed in:
 // participant, submitter and admin checks are repeated in the service layer.
 import type { Handler, Hono, MiddlewareHandler } from "hono";
-import { setupOptions, setupPage, setupRegister } from "../auth/routes";
+import {
+  setupOptions,
+  setupPage,
+  setupRegister,
+  signinOptions,
+  signinPage,
+  signinVerify,
+  signout,
+} from "../auth/routes";
 import { findSession } from "../auth/session";
 import { getMeta } from "../db/meta";
 import { home } from "../views/home";
@@ -28,7 +36,11 @@ export const ROUTES: readonly Route[] = [
   { method: "GET", path: "/setup", access: "public", handler: setupPage },
   { method: "POST", path: "/setup/options", access: "public", handler: setupOptions },
   { method: "POST", path: "/setup/register", access: "public", handler: setupRegister },
+  { method: "GET", path: "/signin", access: "public", handler: signinPage },
+  { method: "POST", path: "/signin/options", access: "public", handler: signinOptions },
+  { method: "POST", path: "/signin/verify", access: "public", handler: signinVerify },
   { method: "GET", path: "/", access: "member", handler: home },
+  { method: "POST", path: "/signout", access: "member", handler: signout },
 ];
 
 function guard(access: Access): MiddlewareHandler<AppEnv> {

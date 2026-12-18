@@ -1,9 +1,11 @@
 import type { Context, Handler } from "hono";
 import type { AppEnv } from "../http/context";
 import { SetupPage, SetupUnavailablePage } from "../views/setup";
-import { setSessionCookie } from "./session";
+import { SignInPage } from "../views/signin";
+import { endSession, setSessionCookie } from "./session";
 import { checkSetupToken, finishSetup, parseDisplayName, setupState, startSetup } from "./setup";
-import { parseRegistrationJSON, WebAuthnError } from "./webauthn";
+import { finishSignIn, startSignIn } from "./signin";
+import { parseAuthenticationJSON, parseRegistrationJSON, WebAuthnError } from "./webauthn";
 
 // The body as JSON, or undefined if it isn't JSON. Parse errors are dropped, not logged:
 // V8 copies part of the input into their messages.
@@ -77,4 +79,31 @@ export const setupRegister: Handler<AppEnv> = async (c) => {
   if (sessionToken === null) return c.notFound();
   setSessionCookie(c, sessionToken);
   return c.json({ redirect: "/" });
+};
+
+export const signinPage: Handler<AppEnv> = (c) => c.render(<SignInPage />, { title: "Sign in" });
+
+// Step 1: request options for a passkey. The body carries nothing the server needs.
+export const signinOptions: Handler<AppEnv> = (c) =>
+  c.json(startSignIn(c.var.league, c.var.origin));
+
+// Step 2: the passkey's assertion in; a session out.
+export const signinVerify: Handler<AppEnv> = async (c) => {
+  const credential = parseAuthenticationJSON(await readJson(c));
+  if (!credential) return c.json({ error: "malformed request" }, 400);
+  let sessionToken: string;
+  try {
+    sessionToken = await finishSignIn(c.var.league, c.var.origin, credential);
+  } catch (error) {
+    if (error instanceof WebAuthnError) return c.json({ error: error.message }, 400);
+    throw error;
+  }
+  setSessionCookie(c, sessionToken);
+  return c.json({ redirect: "/" });
+};
+
+// A plain form post from the nav, so it works without JavaScript.
+export const signout: Handler<AppEnv> = async (c) => {
+  await endSession(c, c.var.league.sql);
+  return c.redirect("/signin", 303);
 };

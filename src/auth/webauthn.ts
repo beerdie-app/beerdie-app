@@ -1,5 +1,6 @@
-// WebAuthn registration for passkeys, hand-written (SPEC.md §3.4): attestation "none"
-// only, ES256 and RS256 only, user verification required. Sign-in arrives in S3.
+// WebAuthn for passkeys, hand-written (SPEC.md §3.4): registration with attestation
+// "none" only, sign-in with discoverable credentials, ES256 and RS256 only, and user
+// verification required on both.
 import { CborError, type CborValue, decodeCbor, decodeCborPrefix } from "./cbor";
 
 export const ES256 = -7;
@@ -76,6 +77,18 @@ export function creationOptions({
   };
 }
 
+// PublicKeyCredentialRequestOptions in JSON form. No allowCredentials: the credential is
+// discoverable, so the browser offers the player's passkeys and nobody types a username.
+export function requestOptions({ challenge, rpId }: { challenge: Uint8Array; rpId: string }) {
+  return {
+    challenge: toBase64url(challenge),
+    rpId,
+    timeout: CHALLENGE_TTL_MS,
+    userVerification: "required",
+    allowCredentials: [],
+  };
+}
+
 // The registration credential as public/app.js posts it, still base64url-encoded.
 export interface RegistrationJSON {
   id: string;
@@ -103,6 +116,41 @@ export function parseRegistrationJSON(body: unknown): RegistrationJSON | null {
     response: {
       clientDataJSON: clientDataJSON as string,
       attestationObject: attestationObject as string,
+    },
+  };
+}
+
+// The sign-in credential as public/app.js posts it, still base64url-encoded. userHandle
+// is required: a discoverable credential always returns one.
+export interface AuthenticationJSON {
+  id: string;
+  rawId: string;
+  type: string;
+  response: {
+    clientDataJSON: string;
+    authenticatorData: string;
+    signature: string;
+    userHandle: string;
+  };
+}
+
+// The request body's shape; null if it isn't a sign-in credential.
+export function parseAuthenticationJSON(body: unknown): AuthenticationJSON | null {
+  if (!isRecord(body) || !isRecord(body.response)) return null;
+  const { id, rawId, type } = body;
+  const { clientDataJSON, authenticatorData, signature, userHandle } = body.response;
+  for (const field of [id, rawId, type, clientDataJSON, authenticatorData, signature, userHandle]) {
+    if (typeof field !== "string") return null;
+  }
+  return {
+    id: id as string,
+    rawId: rawId as string,
+    type: type as string,
+    response: {
+      clientDataJSON: clientDataJSON as string,
+      authenticatorData: authenticatorData as string,
+      signature: signature as string,
+      userHandle: userHandle as string,
     },
   };
 }
@@ -277,4 +325,116 @@ export async function verifyRegistration(
 
   const { alg, jwk } = await importCoseKey(authData.credential.publicKey);
   return { id: authData.credential.id, alg, publicKeyJwk: jwk, signCount: authData.signCount };
+}
+
+// An ECDSA signature as WebAuthn sends it, a DER SEQUENCE of two INTEGERs, as the raw r‖s
+// that WebCrypto verifies; null if it isn't one. Short-form lengths only (a P-256
+// signature is at most 72 bytes), nothing after the sequence, and each integer at most 32
+// bytes once leading zeros are dropped. The signature check itself rejects bad values.
+export function derToRaw(der: Uint8Array): Uint8Array | null {
+  if (der[0] !== 0x30 || der[1] === undefined || der[1] >= 0x80 || der[1] !== der.length - 2) {
+    return null;
+  }
+  const raw = new Uint8Array(64);
+  let offset = 2;
+  for (const half of [0, 32]) {
+    const length = der[offset + 1];
+    if (der[offset] !== 0x02 || length === undefined || length < 1 || length >= 0x80) return null;
+    const start = offset + 2;
+    const end = start + length;
+    if (end > der.length) return null;
+    let integer = der.subarray(start, end);
+    while (integer.length > 1 && integer[0] === 0) integer = integer.subarray(1);
+    if (integer.length > 32) return null;
+    raw.set(integer, half + 32 - integer.length);
+    offset = end;
+  }
+  return offset === der.length ? raw : null;
+}
+
+export interface StoredPasskey {
+  alg: Alg;
+  publicKeyJwk: JsonWebKey;
+}
+
+async function verifySignature(
+  passkey: StoredPasskey,
+  signature: Uint8Array,
+  data: Uint8Array,
+): Promise<boolean> {
+  if (passkey.alg === ES256) {
+    const raw = derToRaw(signature);
+    if (!raw) return false;
+    const key = await crypto.subtle.importKey(
+      "jwk",
+      passkey.publicKeyJwk,
+      { name: "ECDSA", namedCurve: "P-256" },
+      false,
+      ["verify"],
+    );
+    return crypto.subtle.verify({ name: "ECDSA", hash: "SHA-256" }, key, raw, data);
+  }
+  if (passkey.alg === RS256) {
+    const key = await crypto.subtle.importKey(
+      "jwk",
+      passkey.publicKeyJwk,
+      { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" },
+      false,
+      ["verify"],
+    );
+    return crypto.subtle.verify("RSASSA-PKCS1-v1_5", key, signature, data);
+  }
+  throw new WebAuthnError("unsupported algorithm");
+}
+
+// Verifies a sign-in by `passkey`, whose challenge the caller has already found and used
+// up. Returns the authenticator's sign count, for the caller to check (checkSignCount)
+// against the stored one when it writes.
+export async function verifyAuthentication(
+  credential: AuthenticationJSON,
+  clientData: ClientData,
+  passkey: StoredPasskey,
+  expected: { origin: string; rpId: string },
+): Promise<{ signCount: number }> {
+  if (clientData.type !== "webauthn.get") throw new WebAuthnError("unexpected type");
+  if (clientData.origin !== expected.origin) throw new WebAuthnError("unexpected origin");
+  if (clientData.crossOrigin) throw new WebAuthnError("cross-origin ceremony");
+  if (credential.type !== "public-key") throw new WebAuthnError("unexpected credential type");
+
+  const clientDataBytes = fromBase64url(credential.response.clientDataJSON);
+  if (!clientDataBytes) throw new WebAuthnError("malformed client data");
+  const rawAuthData = fromBase64url(credential.response.authenticatorData);
+  if (!rawAuthData) throw new WebAuthnError("malformed authenticator data");
+  let authData: AuthenticatorData;
+  try {
+    authData = parseAuthenticatorData(rawAuthData);
+  } catch (error) {
+    // CBOR appears here only as the extensions block.
+    if (error instanceof CborError) throw new WebAuthnError("invalid CBOR");
+    throw error;
+  }
+
+  if (!equalBytes(authData.rpIdHash, await sha256(expected.rpId))) {
+    throw new WebAuthnError("unexpected rpIdHash");
+  }
+  if (!(authData.flags & FLAG_UP)) throw new WebAuthnError("user presence required");
+  if (!(authData.flags & FLAG_UV)) throw new WebAuthnError("user verification required");
+
+  // The signature covers authenticatorData followed by the hash of the client data.
+  const clientDataHash = await sha256(clientDataBytes);
+  const signed = new Uint8Array(rawAuthData.length + clientDataHash.length);
+  signed.set(rawAuthData);
+  signed.set(clientDataHash, rawAuthData.length);
+  const signature = fromBase64url(credential.response.signature);
+  if (!signature || !(await verifySignature(passkey, signature, signed))) {
+    throw new WebAuthnError("invalid signature");
+  }
+  return { signCount: authData.signCount };
+}
+
+// Once a passkey has reported a counter above 0, a counter that doesn't move forward
+// suggests a cloned authenticator. Synced passkeys report 0 every time, so 0 after 0 is
+// accepted (SPEC.md §3.4).
+export function checkSignCount(stored: number, received: number): void {
+  if (stored > 0 && received <= stored) throw new WebAuthnError("sign count regression");
 }

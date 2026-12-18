@@ -4,7 +4,9 @@ export const SECURITY_HEADERS = {
   "content-security-policy":
     "default-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
   "x-content-type-options": "nosniff",
-  "referrer-policy": "no-referrer",
+  // Not no-referrer: under it, browsers send `Origin: null` on a plain form POST, and the
+  // CSRF check refuses it (changed in S3).
+  "referrer-policy": "same-origin",
   "permissions-policy": "camera=(), microphone=(), geolocation=()",
   "x-robots-tag": "noindex, nofollow",
 };

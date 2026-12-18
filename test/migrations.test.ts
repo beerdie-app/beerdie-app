@@ -38,6 +38,7 @@ it("applies migrations to an empty database", async () => {
   await runInDurableObject(stub, (_instance, state) => {
     expect(appliedVersions(state.storage)).toEqual(ALL_VERSIONS);
     expect(schema(state.storage).map(({ type, name }) => `${type} ${name}`)).toEqual([
+      "index challenges_expires",
       "index passkeys_player",
       "index sessions_player",
       "table challenges",
@@ -51,6 +52,19 @@ it("applies migrations to an empty database", async () => {
       "table sessions",
     ]);
     expect(metaRows(state.storage).map(({ key }) => key)).toEqual(["created_at", "instance_id"]);
+  });
+});
+
+// Anyone can ask for a sign-in challenge, and every request purges the expired ones. A
+// full scan there would make a flood of requests cost rows read quadratically.
+it("expired challenges are found through an index", async () => {
+  const stub = env.LEAGUE.get(env.LEAGUE.newUniqueId());
+  await runInDurableObject(stub, (_instance, state) => {
+    const plan = state.storage.sql
+      .exec<{ detail: string }>("EXPLAIN QUERY PLAN DELETE FROM challenges WHERE expires_at <= 0")
+      .toArray()
+      .map(({ detail }) => detail);
+    expect(plan).toEqual([expect.stringMatching(/USING (COVERING )?INDEX challenges_expires/)]);
   });
 });
 

@@ -3,8 +3,11 @@ import { env } from "cloudflare:workers";
 import { type ConfigEnv, readConfig } from "../../src/config";
 import type { League } from "../../src/league";
 import {
+  type AuthenticateOptions,
+  type AuthenticationResponseJSON,
   type CreationOptionsJSON,
   type RegistrationResponseJSON,
+  type RequestOptionsJSON,
   SoftAuthenticator,
   toBase64url,
 } from "./soft-authenticator";
@@ -28,7 +31,7 @@ export interface TestLeague {
   fetch(pathOrUrl: string, init?: FetchInit): Promise<Response>;
   query<T extends Record<string, SqlStorageValue>>(
     sql: string,
-    ...bindings: SqlStorageValue[]
+    ...bindings: (SqlStorageValue | Uint8Array)[]
   ): Promise<T[]>;
 }
 
@@ -62,7 +65,7 @@ export async function freshLeague(settings: Partial<ConfigEnv> = {}): Promise<Te
     },
     query<T extends Record<string, SqlStorageValue>>(
       sql: string,
-      ...bindings: SqlStorageValue[]
+      ...bindings: (SqlStorageValue | Uint8Array)[]
     ): Promise<T[]> {
       return runInDurableObject(stub, (_instance, state) =>
         state.storage.sql.exec<T>(sql, ...bindings).toArray(),
@@ -127,8 +130,7 @@ export async function setupAdmin(
   const options = await setupOptions(league, token, displayName);
   const credential = await authenticator.register(options, { origin: ORIGIN });
   const response = await league.fetch("/setup/register", jsonPost(credential));
-  const setCookie = response.headers.get("set-cookie") ?? "";
-  const sessionToken = /^__Host-bd_session=([^;]*)/.exec(setCookie)?.[1] ?? "";
+  const sessionToken = sessionTokenOf(response);
   return {
     response,
     cookie: `__Host-bd_session=${sessionToken}`,
@@ -136,6 +138,45 @@ export async function setupAdmin(
     options,
     credential,
     authenticator,
+  };
+}
+
+// The session token a response's Set-Cookie carries, or "" if it sets none.
+export function sessionTokenOf(response: Response): string {
+  const setCookie = response.headers.get("set-cookie") ?? "";
+  return /^__Host-bd_session=([^;]*)/.exec(setCookie)?.[1] ?? "";
+}
+
+export async function signinOptions(league: TestLeague): Promise<RequestOptionsJSON> {
+  const response = await league.fetch("/signin/options", jsonPost({}));
+  if (response.status !== 200) {
+    throw new Error(`sign-in options: ${response.status} ${await response.text()}`);
+  }
+  return response.json<RequestOptionsJSON>();
+}
+
+export interface SignIn {
+  response: Response;
+  // The Cookie request header that carries the new session.
+  cookie: string;
+  options: RequestOptionsJSON;
+  credential: AuthenticationResponseJSON;
+}
+
+// The whole passkey sign-in, as public/app.js runs it.
+export async function signIn(
+  league: TestLeague,
+  authenticator: SoftAuthenticator,
+  tamper: Partial<AuthenticateOptions> = {},
+): Promise<SignIn> {
+  const options = await signinOptions(league);
+  const credential = await authenticator.authenticate(options, { origin: ORIGIN, ...tamper });
+  const response = await league.fetch("/signin/verify", jsonPost(credential));
+  return {
+    response,
+    cookie: `__Host-bd_session=${sessionTokenOf(response)}`,
+    options,
+    credential,
   };
 }
 

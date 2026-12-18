@@ -85,6 +85,13 @@ export const MIGRATIONS: readonly Migration[] = [
       started_by INTEGER NOT NULL REFERENCES players (id)
     ) STRICT;`,
   },
+  {
+    version: 3,
+    // S3: anyone can ask for a sign-in challenge, and each request purges the expired
+    // ones. Without an index that purge scans the table, so a flood would cost rows read
+    // quadratically.
+    sql: "CREATE INDEX challenges_expires ON challenges (expires_at);",
+  },
 ];
 
 export const LATEST_VERSION = MIGRATIONS.at(-1)?.version ?? 0;

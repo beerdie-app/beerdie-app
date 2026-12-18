@@ -8,7 +8,8 @@
 // restart, say) assert it is unchanged. The file is written only when a phase passes.
 //
 // The setup phase needs a fresh instance and its setup token: from SETUP_TOKEN in the
-// environment, or typed at a prompt (not echoed) when run in a terminal.
+// environment, or typed at a prompt (not echoed) when run in a terminal. After setup it
+// signs the new admin out and back in with the same passkey.
 import { readFile, writeFile } from "node:fs/promises";
 import { parseArgs } from "node:util";
 // TypeScript, run directly: Node strips the types. The tests use the same authenticator.
@@ -19,7 +20,7 @@ const SECURITY_HEADERS = {
   "content-security-policy":
     "default-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
   "x-content-type-options": "nosniff",
-  "referrer-policy": "no-referrer",
+  "referrer-policy": "same-origin",
   "permissions-policy": "camera=(), microphone=(), geolocation=()",
   "x-robots-tag": "noindex, nofollow",
 };
@@ -152,7 +153,8 @@ async function setup({ request, base }) {
   check(started.status === 200, `/setup/options: status ${started.status}, expected 200`);
   const options = await started.json();
   check(options.rp?.id === base.hostname, `RP ID is ${options.rp?.id}, expected ${base.hostname}`);
-  const credential = await new SoftAuthenticator(-7).register(options, { origin });
+  const authenticator = new SoftAuthenticator(-7);
+  const credential = await authenticator.register(options, { origin });
   const registered = await postJson("/setup/register", credential);
   const reply = await registered.json();
   check(
@@ -160,16 +162,10 @@ async function setup({ request, base }) {
     `/setup/register: status ${registered.status}, ${JSON.stringify(reply)}`,
   );
   check(reply.redirect === "/", `/setup/register: redirect ${reply.redirect}`);
-  const session = /^__Host-bd_session=([A-Za-z0-9_-]{43});/.exec(
-    registered.headers.get("set-cookie") ?? "",
-  );
-  check(session, "/setup/register: no __Host-bd_session cookie");
+  const cookie = sessionCookie(registered, "/setup/register");
   console.log("ok   Ada registered an ES256 passkey and got a session");
 
-  const home = await request("/", { headers: { Cookie: `__Host-bd_session=${session[1]}` } });
-  check(home.status === 200, `/ signed in: status ${home.status}, expected 200`);
-  checkSecurityHeaders(home, "/");
-  check((await home.text()).includes("Signed in as Ada"), "/ signed in: no greeting for Ada");
+  await expectHome(request, cookie);
   const anonymous = await request("/");
   check(
     anonymous.status === 303 && anonymous.headers.get("location") === "/signin",
@@ -182,6 +178,81 @@ async function setup({ request, base }) {
   check(closed.status === 404, `/setup after setup: status ${closed.status}, expected 404`);
   await closed.arrayBuffer();
   console.log("ok   /setup is 404 once used");
+
+  await signOutAndIn({ request, postJson, base, cookie, authenticator });
+}
+
+// The Cookie header for the session a response sets.
+function sessionCookie(response, label) {
+  const session = /^__Host-bd_session=([A-Za-z0-9_-]{43});/.exec(
+    response.headers.get("set-cookie") ?? "",
+  );
+  check(session, `${label}: no __Host-bd_session cookie`);
+  return `__Host-bd_session=${session[1]}`;
+}
+
+async function expectHome(request, cookie) {
+  const home = await request("/", { headers: { Cookie: cookie } });
+  check(home.status === 200, `/ signed in: status ${home.status}, expected 200`);
+  checkSecurityHeaders(home, "/");
+  check((await home.text()).includes("Signed in as Ada"), "/ signed in: no greeting for Ada");
+}
+
+async function expectSignInRedirect(response, label) {
+  const location = response.headers.get("location");
+  check(
+    response.status === 303 && location === "/signin",
+    `${label}: status ${response.status}, location ${location}`,
+  );
+  await response.arrayBuffer();
+}
+
+// SPEC.md §3.4: sign-out ends the session on the server, and the passkey signs back in
+// with no username.
+async function signOutAndIn({ request, postJson, base, cookie, authenticator }) {
+  const origin = base.origin;
+  const signedOut = await request("/signout", {
+    method: "POST",
+    headers: { Cookie: cookie, Origin: origin },
+  });
+  await expectSignInRedirect(signedOut, "/signout");
+  check(
+    /^__Host-bd_session=;/.test(signedOut.headers.get("set-cookie") ?? ""),
+    "/signout: the session cookie is not cleared",
+  );
+  await expectSignInRedirect(
+    await request("/", { headers: { Cookie: cookie } }),
+    "/ after sign-out",
+  );
+  console.log("ok   Ada signed out; the old session no longer works");
+
+  const page = await request("/signin");
+  check(page.status === 200, `/signin: status ${page.status}, expected 200`);
+  checkSecurityHeaders(page, "/signin");
+  check((await page.text()).includes('data-webauthn="signin"'), "/signin: no sign-in form");
+
+  const started = await postJson("/signin/options", {});
+  check(started.status === 200, `/signin/options: status ${started.status}, expected 200`);
+  const options = await started.json();
+  check(options.rpId === base.hostname, `RP ID is ${options.rpId}, expected ${base.hostname}`);
+  check(options.userVerification === "required", "/signin/options: user verification optional");
+  const assertion = await authenticator.authenticate(options, { origin });
+  const verified = await postJson("/signin/verify", assertion);
+  const reply = await verified.json();
+  check(
+    verified.status === 200,
+    `/signin/verify: status ${verified.status}, ${JSON.stringify(reply)}`,
+  );
+  check(reply.redirect === "/", `/signin/verify: redirect ${reply.redirect}`);
+  const signedIn = sessionCookie(verified, "/signin/verify");
+  check(signedIn !== cookie, "/signin/verify: the old session token came back");
+  await expectHome(request, signedIn);
+  console.log("ok   Ada signed back in with the same passkey");
+
+  const replayed = await postJson("/signin/verify", assertion);
+  check(replayed.status === 400, `replayed sign-in: status ${replayed.status}, expected 400`);
+  await replayed.arrayBuffer();
+  console.log("ok   a replayed sign-in is refused");
 }
 
 const PHASES = { health, setup };

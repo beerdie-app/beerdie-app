@@ -590,13 +590,13 @@ device), plaintext tokens.
 | Surface | Mitigation |
 | --- | --- |
 | `/setup` | Needs a token of ≥ 32 characters with ≥ 8 different ones, compared as hashes in constant time; its strength, not a rate limit, defeats guessing. Wrong tokens are counted (429 after 5 in 15 minutes), but the correct token always works, so nobody can lock the owner out. Disabled once used; reopens only when the token is rotated. Refuses if the token is unset or weak. |
-| Invite links | 256-bit tokens, hashed at rest, single-use, 7-day expiry, revocable. Carried in the URL fragment, with `Referrer-Policy: no-referrer`. Failed redemptions are counted (429 after 20 in 15 minutes), but a valid invite always works, so nobody can block new players. |
+| Invite links | 256-bit tokens, hashed at rest, single-use, 7-day expiry, revocable. Carried in the URL fragment, which no `Referer` ever includes, and `Referrer-Policy: same-origin` keeps any `Referer` from leaving the site. Failed redemptions are counted (429 after 20 in 15 minutes), but a valid invite always works, so nobody can block new players. |
 | Hand-written WebAuthn | Full checks as in §3.4. A negative test for every check. `security-reviewer` runs on S2 and S3. |
 | Sessions | 256-bit tokens, hashed at rest, `__Host-` cookie with `HttpOnly`, `Secure` and `SameSite=Lax`. Revoked on removal, re-enroll and sign-out. |
 | CSRF | The `Origin` header must equal the pinned origin on every unsafe method. |
 | XSS | Hono JSX escaping, no raw HTML, and the CSP `default-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'`. |
 | Clickjacking | `frame-ancestors 'none'`. |
-| Other headers | `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, and a `Permissions-Policy` that disables camera, mic and geolocation. |
+| Other headers | `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`, and a `Permissions-Policy` that disables camera, mic and geolocation. `same-origin`, not `no-referrer`: under `no-referrer` browsers send `Origin: null` with a plain form POST, so the CSRF check refused every form (sign-out first); changed in S3, 2026-12-18. |
 | Authorization | Each route declares its access level, enforced and tested by walking the route table (§3.4). Participant, submitter and admin checks happen in the service layer, not only in the UI. |
 | Host confusion | Requests to other hosts get a 308 redirect (GET) or a 403. |
 | Abuse by a member | Open-game cap, body limits, rate limits on setup and invites. |
@@ -642,7 +642,8 @@ Nothing is mocked except the clock.
 - `docker/config.capnp` and `wrangler.jsonc` declare the same compatibility date.
 - Static assets are served with the correct content type and an ETag, and a matching
   `If-None-Match` gets 304.
-- Every response carries the CSP, `nosniff`, `no-referrer` and `noindex` headers.
+- Every response carries the CSP, `nosniff`, `Referrer-Policy: same-origin` and `noindex`
+  headers.
 - A request log line contains the route pattern, not the raw path, query or body.
 
 **Setup and recovery**
