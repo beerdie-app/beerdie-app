@@ -14,8 +14,8 @@
     "test": "node scripts/build-assets.mjs && vitest run",
     "lint": "biome check .",
     "format": "biome check --write .",
-    "types": "wrangler types",
-    "typecheck": "node scripts/build-assets.mjs && wrangler types && tsc --noEmit"
+    "types": "wrangler types --strict-vars=false",
+    "typecheck": "node scripts/build-assets.mjs && wrangler types --strict-vars=false && tsc --noEmit"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.10",

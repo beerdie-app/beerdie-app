@@ -16,10 +16,10 @@ async function fetchDrained(path: string, init?: RequestInit): Promise<Response>
 }
 
 it("every response carries the security headers", async () => {
-  const asset = await fetchDrained("/");
+  const asset = await fetchDrained("/app.js");
   const responses: Record<string, Response> = {
     "asset 200": asset,
-    "asset 304": await fetchDrained("/", {
+    "asset 304": await fetchDrained("/app.js", {
       headers: { "If-None-Match": asset.headers.get("etag") ?? "" },
     }),
     "GET /health": await fetchDrained("/health"),
@@ -46,10 +46,11 @@ it("request log contains the route pattern only", async () => {
     await exports.default.fetch(`${BASE}/players/${marker}`);
     await exports.default.fetch(`${BASE}/health`, {
       method: "POST",
-      headers: { "X-Note": marker, Cookie: `bd=${marker}` },
+      // A matching Origin, so the request passes the CSRF check and reaches routing.
+      headers: { Origin: BASE, "X-Note": marker, Cookie: `bd=${marker}` },
       body: marker,
     });
-    await exports.default.fetch(`${BASE}/?q=${marker}`);
+    await exports.default.fetch(`${BASE}/app.js?q=${marker}`);
     // Read before mockRestore(), which clears the recorded calls.
     lines = log.mock.calls.map((args) => args.map(String).join(" "));
   } finally {
@@ -61,7 +62,7 @@ it("request log contains the route pattern only", async () => {
     { method: "GET", route: "/health", status: 200, ms: expect.any(Number), runtime: "cloudflare" },
     { method: "GET", route: "*", status: 404, ms: expect.any(Number), runtime: "cloudflare" },
     { method: "POST", route: "*", status: 404, ms: expect.any(Number), runtime: "cloudflare" },
-    { method: "GET", route: "/", status: 200, ms: expect.any(Number), runtime: "cloudflare" },
+    { method: "GET", route: "/app.js", status: 200, ms: expect.any(Number), runtime: "cloudflare" },
   ]);
 });
 

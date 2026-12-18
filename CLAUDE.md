@@ -23,7 +23,7 @@ four players must confirm the game.
 | Build | `npm run build` (`wrangler deploy --dry-run --outdir dist`; no account needed) |
 | Docker (build + run) | `npm run build && PUBLIC_ORIGIN=http://localhost:8080 docker compose up -d --build` (http://localhost:8080) |
 | Docker restart / stop | `docker compose restart` / `docker compose down` (`-v` also deletes the data volume) |
-| E2E | `node scripts/e2e.mjs --base http://localhost:8080 --phase health [--state /tmp/e2e.json]` (8787 for `npm run dev`) |
+| E2E | `node scripts/e2e.mjs --base http://localhost:8080 --phase health [--state /tmp/e2e.json]` (8787 for `npm run dev`). `--phase setup` needs a fresh instance, and its token in `SETUP_TOKEN` or typed at the prompt |
 
 Prefer running a single test file over the whole suite while iterating. Toolchain:
 Node 26 with its bundled npm 11. Tests run inside workerd via `@cloudflare/vitest-plugin`.

@@ -173,10 +173,16 @@ in `meta.origin` (Cloudflare). The RP ID is that origin's hostname.
 
 **Setup (`/setup`).**
 
-- If `SETUP_TOKEN` is unset or shorter than 24 characters, the page explains this and
-  refuses.
+- If `SETUP_TOKEN` is unset, shorter than 32 characters, or has fewer than 8 different
+  characters, the page explains this, suggests `openssl rand -base64 32`, and refuses.
 - Otherwise the user enters the token. The server compares SHA-256 hashes in constant
-  time. Failed attempts are rate-limited to 5 per 15 minutes globally (`rate_limits`).
+  time.
+- The correct token is always accepted. Wrong tokens are counted globally
+  (`rate_limits`), and after 5 in 15 minutes they get 429 instead of 403.
+  - The count is only a signal to clients, not a brute-force defence: anyone can fill a
+    global count, so refusing the correct token as well would let them lock the owner
+    out of setup and recovery indefinitely.
+  - Guessing is stopped by the token's strength instead (changed after S2, 2026-12-18).
 - On success: the user enters a display name (or picks an imported player, see §3.9)
   and registers a passkey. That player becomes admin, "Season 1" and the default rules
   are created, and the token's hash is stored in `meta.setup_token_hash`.
@@ -515,8 +521,9 @@ docs/self-hosting.md, docs/ci/release.yml, README.md
 13. User verification is required on every passkey ceremony.
 14. The origin is pinned from `PUBLIC_ORIGIN`, otherwise from the first successful
     `/setup`.
-15. `SETUP_TOKEN` must be at least 24 characters. Failed attempts: 5 per 15 minutes
-    globally. Invite failures: 20 per 15 minutes.
+15. `SETUP_TOKEN` must be at least 32 characters, at least 8 of them different. Wrong
+    tokens: 429 after 5 in 15 minutes globally, but the correct token is always
+    accepted. Invite failures: 20 per 15 minutes.
 16. Invites last 7 days; WebAuthn challenges 5 minutes.
 17. Imports are capped at 5 MB and allowed only on a fresh instance.
 18. Removed players stay in history. Anonymizing renames them to "Former player N".
@@ -564,7 +571,7 @@ device), plaintext tokens.
 
 | Surface | Mitigation |
 | --- | --- |
-| `/setup` | Needs a ≥ 24-character token, compared as hashes in constant time. Global failure rate limit. Disabled once used; reopens only when the token is rotated. Refuses if the token is unset. |
+| `/setup` | Needs a token of ≥ 32 characters with ≥ 8 different ones, compared as hashes in constant time; its strength, not a rate limit, defeats guessing. Wrong tokens are counted (429 after 5 in 15 minutes), but the correct token always works, so nobody can lock the owner out. Disabled once used; reopens only when the token is rotated. Refuses if the token is unset or weak. |
 | Invite links | 256-bit tokens, hashed at rest, single-use, 7-day expiry, revocable. Carried in the URL fragment, with `Referrer-Policy: no-referrer`. |
 | Hand-written WebAuthn | Full checks as in §3.4. A negative test for every check. `security-reviewer` runs on S2 and S3. |
 | Sessions | 256-bit tokens, hashed at rest, `__Host-` cookie with `HttpOnly`, `Secure` and `SameSite=Lax`. Revoked on removal, re-enroll and sign-out. |
@@ -622,9 +629,11 @@ Nothing is mocked except the clock.
 
 **Setup and recovery**
 
-- Setup refuses when `SETUP_TOKEN` is unset, and when it is shorter than 24 characters.
+- Setup refuses when `SETUP_TOKEN` is unset, shorter than 32 characters, or has fewer
+  than 8 different characters.
 - A wrong token gets 403. The sixth failure within 15 minutes gets 429. The window
   resets after 15 minutes.
+- The correct token still completes setup while the failure limit holds.
 - The correct token plus passkey registration creates an admin, Season 1, default rules,
   and a session.
 - `/setup` gets 404 after setup while the token is unchanged.
@@ -840,7 +849,7 @@ It does not build S1.
     against `wrangler dev` and against the container. `instanceId` is unchanged after
     `docker compose restart`.
 
-- [ ] **S2: First admin via setup token and passkey registration** — a deployer with
+- [x] **S2: First admin via setup token and passkey registration** — a deployer with
   `SETUP_TOKEN` registers the first admin's passkey and lands signed in on a
   members-only home page. This slice includes:
   - hand-written CBOR and WebAuthn registration;
@@ -856,8 +865,9 @@ It does not build S1.
     members-only home page. The S1 asset and header tests and the e2e `health` phase use
     `/` as their embedded asset; point them at another file in `public/` first.
   - Depends on: S1
-  - Tests: "setup refuses when the token is unset or short", "wrong token is 403 and
-    the sixth failure is 429", "setup creates an admin, season 1, default rules and a
+  - Tests: "setup refuses when the token is unset or weak", "wrong token is 403 and
+    the sixth failure is 429", "the correct token works while the failure limit holds",
+    "setup creates an admin, season 1, default rules and a
     session", "setup is 404 once used", "origin is pinned from the setup request",
     "foreign host is redirected or refused", every WebAuthn registration negative case
     in §5, "POST without matching Origin is 403", "every route declares an access
