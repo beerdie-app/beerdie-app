@@ -5,7 +5,8 @@ import { SECURITY_HEADERS, securityHeaders } from "./helpers/headers";
 import { leagueStub } from "./helpers/schema";
 
 // Alone in this file: it leaves the league's storage broken, and the tests in a file
-// share storage.
+// share storage. Expected on stderr, from workerd itself, so no console spy can hide it:
+// "uncaught exception … no such table: meta" and "broken.inputGateBroken".
 it("a failing Durable Object still answers with the security headers", async () => {
   // With meta gone, the constructor's instance-identity insert throws, so every request
   // to the object fails.

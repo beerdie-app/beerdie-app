@@ -16,5 +16,7 @@
     "jsx": "react-jsx",
     "jsxImportSource": "hono/jsx"
   },
-  "include": ["src", "test", "vitest.config.ts"]
+  "include": ["src", "test", "vitest.config.ts"],
+  // Runs in Node with its own tsconfig: see test/browser/tsconfig.json.
+  "exclude": ["test/browser"]
 }

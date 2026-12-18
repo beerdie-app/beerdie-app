@@ -7,6 +7,8 @@ dist/
 worker-configuration.d.ts
 # Written by scripts/build-assets.mjs from public/.
 src/generated/
+# Failure screenshots from the browser smoke test (npm run test:browser).
+test-results/
 
 # --- Claude Code ---
 CLAUDE.local.md
