@@ -1,0 +1,32 @@
+import { exports } from "cloudflare:workers";
+import { expect, it } from "vitest";
+
+const INDEX = "https://beerdie.test/";
+
+it("serves embedded assets with ETag and 304", async () => {
+  const response = await exports.default.fetch(INDEX);
+  expect(response.status).toBe(200);
+  expect(response.headers.get("content-type")).toBe("text/html; charset=utf-8");
+  expect(response.headers.get("cache-control")).toBe("no-cache");
+  const etag = response.headers.get("etag") ?? "";
+  expect(etag).toMatch(/^"[A-Za-z0-9_-]{16,}"$/);
+  expect(await response.text()).toMatch(/^<!doctype html>/i);
+
+  for (const ifNoneMatch of [etag, `W/${etag}`, `"stale", ${etag}`, "*"]) {
+    const notModified = await exports.default.fetch(INDEX, {
+      headers: { "If-None-Match": ifNoneMatch },
+    });
+    expect(notModified.status, ifNoneMatch).toBe(304);
+    expect(notModified.headers.get("etag"), ifNoneMatch).toBe(etag);
+    expect(await notModified.text(), ifNoneMatch).toBe("");
+  }
+
+  const changed = await exports.default.fetch(INDEX, { headers: { "If-None-Match": '"stale"' } });
+  expect(changed.status).toBe(200);
+  expect(await changed.text()).toMatch(/^<!doctype html>/i);
+
+  const head = await exports.default.fetch(INDEX, { method: "HEAD" });
+  expect(head.status).toBe(200);
+  expect(head.headers.get("etag")).toBe(etag);
+  expect(await head.text()).toBe("");
+});

@@ -11,11 +11,11 @@
   "scripts": {
     "dev": "wrangler dev",
     "build": "wrangler deploy --dry-run --outdir dist",
-    "test": "vitest run",
+    "test": "node scripts/build-assets.mjs && vitest run",
     "lint": "biome check .",
     "format": "biome check --write .",
     "types": "wrangler types",
-    "typecheck": "wrangler types && tsc --noEmit"
+    "typecheck": "node scripts/build-assets.mjs && wrangler types && tsc --noEmit"
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.10",
@@ -23,5 +23,8 @@
     "typescript": "^7.0.2",
     "vitest": "^5.1.2",
     "wrangler": "^4.173.1"
+  },
+  "dependencies": {
+    "hono": "^4.13.24"
   }
 }

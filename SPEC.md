@@ -126,16 +126,20 @@ browser ──HTTPS──▶ Worker entry (src/index.ts)
 
 - Migrations live in `src/db/migrations.ts` as an ordered array of `{ version, sql }`.
   The DO constructor applies them inside `ctx.blockConcurrencyWhile`, each one in a
-  transaction, and records progress in `PRAGMA user_version`.
-- Forward-only. If the database's `user_version` is higher than the code's latest
-  migration (a downgrade), every request gets `503 schema newer than code`, never a
-  silent run.
+  transaction together with its row in `schema_migrations`, a table the runner creates
+  itself. The current version is `MAX(version)`. (Durable Object SQLite refuses
+  `PRAGMA user_version` with `SQLITE_AUTH`, so the version can't live there; found in S1.)
+- Forward-only. If the database's version is higher than the code's latest migration
+  (a downgrade), every DO route gets `503 schema newer than code`, never a silent run.
+  Static assets are still served: the Worker entry serves them without touching the
+  database.
 - A new image or redeploy migrates the database on first request, with no manual step.
 
 ### 3.3 Data model (SQLite)
 
 | Table | Columns (all timestamps are integer ms) |
 | --- | --- |
+| `schema_migrations` | `version` PK — one row per applied migration, written by the runner (§3.2) |
 | `meta` | `key` PK, `value` — `instance_id`, `origin`, `setup_token_hash`, `created_at` |
 | `players` | `id` PK, `display_name` UNIQUE COLLATE NOCASE, `webauthn_user_id` BLOB (16 random bytes), `is_admin`, `status` (`active`/`removed`), `anonymized`, `created_at`, `removed_at` |
 | `passkeys` | `id` PK, `player_id` FK, `credential_id` BLOB UNIQUE, `public_key_jwk`, `alg` (-7/-257), `sign_count`, `created_at`, `last_used_at` |
@@ -162,7 +166,10 @@ in `meta.origin` (Cloudflare). The RP ID is that origin's hostname.
 
 - On a request to a different host, GETs get a 308 to the pinned origin and other
   methods get a 403.
-- In Docker, `RUNTIME=docker` with no `PUBLIC_ORIGIN` serves a configuration-error page.
+- In Docker, `RUNTIME=docker` with `PUBLIC_ORIGIN` unset or empty serves a
+  configuration-error page. `docker-compose.yml` passes `""` for an unset variable, and
+  workerd gives `null` when one is missing, so both count as unset (likewise for
+  `SETUP_TOKEN`).
 
 **Setup (`/setup`).**
 
@@ -379,7 +386,8 @@ and the form re-renders with the errors next to the fields.
   `{ format: "beerdie-export", version: 1, exported_at, players, rules, seasons, games,
   game_players, confirmations, audit_log }`.
   - Players are exported without `webauthn_user_id`.
-  - Passkeys, sessions, invites, challenges, rate limits and `meta` are never exported.
+  - Passkeys, sessions, invites, challenges, rate limits, `meta` and `schema_migrations`
+    are never exported.
 - **Import.** Allowed only during `/setup` on an instance with no players, after the
   `SETUP_TOKEN` check.
   - The upload must be ≤ 5 MB with `format` and `version` exactly as expected (a newer
@@ -581,11 +589,13 @@ device), plaintext tokens.
 **Logged.** One JSON line per request:
 `{ method, route (pattern, e.g. /games/:id), status, ms, runtime }`.
 
-Errors log `{ route, name, message }`.
+Errors log `{ route, name }`. A Hono `HTTPException` returns its own response and is not
+logged as an error.
 
 **Redacted (never logged):** request bodies, headers, cookies, query strings, setup,
 invite and session tokens, WebAuthn challenges, credentials and client data, display
-names.
+names, error messages. V8 copies part of the input into parse errors (`JSON.parse`,
+`new URL`), so a message can carry a body or a token.
 
 Admin actions and game state changes go to `audit_log` in the database, not to the
 console.
@@ -598,9 +608,11 @@ Nothing is mocked except the clock.
 
 **Runtime and storage**
 
-- Migrations apply in order to an empty database and set `user_version`.
+- Migrations apply in order to an empty database and record each version in
+  `schema_migrations`.
 - Re-running migrations on an up-to-date database changes nothing.
-- A database with a newer `user_version` gets 503 on every route.
+- A database with a newer version in `schema_migrations` gets 503 on every DO route;
+  static assets are still served.
 - `/health` returns `ok`, `schemaVersion` and `instanceId`.
 - `docker/config.capnp` and `wrangler.jsonc` declare the same compatibility date.
 - Static assets are served with the correct content type and an ETag, and a matching
@@ -620,7 +632,8 @@ Nothing is mocked except the clock.
   passkeys and sessions stop working.
 - Without `PUBLIC_ORIGIN`, the origin is pinned from the setup request. A request to
   another host gets 308 (GET) or 403 (POST).
-- Docker mode without `PUBLIC_ORIGIN` serves the configuration-error page.
+- Docker mode with `PUBLIC_ORIGIN` unset, and with it set to `""`, serves the
+  configuration-error page.
 
 **WebAuthn (each case is a separate test)**
 
@@ -733,8 +746,8 @@ Nothing is mocked except the clock.
 
 **Export and import**
 
-- The export contains every listed table, and no passkey, session, invite, challenge or
-  `meta` fields, and no `webauthn_user_id`.
+- The export contains every listed table, and no passkey, session, invite, challenge,
+  `meta` or `schema_migrations` fields, and no `webauthn_user_id`.
 - An export → fresh import → export round trip is equal apart from `exported_at`.
 - Imported standings are identical.
 - Import is rejected when:
@@ -804,7 +817,7 @@ slices grow from:
 
 It does not build S1.
 
-- [ ] **S1: Dual-runtime skeleton** — grows the kickoff `/health` path. `/health` and a
+- [x] **S1: Dual-runtime skeleton** — grows the kickoff `/health` path. `/health` and a
   static index page are served by one bundle from a migrated DO SQLite database, both
   under `wrangler dev` and in the workerd container, with data surviving a container
   restart. This slice includes:
@@ -834,14 +847,22 @@ It does not build S1.
   - the soft authenticator (registration);
   - origin pinning and the Origin check;
   - sessions;
-  - the route table with access levels and the walk test.
+  - the route table with access levels and the walk test;
+  - the Docker configuration-error page, treating a `null` or `""` `PUBLIC_ORIGIN` as
+    unset (§3.4);
+  - `--strict-vars=false` on `wrangler types` in the `types` and `typecheck` scripts,
+    so `RUNTIME` is typed `string` and `env.RUNTIME === "docker"` typechecks;
+  - deleting the S1 placeholder `public/index.html`, so `/` reaches the DO's
+    members-only home page. The S1 asset and header tests and the e2e `health` phase use
+    `/` as their embedded asset; point them at another file in `public/` first.
   - Depends on: S1
   - Tests: "setup refuses when the token is unset or short", "wrong token is 403 and
     the sixth failure is 429", "setup creates an admin, season 1, default rules and a
     session", "setup is 404 once used", "origin is pinned from the setup request",
     "foreign host is redirected or refused", every WebAuthn registration negative case
     in §5, "POST without matching Origin is 403", "every route declares an access
-    level", "anonymous requests reach only public routes"
+    level", "anonymous requests reach only public routes", "docker mode with an unset
+    or empty PUBLIC_ORIGIN serves the configuration-error page"
   - Done when: the tests pass, `e2e.mjs --phase setup` passes against `wrangler dev`
     and the container, and `security-reviewer` findings on the WebAuthn code are
     resolved.
@@ -962,7 +983,8 @@ It does not build S1.
   material.
   - Depends on: S11, S12
   - Tests: "export includes every listed table", "export contains no passkey,
-    session, invite, challenge, meta or user-handle fields", "members cannot export"
+    session, invite, challenge, meta, schema_migrations or user-handle fields",
+    "members cannot export"
   - Done when: the tests pass, and `e2e.mjs` saves an export against both runtimes.
 
 - [ ] **S15: Import during setup** — on a fresh instance, `/setup` accepts an export,

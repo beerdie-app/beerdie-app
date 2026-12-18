@@ -1,0 +1,33 @@
+# Self-hosted beerdie. Bring your own HTTPS in front of it: TLS ends outside the container.
+#
+# Put the settings in a `.env` file next to this one (`chmod 600 .env`), not on the command
+# line, where SETUP_TOKEN would land in your shell history:
+#   SETUP_TOKEN=<24 or more random characters>
+#   PUBLIC_ORIGIN=https://league.example
+# then run `docker compose up -d`.
+#
+# Until the image is published (S16), build it locally first:
+#   npm run build && docker compose up -d --build
+# To update: bump the image tag below and run `docker compose up -d`.
+services:
+  beerdie:
+    image: ghcr.io/beerdie-app/beerdie-app:0.1.0
+    build: .
+    restart: unless-stopped
+    environment:
+      # No defaults: unset or empty means "not configured".
+      SETUP_TOKEN: ${SETUP_TOKEN:-}
+      PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-}
+    ports:
+      # Loopback only: the HTTPS reverse proxy on this host connects here.
+      - "127.0.0.1:8080:8080"
+    volumes:
+      # The league's database. Back this volume up.
+      - data:/data
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true
+
+volumes:
+  data:

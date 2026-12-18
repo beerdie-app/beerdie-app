@@ -1,0 +1,85 @@
+import { runInDurableObject } from "cloudflare:test";
+import { env, exports } from "cloudflare:workers";
+import { expect, it } from "vitest";
+import { migrate } from "../src/db/migrate";
+import { LATEST_VERSION } from "../src/db/migrations";
+import { leagueStub, withNewerSchema } from "./helpers/schema";
+
+// Applied migration versions, in the order they were recorded.
+function appliedVersions(storage: DurableObjectStorage): number[] {
+  return storage.sql
+    .exec<{ version: number }>("SELECT version FROM schema_migrations ORDER BY rowid")
+    .toArray()
+    .map(({ version }) => version);
+}
+
+const ALL_VERSIONS = Array.from({ length: LATEST_VERSION }, (_, index) => index + 1);
+
+// Our own schema objects; workerd's internal `_cf_*` tables and SQLite's own are excluded.
+function schema(storage: DurableObjectStorage) {
+  return storage.sql
+    .exec<{ type: string; name: string; sql: string | null }>(
+      `SELECT type, name, sql FROM sqlite_master
+       WHERE name NOT LIKE '\\_cf\\_%' ESCAPE '\\' AND name NOT LIKE 'sqlite\\_%' ESCAPE '\\'
+       ORDER BY type, name`,
+    )
+    .toArray();
+}
+
+function metaRows(storage: DurableObjectStorage) {
+  return storage.sql
+    .exec<{ key: string; value: string | number }>("SELECT key, value FROM meta ORDER BY key")
+    .toArray();
+}
+
+it("applies migrations to an empty database", async () => {
+  const stub = env.LEAGUE.get(env.LEAGUE.newUniqueId());
+
+  await runInDurableObject(stub, (_instance, state) => {
+    expect(appliedVersions(state.storage)).toEqual(ALL_VERSIONS);
+    expect(schema(state.storage).map(({ type, name }) => `${type} ${name}`)).toEqual([
+      "table meta",
+      "table schema_migrations",
+    ]);
+    expect(metaRows(state.storage).map(({ key }) => key)).toEqual(["created_at", "instance_id"]);
+  });
+});
+
+it("re-running migrations is a no-op", async () => {
+  const stub = env.LEAGUE.get(env.LEAGUE.newUniqueId());
+
+  await runInDurableObject(stub, (_instance, state) => {
+    const before = {
+      versions: appliedVersions(state.storage),
+      schema: schema(state.storage),
+      meta: metaRows(state.storage),
+    };
+
+    expect(migrate(state.storage)).toEqual({ ok: true, version: LATEST_VERSION });
+
+    expect({
+      versions: appliedVersions(state.storage),
+      schema: schema(state.storage),
+      meta: metaRows(state.storage),
+    }).toEqual(before);
+  });
+});
+
+it("refuses to serve when the database schema is newer than the code", async () => {
+  await withNewerSchema(async () => {
+    for (const path of ["/health", "/no-such-page"]) {
+      const response = await exports.default.fetch(`https://beerdie.test${path}`);
+      expect(response.status, path).toBe(503);
+      expect(await response.text(), path).toBe("schema newer than code");
+    }
+
+    await runInDurableObject(leagueStub(), (_instance, state) => {
+      expect(appliedVersions(state.storage)).toEqual([...ALL_VERSIONS, LATEST_VERSION + 1]);
+      expect(migrate(state.storage)).toEqual({
+        ok: false,
+        version: LATEST_VERSION + 1,
+        latest: LATEST_VERSION,
+      });
+    });
+  });
+});
