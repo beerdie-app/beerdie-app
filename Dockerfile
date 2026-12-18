@@ -4,7 +4,7 @@
 # Base image pinned by digest; Dependabot proposes updates. Its workerd must be at least
 # as new as compatibility_date in wrangler.jsonc and docker/config.capnp.
 # The upstream image already runs as the non-root user 65532 and owns /data.
-FROM cloudflare/workerd:1.20261208.1@sha256:165ba7288832c0eacd8786e5b2fc6e988236914e20a37d6de46771c9e625ce84
+FROM cloudflare/workerd:1.20261209.1@sha256:e6d00f5242e74261ba8a0a245778321d930e6da61a3ac81cb1b3b0d24c10bdce
 
 # Root-owned and read-only to the runtime user.
 COPY dist/index.js docker/config.capnp /app/
