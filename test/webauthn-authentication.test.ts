@@ -351,13 +351,15 @@ it("rejects an unknown credential", async () => {
   await expectRejected(await verify(league, credential), "unknown credential");
 });
 
+// The same check also refuses a passkey revoked while the signature was being checked,
+// a race no deterministic test can stage (SPEC.md S5).
 it("rejects a removed player's credential", async () => {
   const authenticator = new SoftAuthenticator();
   const league = await registered(authenticator);
   await league.query("UPDATE players SET status = 'removed', removed_at = ?", T0);
   const options = await signinOptions(league);
   const credential = await authenticator.authenticate(options, { origin: ORIGIN });
-  await expectRejected(await verify(league, credential), "removed player");
+  await expectRejected(await verify(league, credential), "removed player or revoked passkey");
 });
 
 it("rejects a user handle that is not the credential's player", async () => {

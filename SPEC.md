@@ -235,7 +235,7 @@ dependency.**
 token. It is stored as SHA-256 and sent as the cookie `__Host-bd_session`: `HttpOnly`,
 `Secure`, `SameSite=Lax`, `Path=/`. The session lasts 90 days and slides: `expires_at`
 is extended when more than a day has passed since `last_seen_at`. Sign-out deletes the
-row and the cookie.
+row and the cookie. Creating a session deletes the expired ones.
 
 **CSRF.** Every non-GET/HEAD request must carry an `Origin` header equal to the pinned
 origin, or it gets 403. Together with `SameSite=Lax`, that is the CSRF defence. There
@@ -527,7 +527,13 @@ docs/self-hosting.md, docs/ci/release.yml, README.md
 4. The submitter can withdraw their own open game.
 5. A confirm must match the game's current `revision`, or it gets 409.
 6. Sessions last 90 days, sliding, and the cookie is `SameSite=Lax` (`Strict` would
-   drop the cookie when someone taps a link from a chat app).
+   drop the cookie when someone taps a link from a chat app). A player's live sessions
+   have no cap (S3, 2026-12-18):
+   - A cap would sign real players out of their oldest devices.
+   - A member who scripts sign-ins only grows storage: the expiry index keeps other
+     sign-ins fast, and every row carries their player ID.
+   - Removing that member revokes their sessions.
+   - Revisit if the league ever admits strangers.
 7. Elo starts at 1000 with K = 32. A team's rating is the mean of its two players, and
    both players gain or lose the same amount.
 8. Pairs appear in the pairs table after 3 games together.
@@ -695,6 +701,7 @@ real container instead.
 
 - An expired session redirects to `/signin`.
 - Sign-out deletes the session server-side.
+- A new session deletes the expired ones.
 - Removing a player revokes their sessions immediately.
 - A POST without `Origin`, or with a foreign `Origin`, gets 403.
 - The route-table walk: anonymous requests reach only public routes, members get 403 on
@@ -709,7 +716,7 @@ real container instead.
 - The 21st failed redemption within 15 minutes gets 429. A valid invite still works
   while the limit holds.
 - The invite token appears in no log line (logs captured).
-- A re-enroll invite revokes old passkeys and sessions.
+- A re-enroll invite revokes old passkeys and sessions; the old passkey can't sign in.
 - Promote and demote work. Demoting or removing the last admin is refused.
 - Remove with anonymize shows "Former player N" in standings; the history stays intact.
 - A display name that differs from an existing one only in case (non-ASCII too),
@@ -788,9 +795,10 @@ real container instead.
   - sign-out clears every cache;
   - Chrome reports the app installable.
 - A manual checklist (in `docs/self-hosting.md`) for what a browser test can't do:
-  installing on a phone, the app badge, iOS Safari, and the HTTPS warning over plain
-  HTTP on a LAN address (`localhost` counts as secure, so the browser test can't reach
-  it).
+  setup and sign-in with a real platform passkey (iCloud Keychain on iOS, Google
+  Password Manager on Android), installing on a phone, the app badge, iOS Safari, and
+  the HTTPS warning over plain HTTP on a LAN address (`localhost` counts as secure, so
+  the browser test can't reach it).
 
 **Export and import**
 
@@ -947,8 +955,8 @@ It does not build S1.
   - Tests: "signs in with ES256", "signs in with RS256", every WebAuthn authentication
     negative case in §5, "accepts zero sign counts", "rejects sign-count regression",
     "expired session redirects to sign-in", "session expiry slides after a day",
-    "sign-out deletes the session server-side", and the browser smoke test in §5 (added
-    in S3, 2026-12-18)
+    "sign-out deletes the session server-side", "a new session deletes expired ones",
+    and the browser smoke test in §5 (both added in S3, 2026-12-18)
   - Done when: the tests pass, `e2e.mjs` signs the admin out and back in against both
     runtimes, `npm run test:browser` passes, and `security-reviewer` findings are
     resolved.
@@ -977,10 +985,15 @@ It does not build S1.
   `SETUP_TOKEN` reopens setup once to recover admin.
   - Depends on: S4
   - Tests: "promote and demote admins", "cannot demote or remove the last admin",
-    "re-enroll invite revokes old passkeys and sessions", "removing a player revokes
-    their sessions", "anonymized player shows as Former player N", "rotated token
-    reopens setup once and revokes the chosen player's old passkeys", "every admin
-    action writes an audit row"
+    "re-enroll invite revokes old passkeys and sessions", "an old passkey can't sign in
+    after re-enroll", "removing a player revokes their sessions", "anonymized player
+    shows as Former player N", "rotated token reopens setup once and revokes the chosen
+    player's old passkeys", "every admin action writes an audit row"
+  - Note: "an old passkey can't sign in after re-enroll" reaches sign-in's "unknown
+    credential" check. A revocation that lands during the signature check's await
+    can't be staged deterministically. So sign-in's in-transaction re-check covers it
+    with the same query and error as a removed player ("removed player or revoked
+    passkey"), and the removed-player test pins that branch (S3, 2026-12-18).
   - Done when: the tests pass, and the recovery flow works in the container (restarted
     with a new `SETUP_TOKEN`).
 

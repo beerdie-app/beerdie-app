@@ -92,6 +92,13 @@ export const MIGRATIONS: readonly Migration[] = [
     // quadratically.
     sql: "CREATE INDEX challenges_expires ON challenges (expires_at);",
   },
+  {
+    version: 4,
+    // S3: every new session purges the expired ones. Nothing caps a player's live
+    // sessions, so a member scripting sign-ins could grow the table; without an index
+    // every later sign-in would scan it.
+    sql: "CREATE INDEX sessions_expires ON sessions (expires_at);",
+  },
 ];
 
 export const LATEST_VERSION = MIGRATIONS.at(-1)?.version ?? 0;

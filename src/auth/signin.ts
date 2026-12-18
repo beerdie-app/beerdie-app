@@ -101,16 +101,17 @@ export async function finishSignIn(
   // during the awaits above, so a removal, a re-enrollment or another sign-in with this
   // passkey may have landed since it was first read.
   return league.storage.transactionSync(() => {
+    // One check for both: a passkey revoked during the awaits can't be staged by a
+    // deterministic test, so it shares the branch a removed player's test reaches.
     const current = sql
-      .exec<{ sign_count: number; status: string }>(
-        `SELECT passkeys.sign_count, players.status
+      .exec<{ sign_count: number }>(
+        `SELECT passkeys.sign_count
          FROM passkeys JOIN players ON players.id = passkeys.player_id
-         WHERE passkeys.id = ?`,
+         WHERE passkeys.id = ? AND players.status = 'active'`,
         passkey.id,
       )
       .toArray()[0];
-    if (!current) throw new WebAuthnError("passkey revoked");
-    if (current.status !== "active") throw new WebAuthnError("removed player");
+    if (!current) throw new WebAuthnError("removed player or revoked passkey");
     checkSignCount(current.sign_count, signCount);
     const now = league.now();
     sql.exec(

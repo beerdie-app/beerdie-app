@@ -36,12 +36,15 @@ export async function newSession(): Promise<NewSession> {
 }
 
 // Synchronous, so it can run inside a transactionSync with the writes it belongs to.
+// Deletes expired sessions first, so their rows and timestamps don't outlive them. The
+// sessions_expires index (migration 4) keeps that to the expired rows.
 export function insertSession(
   sql: SqlStorage,
   session: NewSession,
   playerId: number,
   now: number,
 ): void {
+  sql.exec("DELETE FROM sessions WHERE expires_at <= ?", now);
   sql.exec(
     `INSERT INTO sessions (token_hash, player_id, created_at, expires_at, last_seen_at)
      VALUES (?, ?, ?, ?, ?)`,

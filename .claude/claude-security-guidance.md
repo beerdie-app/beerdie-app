@@ -23,6 +23,12 @@
   finding: API tests set their own `Origin` and body encoding, so only a browser shows
   what the form sends.
 
+## Queries
+- A query that runs on every request, sign-in, setup or invite redemption and filters or
+  deletes by a column must use an index, shown by an `EXPLAIN QUERY PLAN` test in
+  `test/migrations.test.ts`. A full scan there lets anyone who can repeat the request
+  make it cost more each time.
+
 ## Authorization
 - Every route in `src/` is registered through the route table in `src/http/routes.ts`
   with an access level (`public`, `member`, `participant`, `submitter`, `admin`);

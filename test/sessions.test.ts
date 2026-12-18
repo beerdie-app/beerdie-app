@@ -82,6 +82,34 @@ it("session expiry slides after a day", async () => {
   expect((await home(league, cookie)).status).toBe(200);
 });
 
+it("a new session deletes expired ones", async () => {
+  // Setup's session, from T0, and a sign-in's, 89 days later.
+  const { league, authenticator } = await signedUp();
+  // Another player's session, expired after a day, so the purge isn't only the signing-in
+  // player's. Written directly: there are no invites before S4.
+  await league.query(
+    "INSERT INTO players (display_name, webauthn_user_id, created_at) VALUES ('Bo', randomblob(16), ?)",
+    T0,
+  );
+  await league.query(
+    `INSERT INTO sessions (token_hash, player_id, created_at, expires_at, last_seen_at)
+     SELECT randomblob(32), id, ?, ?, ? FROM players WHERE display_name = 'Bo'`,
+    T0 + 1,
+    T0 + DAY,
+    T0 + 1,
+  );
+  league.clock.now = T0 + 89 * DAY;
+  expect((await signIn(league, authenticator)).response.status).toBe(200);
+
+  // Setup's session expires exactly now; the sign-in's has a day left.
+  league.clock.now = T0 + TTL;
+  expect((await signIn(league, authenticator)).response.status).toBe(200);
+  expect(await league.query("SELECT created_at FROM sessions ORDER BY created_at")).toEqual([
+    { created_at: T0 + 89 * DAY },
+    { created_at: T0 + TTL },
+  ]);
+});
+
 it("sign-out deletes the session server-side", async () => {
   const { league, cookie, sessionToken, authenticator } = await signedUp();
   // The same player on a second device.
