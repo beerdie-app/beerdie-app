@@ -300,3 +300,29 @@ test("a player records a game, and the others see it waiting", async ({ browser 
     for (const device of joined) await device.page.context().close();
   }
 });
+
+test("an admin changes the league rules", async () => {
+  await page.goto("/admin");
+  await expect(
+    page.getByText("Current rules: first to 7, win by 2; sinks are a tally only."),
+  ).toBeVisible();
+  await page.getByLabel("Target score").fill("11");
+  await page.getByLabel("Win by").selectOption("1");
+  await page.getByLabel("Sinks", { exact: true }).selectOption({ label: "are worth points" });
+  await page.getByLabel("Points per sink").fill("2");
+  const post = nextRequest(page, "/admin/rules");
+  await page.getByRole("button", { name: "Save rules" }).click();
+  await expectPageOrigin(post);
+
+  await expect(page).toHaveURL("/admin");
+  await expect(
+    page.getByText("Current rules: first to 11, win by 1; a sink is worth 2 points."),
+  ).toBeVisible();
+  await page.getByRole("link", { name: "Audit log" }).click();
+  await expect(
+    page.getByRole("cell", {
+      name: "changed the rules to first to 11, win by 1; a sink is worth 2 points",
+      exact: true,
+    }),
+  ).toBeVisible();
+});

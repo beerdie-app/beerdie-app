@@ -1,22 +1,160 @@
 import type { AuditEntry } from "../admin/audit";
 import type { OpenInvite } from "../auth/invites";
+import {
+  describeRules,
+  type FieldError,
+  MAX_SINK_POINTS,
+  MAX_TARGET,
+  type Rules,
+} from "../games/validate";
 import type { ListedPlayer, RemovedPlayer } from "../players";
+import { FieldMessage } from "./games";
 import { formatTime } from "./time";
 
 function inviteLabel(invite: OpenInvite): string {
   return invite.kind === "reenroll" ? `${invite.displayName} (re-enroll)` : invite.displayName;
 }
 
+// The rules form's fields as entered, by name.
+const RULES_FIELDS = ["target", "winBy", "sinkRule", "sinkPoints"] as const;
+export type RulesFormValues = Readonly<Record<(typeof RULES_FIELDS)[number], string>>;
+
+// The rules form as it was posted, when it is refused: what was entered, and why.
+export interface RulesForm {
+  values: RulesFormValues;
+  errors: readonly FieldError[];
+}
+
+// The form filled in with the rules in effect.
+function rulesValues(rules: Rules): RulesFormValues {
+  return {
+    target: String(rules.target),
+    winBy: String(rules.winBy),
+    sinkRule: rules.sinkRule,
+    sinkPoints: rules.sinkRule === "points" ? String(rules.sinkPoints) : "",
+  };
+}
+
+const SINK_OPTIONS = [
+  { value: "tally", label: "are a tally only" },
+  { value: "points", label: "are worth points" },
+  { value: "ends_game", label: "end the game" },
+] as const;
+
+// The league rules (SPEC.md §3.6): what they are now, and the form that changes them. A
+// field's error sits beside it; an error about the whole form goes above it.
+function RulesSection({ rules, form }: { rules: Rules; form: RulesForm | undefined }) {
+  const values = form?.values ?? rulesValues(rules);
+  const byField = new Map<string, string>();
+  const alerts: string[] = [];
+  for (const { field, message } of form?.errors ?? []) {
+    if (!(RULES_FIELDS as readonly string[]).includes(field)) alerts.push(message);
+    else if (!byField.has(field)) byField.set(field, message);
+  }
+  const invalid = (field: string) => (byField.has(field) ? "true" : undefined);
+  const describedBy = (field: string) => (byField.has(field) ? `${field}-error` : undefined);
+  return (
+    <>
+      <h2>League rules</h2>
+      <p>Current rules: {describeRules(rules)}.</p>
+      <p>
+        A change applies to games recorded or edited from then on. Games recorded before it keep the
+        rules they were recorded under.
+      </p>
+      {alerts.map((message) => (
+        <p role="alert">{message}</p>
+      ))}
+      <form method="post" action="/admin/rules">
+        <p>
+          <label for="target">Target score</label>{" "}
+          <input
+            name="target"
+            id="target"
+            type="number"
+            inputmode="numeric"
+            min="1"
+            max={String(MAX_TARGET)}
+            step="1"
+            required
+            value={values.target}
+            aria-invalid={invalid("target")}
+            aria-describedby={describedBy("target")}
+          />
+          <FieldMessage field="target" message={byField.get("target")} />
+        </p>
+        <p>
+          <label for="winBy">Win by</label>{" "}
+          <select
+            name="winBy"
+            id="winBy"
+            aria-invalid={invalid("winBy")}
+            aria-describedby={describedBy("winBy")}
+          >
+            {["1", "2"].map((winBy) => (
+              <option value={winBy} selected={values.winBy === winBy}>
+                {winBy}
+              </option>
+            ))}
+          </select>
+          <FieldMessage field="winBy" message={byField.get("winBy")} />
+        </p>
+        <p>
+          <label for="sinkRule">Sinks</label>{" "}
+          <select
+            name="sinkRule"
+            id="sinkRule"
+            aria-invalid={invalid("sinkRule")}
+            aria-describedby={describedBy("sinkRule")}
+          >
+            {SINK_OPTIONS.map(({ value, label }) => (
+              <option value={value} selected={values.sinkRule === value}>
+                {label}
+              </option>
+            ))}
+          </select>
+          <FieldMessage field="sinkRule" message={byField.get("sinkRule")} />
+        </p>
+        <p>
+          <label for="sinkPoints">Points per sink</label>{" "}
+          <input
+            name="sinkPoints"
+            id="sinkPoints"
+            type="number"
+            inputmode="numeric"
+            min="1"
+            max={String(MAX_SINK_POINTS)}
+            step="1"
+            value={values.sinkPoints}
+            aria-invalid={invalid("sinkPoints")}
+            aria-describedby={describedBy("sinkPoints")}
+          />{" "}
+          (only when sinks are worth points)
+          <FieldMessage field="sinkPoints" message={byField.get("sinkPoints")} />
+        </p>
+        <p>
+          <button type="submit">Save rules</button>
+        </p>
+      </form>
+    </>
+  );
+}
+
 export function AdminPage({
   players,
   removed,
   invites,
+  rules,
+  rulesForm,
   error,
   displayName,
 }: {
   players: ListedPlayer[];
   removed: RemovedPlayer[];
   invites: OpenInvite[];
+  // The rules in effect.
+  rules: Rules;
+  // The rules form as posted, when it was refused.
+  rulesForm?: RulesForm;
   error?: string;
   // What the admin typed, kept when the form is refused.
   displayName?: string;
@@ -122,6 +260,7 @@ export function AdminPage({
           </table>
         </>
       )}
+      <RulesSection rules={rules} form={rulesForm} />
       <p>
         <a href="/admin/audit">Audit log</a>
       </p>

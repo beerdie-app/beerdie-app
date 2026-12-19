@@ -151,7 +151,7 @@ browser ──HTTPS──▶ Worker entry (src/index.ts)
 | `games` | `id` PK, `status` (`pending`/`disputed`/`confirmed`/`expired`/`withdrawn`/`voided`), `revision`, `submitted_by`, `season_id`, `rules_id`, `played_at`, `updated_at`, `expires_at`, `score_a`, `score_b`, `winner` (`A`/`B`), `dispute_by`, `dispute_reason`, `confirmed_at`, `voided_by`, `voided_at`, `void_reason` |
 | `game_players` | (`game_id`, `player_id`) PK, `team` (`A`/`B`), `points`, `sinks` |
 | `confirmations` | (`game_id`, `player_id`) PK, `revision`, `confirmed_at` |
-| `audit_log` | `id` PK, `at`, `actor_id`, `action`, `target`, `detail` (JSON, no secrets) — added in S5: `actor_id` is NULL for a recovery (the setup-token holder, not a player); `target` is `player:<id>` or `invite:<id>`; `detail` holds no names, which are looked up when the log is shown, so an anonymized player's never returns |
+| `audit_log` | `id` PK, `at`, `actor_id`, `action`, `target`, `detail` (JSON, no secrets) — added in S5: `actor_id` is NULL for a recovery (the setup-token holder, not a player); `target` is `player:<id>` or `invite:<id>` (or `rules:<id>` for a rules change, added in S7, 2026-12-19); `detail` holds no names, which are looked up when the log is shown, so an anonymized player's never returns |
 | `rate_limits` | `bucket` PK, `window_start`, `count` |
 | `setup_tokens` | `token_hash` BLOB PK — added in S5 (2026-12-19): the hash of every `SETUP_TOKEN` that setup or a recovery has used, so a used token never reopens `/setup` (§3.4). Migration 7 copies in an existing league's `meta.setup_token_hash` |
 
@@ -340,7 +340,10 @@ pending|disputed ──(now ≥ expires_at)──▶ expired
 | `sink_rule` | `tally`, `points` (with `sink_points` 1–5), `ends_game` | `tally` |
 
 Changing the rules inserts a new immutable row and writes an audit entry. Confirmed and
-open games keep their own `rules_id`.
+open games keep their own `rules_id`. Added in S7 (2026-12-19): the form lives on
+`/admin` and posts to `/admin/rules`. A submission identical to the current rules is
+refused with 409 rather than adding a row. `sink_points` is stored only under `points`,
+whatever the form's box held.
 
 **Common checks.**
 
@@ -366,6 +369,18 @@ because 7–6 already ended the game.
 - **`points` (N):** every player has `points ≥ N × sinks`. The winner has the higher
   score. Valid iff `finished(W, L)` and either `in_play(W − 1, L)`, or the winning team
   has at least one sink, `W ≥ N`, and `in_play(W − N, L)`.
+  - Tightened after S7's security review (2026-12-19): that formula looks only at the
+    score before the last. Because a sink jumps by N, it accepted scores no game can
+    reach. Example: N = 4, a 16–14 win where all 16 points are sinks. The last one came
+    from 12–14, when the other team had already won.
+  - So each team's score now splits into plain points (1 each) and sinks (N each).
+    The game is valid iff some order of them keeps every score before the last
+    `in_play`, and the last finishes it.
+  - The formula, with the winner's last score being a plain point or a sink they
+    actually made, runs first as a quick filter. Then a search over the states in play
+    settles the rest.
+  - A 1-point sink counts as a plain point. Every case in §5 gives the same result as
+    before.
 - **`ends_game`:**
   - With no sinks, the `tally` rule applies.
   - Otherwise there must be exactly one sink in the game, and the team that made it is
@@ -923,6 +938,8 @@ What the API tests can't see, because they choose the headers themselves.
   - added in S5 (2026-12-19): promote, demote, the re-enroll link (and the new device
     using it), remove with anonymize, and remove without it then anonymize later, each
     a plain form post carrying the page's `Origin`;
+  - added in S7 (2026-12-19): changing the league rules, a plain form post carrying the
+    page's `Origin`; the admin page and the audit log show the new rules;
   - the recovery pass (S5, 2026-12-19): a new device recovers admin through the
     recovery form, both of its requests carrying the page's `Origin`; the audit log
     shows it, and `/setup` is 404 again;
@@ -1107,7 +1124,7 @@ It does not build S1.
   - Done when: the tests pass, and `e2e.mjs` submits the 7–5 game against both
     runtimes.
 
-- [ ] **S7: League rules settings** — admins set the target, win-by and sink rule
+- [x] **S7: League rules settings** — admins set the target, win-by and sink rule
   (tally / worth N / ends game). New games snapshot the rules, and validation follows
   the rules.
   - Depends on: S6

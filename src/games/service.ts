@@ -11,6 +11,7 @@ import {
   SLOTS,
   teamOf,
   validateGame,
+  validateRules,
 } from "./validate";
 
 // An open game expires 7 days after its last submit or edit (§3.13 #3).
@@ -24,24 +25,40 @@ export type SubmitResult =
   | { ok: false; status: 400; errors: FieldError[] }
   | { ok: false; status: 401 | 429; error: string };
 
-interface RulesRow extends Record<string, SqlStorageValue> {
+export interface RulesRow extends Record<string, SqlStorageValue> {
   id: number;
   target: number;
   win_by: number;
   sink_rule: string;
+  sink_points: number | null;
+}
+
+export const RULES_COLUMNS = "id, target, win_by, sink_rule, sink_points";
+
+// A rules row as the validator takes it, or null if this version can't apply it. Setup and
+// changeRules write only rows validateRules accepts. The table's CHECKs are looser: they
+// let through ('points', NULL), since SQLite passes a CHECK that evaluates to NULL. So an
+// import (S15) must check its rules rows with validateRules too.
+export function readRules(row: RulesRow): Rules | null {
+  const read = validateRules({
+    target: row.target,
+    winBy: row.win_by,
+    sinkRule: row.sink_rule,
+    sinkPoints: row.sink_points ?? Number.NaN,
+  });
+  return read.ok ? read.rules : null;
 }
 
 // The rules in effect: the latest row, since rows are never changed (§3.3). Setup creates
-// the first. S6 knows only the default sink rule, and nothing before S7 can set another.
+// the first, and admins add the others (src/admin/rules.ts).
 export function currentRules(sql: SqlStorage): { id: number; rules: Rules } {
   const row = sql
-    .exec<RulesRow>("SELECT id, target, win_by, sink_rule FROM rules ORDER BY id DESC LIMIT 1")
+    .exec<RulesRow>(`SELECT ${RULES_COLUMNS} FROM rules ORDER BY id DESC LIMIT 1`)
     .toArray()[0];
   if (!row) throw new Error("the league has no rules");
-  if (row.sink_rule !== "tally" || (row.win_by !== 1 && row.win_by !== 2)) {
-    throw new Error(`rules ${row.id} use a sink rule this version can't apply`);
-  }
-  return { id: row.id, rules: { target: row.target, winBy: row.win_by, sinkRule: "tally" } };
+  const rules = readRules(row);
+  if (!rules) throw new Error(`rules ${row.id} can't be applied by this version`);
+  return { id: row.id, rules };
 }
 
 // The season new games belong to: the latest started. Setup creates Season 1.
