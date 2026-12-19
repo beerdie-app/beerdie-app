@@ -260,6 +260,11 @@ export function removePlayer(
   return league.fetch(`/admin/players/${playerId}/remove`, formPost(fields, cookie));
 }
 
+// The anonymize confirmation page's form, for a player removed without the box ticked.
+export function anonymize(league: TestLeague, cookie: string, playerId: number | string) {
+  return league.fetch(`/admin/players/${playerId}/anonymize`, formPost({}, cookie));
+}
+
 // What the hosting-account holder does to recover admin: set a new SETUP_TOKEN (or
 // unset it with null). The rest of the configuration stays.
 export async function rotateSetupToken(league: TestLeague, token: string | null): Promise<void> {

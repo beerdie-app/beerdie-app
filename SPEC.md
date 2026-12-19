@@ -29,8 +29,8 @@ standings and stats follow from confirmed results alone.
   no passwords.
 - Roles: player and admin. Multiple admins; the last admin can't be demoted or removed.
 - Admin: invite players, re-enroll a player (lost device), promote/demote admins, remove
-  a player (with optional anonymization), league rules, seasons, void a confirmed game,
-  audit log, export.
+  a player (with optional anonymization, then or later; "later" added in S5,
+  2026-12-19), league rules, seasons, void a confirmed game, audit log, export.
 - Recording a game: four distinct active players in two teams, the final score, and each
   player's points and sinks.
 - League rules: target score, win by 1 or 2, sink rule (tally only / worth N points / ends
@@ -416,7 +416,9 @@ and the form re-renders with the errors next to the fields.
   - admins: `/admin` (players & invites, rules, seasons, audit log, export). Added in S5:
     `/admin/audit` (the audit log, 50 entries a page, newest first) and
     `/admin/players/:id/remove` (a confirmation page with the anonymize box, since
-    removal can't be undone).
+    removal can't be undone). Also in S5 (2026-12-19): `/admin` lists removed players
+    who still have their names, and `/admin/players/:id/anonymize` confirms anonymizing
+    one of them, which can't be undone either.
 - The nav bar on every member page shows the count of games waiting for you. The app
   sets the app badge to the same number.
 - **Service worker (`public/sw.js`):**
@@ -619,6 +621,9 @@ docs/self-hosting.md, docs/ci/release.yml, README.md
       (matched by key; none can be open), so it survives nowhere (S5, 2026-12-19).
     - Removal, anonymized or not, also clears `is_admin`; passkeys stay, and sign-in
       rejects them by the player's status.
+    - A player removed without anonymizing can be anonymized later, with the same
+      effect (audited as `player.anonymize`). An active player can't: removing them is
+      how they are anonymized (S5, 2026-12-19).
 19. The last admin can't be demoted or removed.
 
 ## 4. Security & privacy
@@ -682,8 +687,8 @@ device), plaintext tokens.
 - Members only.
 - `X-Robots-Tag: noindex, nofollow` on every response, and `robots.txt` disallows
   everything.
-- Removing a player can anonymize their display name. Their results stay, so other
-  players' standings stay correct.
+- Removing a player can anonymize their display name, at removal or later (S5,
+  2026-12-19). Their results stay, so other players' standings stay correct.
 
 **Logged.** One JSON line per request:
 `{ method, route (pattern, e.g. /games/:id), status, ms, runtime }`.
@@ -778,6 +783,7 @@ real container instead.
 - A re-enroll invite revokes old passkeys and sessions; the old passkey can't sign in.
 - Promote and demote work. Demoting or removing the last admin is refused.
 - Remove with anonymize shows "Former player N" in standings; the history stays intact.
+  Anonymizing a removed player later does the same (S5, 2026-12-19).
   A display name of that form is rejected, and anonymizing never collides with an
   existing or invited name.
 - A display name that differs from an existing one only in case (non-ASCII too),
@@ -903,8 +909,8 @@ What the API tests can't see, because they choose the headers themselves.
     session;
   - the passkey signs back in with no username;
   - added in S5 (2026-12-19): promote, demote, the re-enroll link (and the new device
-    using it) and remove with anonymize, each a plain form post carrying the page's
-    `Origin`;
+    using it), remove with anonymize, and remove without it then anonymize later, each
+    a plain form post carrying the page's `Origin`;
   - the recovery pass (S5, 2026-12-19): a new device recovers admin through the
     recovery form, both of its requests carrying the page's `Origin`; the audit log
     shows it, and `/setup` is 404 again;
@@ -1051,8 +1057,8 @@ It does not build S1.
     against both runtimes.
 
 - [x] **S5: Admin management and recovery** — admins promote/demote, issue re-enroll
-  invites, remove (optionally anonymize) players and view the audit log. A rotated
-  `SETUP_TOKEN` reopens setup once to recover admin.
+  invites, remove players (anonymizing them then or later) and view the audit log. A
+  rotated `SETUP_TOKEN` reopens setup once to recover admin.
   - Depends on: S4
   - Tests: "promote and demote admins", "cannot demote or remove the last admin",
     "re-enroll invite revokes old passkeys and sessions", "an old passkey can't sign in
@@ -1060,7 +1066,8 @@ It does not build S1.
     shows as Former player N", "a display name in the form Former player N is
     rejected", "anonymizing never collides with an existing or invited name", "rotated
     token reopens setup once and revokes the chosen player's old passkeys", "every
-    admin action writes an audit row" (S4's invite create and revoke included)
+    admin action writes an audit row" (S4's invite create and revoke included), "a
+    removed player can be anonymized later" (added 2026-12-19)
   - Note: "an old passkey can't sign in after re-enroll" reaches sign-in's "unknown
     credential" check. A revocation that lands during the signature check's await
     can't be staged deterministically. So sign-in's in-transaction re-check covers it

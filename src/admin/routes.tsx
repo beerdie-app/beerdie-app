@@ -3,11 +3,24 @@
 import type { Context, Handler } from "hono";
 import { createInvite, createReenrollInvite, listOpenInvites, revokeInvite } from "../auth/invites";
 import { type AppEnv, signedIn } from "../http/context";
-import { listPlayers } from "../players";
-import { AdminPage, AuditPage, InviteCreatedPage, RemovePlayerPage } from "../views/admin";
+import { listPlayers, listRemovedPlayers } from "../players";
+import {
+  AdminPage,
+  AnonymizePlayerPage,
+  AuditPage,
+  InviteCreatedPage,
+  RemovePlayerPage,
+} from "../views/admin";
 import { NO_PLAYER, type Refusal } from "./access";
 import { listAudit } from "./audit";
-import { demote, promote, removalTarget, removePlayer } from "./players";
+import {
+  anonymizationTarget,
+  anonymizeRemoved,
+  demote,
+  promote,
+  removalTarget,
+  removePlayer,
+} from "./players";
 
 // A refusal from the service's own admin check reads like the route guard's.
 function adminsOnly(c: Context<AppEnv>, refusal: Refusal) {
@@ -29,6 +42,7 @@ function renderAdmin(
   return c.render(
     <AdminPage
       players={listPlayers(c.var.league.sql)}
+      removed={listRemovedPlayers(c.var.league.sql)}
       invites={listed.invites}
       error={refusal?.error}
       displayName={refusal?.displayName}
@@ -143,6 +157,24 @@ export const adminRemove: Handler<AppEnv> = async (c) => {
   if (!result.ok) return refused(c, result);
   // An admin who removes themselves has just lost their sessions.
   return c.redirect(id === actor.id ? "/signin" : "/admin", 303);
+};
+
+export const adminAnonymizePage: Handler<AppEnv> = (c) => {
+  const player = signedIn(c);
+  const id = parseId(c.req.param("id"));
+  const result = id === null ? NO_PLAYER : anonymizationTarget(c.var.league, player, id);
+  if (!result.ok) return refused(c, result);
+  return c.render(<AnonymizePlayerPage id={result.id} displayName={result.displayName} />, {
+    title: "Anonymize a player",
+    player,
+  });
+};
+
+export const adminAnonymize: Handler<AppEnv> = (c) => {
+  const id = parseId(c.req.param("id"));
+  const result = id === null ? NO_PLAYER : anonymizeRemoved(c.var.league, signedIn(c), id);
+  if (!result.ok) return refused(c, result);
+  return c.redirect("/admin", 303);
 };
 
 export const adminAudit: Handler<AppEnv> = (c) => {

@@ -206,3 +206,40 @@ test("an admin removes a player and anonymizes them", async () => {
     page.getByRole("cell", { name: "removed and anonymized Former player 2", exact: true }),
   ).toBeVisible();
 });
+
+test("an admin anonymizes a removed player later", async ({ browser }) => {
+  // Di joins (player 3: Ada, then Bo), and is removed with the box left unticked.
+  await page.goto("/admin");
+  await page.getByLabel("Display name").fill("Di");
+  await page.getByRole("button", { name: "Create invite link" }).click();
+  const link = await page.getByLabel("Invite link").inputValue();
+  const di = await deviceWithPasskeys(browser, BASE_URL, errors);
+  try {
+    await di.page.goto(link);
+    await di.page.getByRole("button", { name: "Create passkey and join" }).click();
+    await expect(di.page.getByText("Signed in as Di.")).toBeVisible();
+  } finally {
+    await di.page.context().close();
+  }
+  const diRow = () => page.getByRole("row", { name: /^Di / });
+  await page.goto("/admin");
+  await diRow().getByRole("link", { name: "Remove…" }).click();
+  await page.getByRole("button", { name: "Remove Di" }).click();
+  await expect(page).toHaveURL("/admin");
+
+  // Still named, under Removed players, until anonymized.
+  await expect(page.getByRole("heading", { name: "Removed players" })).toBeVisible();
+  await diRow().getByRole("link", { name: "Anonymize…" }).click();
+  await expect(page).toHaveURL("/admin/players/3/anonymize");
+  const post = nextRequest(page, "/admin/players/3/anonymize");
+  await page.getByRole("button", { name: "Anonymize Di" }).click();
+  await expectPageOrigin(post);
+
+  await expect(page).toHaveURL("/admin");
+  await expect(diRow()).toHaveCount(0);
+  await expect(page.getByRole("heading", { name: "Removed players" })).toHaveCount(0);
+  await page.getByRole("link", { name: "Audit log" }).click();
+  await expect(
+    page.getByRole("cell", { name: "anonymized Former player 3", exact: true }),
+  ).toBeVisible();
+});

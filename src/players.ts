@@ -171,6 +171,23 @@ export interface ListedPlayer {
   isAdmin: boolean;
 }
 
+export interface RemovedPlayer {
+  id: number;
+  displayName: string;
+}
+
+// Removed players who still have their names, for the admin page: they can be anonymized
+// later (SPEC.md §3.13 #18). Alphabetically by key, as listPlayers.
+export function listRemovedPlayers(sql: SqlStorage): RemovedPlayer[] {
+  return sql
+    .exec<{ id: number; display_name: string }>(
+      `SELECT id, display_name FROM players
+       WHERE status = 'removed' AND anonymized = 0 ORDER BY display_name_key, id`,
+    )
+    .toArray()
+    .map((row) => ({ id: row.id, displayName: row.display_name }));
+}
+
 // Active players, alphabetically by key, so case doesn't split the order.
 export function listPlayers(sql: SqlStorage): ListedPlayer[] {
   return sql

@@ -1,6 +1,6 @@
 import type { AuditEntry } from "../admin/audit";
 import type { OpenInvite } from "../auth/invites";
-import type { ListedPlayer } from "../players";
+import type { ListedPlayer, RemovedPlayer } from "../players";
 
 // In UTC: the server doesn't know the reader's time zone, and there's no i18n.
 function formatTime(ms: number): string {
@@ -13,11 +13,13 @@ function inviteLabel(invite: OpenInvite): string {
 
 export function AdminPage({
   players,
+  removed,
   invites,
   error,
   displayName,
 }: {
   players: ListedPlayer[];
+  removed: RemovedPlayer[];
   invites: OpenInvite[];
   error?: string;
   // What the admin typed, kept when the form is refused.
@@ -104,6 +106,26 @@ export function AdminPage({
           ))}
         </tbody>
       </table>
+      {removed.length > 0 && (
+        <>
+          <h2>Removed players</h2>
+          <p>
+            Removed players keep their names in history and the audit log until they are anonymized.
+          </p>
+          <table>
+            <tbody>
+              {removed.map((player) => (
+                <tr>
+                  <th scope="row">{player.displayName}</th>
+                  <td>
+                    <a href={`/admin/players/${player.id}/anonymize`}>Anonymize…</a>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </>
+      )}
       <p>
         <a href="/admin/audit">Audit log</a>
       </p>
@@ -168,6 +190,27 @@ export function RemovePlayerPage({ id, displayName }: { id: number; displayName:
         </p>
         <p>
           <button type="submit">Remove {displayName}</button>
+        </p>
+      </form>
+      <p>
+        <a href="/admin">Back to admin</a>
+      </p>
+    </>
+  );
+}
+
+// Anonymizing can't be undone either, so it too is confirmed on a page of its own.
+export function AnonymizePlayerPage({ id, displayName }: { id: number; displayName: string }) {
+  return (
+    <>
+      <h1>Anonymize {displayName}?</h1>
+      <p>
+        {displayName} was removed but still shows by name. From now on they show as Former player{" "}
+        {id} everywhere: in history, standings and the audit log. This can't be undone.
+      </p>
+      <form method="post" action={`/admin/players/${id}/anonymize`}>
+        <p>
+          <button type="submit">Anonymize {displayName}</button>
         </p>
       </form>
       <p>

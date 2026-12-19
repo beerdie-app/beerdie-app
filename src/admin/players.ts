@@ -1,7 +1,7 @@
 // Managing players (SPEC.md §2 "Admin"): promote, demote and remove, optionally
-// anonymizing. Each action checks its actor and its target, makes its change and writes
-// its audit row in one transaction. The last admin can't be demoted or removed (§3.13
-// #19), so the league always has someone who can manage it.
+// anonymizing, then or later. Each action checks its actor and its target, makes its
+// change and writes its audit row in one transaction. The last admin can't be demoted or
+// removed (§3.13 #19), so the league always has someone who can manage it.
 import { nameTaken } from "../auth/invites";
 import type { LeagueContext } from "../http/context";
 import { displayNameKey } from "../players";
@@ -141,6 +141,68 @@ export function removePlayer(
   });
 }
 
+// A removed player who still has their name: the box at removal is easy to miss, and a
+// player who has left may ask later for their name to go (SPEC.md §4 "Privacy"). An
+// active player is anonymized by removing them.
+function namedRemovedTarget(sql: SqlStorage, playerId: number): AdminResult<{ row: TargetRow }> {
+  const row = sql
+    .exec<TargetRow & { status: string; anonymized: number }>(
+      `SELECT id, display_name, display_name_key, is_admin, status, anonymized FROM players
+       WHERE id = ?`,
+      playerId,
+    )
+    .toArray()[0];
+  if (!row) return NO_PLAYER;
+  if (row.status !== "removed") {
+    return {
+      ok: false,
+      status: 409,
+      error: "Only a removed player can be anonymized: remove them first.",
+    };
+  }
+  if (row.anonymized === 1) {
+    return { ok: false, status: 409, error: "That player is already anonymized." };
+  }
+  return { ok: true, row };
+}
+
+// For the confirmation page: the removed player about to be anonymized.
+export function anonymizationTarget(
+  league: LeagueContext,
+  actor: Actor,
+  playerId: number,
+): AdminResult<{ id: number; displayName: string }> {
+  const { sql } = league;
+  if (!isAdmin(sql, actor, league.now())) return ADMINS_ONLY;
+  const target = namedRemovedTarget(sql, playerId);
+  if (!target.ok) return target;
+  return { ok: true, id: target.row.id, displayName: target.row.display_name };
+}
+
+// Anonymizes a player removed without it. Their access already ended with the removal,
+// links for and by them included, so this changes names only.
+export function anonymizeRemoved(
+  league: LeagueContext,
+  actor: Actor,
+  playerId: number,
+): AdminResult {
+  return league.storage.transactionSync((): AdminResult => {
+    const { sql } = league;
+    const now = league.now();
+    if (!isAdmin(sql, actor, now)) return ADMINS_ONLY;
+    const target = namedRemovedTarget(sql, playerId);
+    if (!target.ok) return target;
+    anonymizePlayer(sql, target.row, now);
+    recordAudit(sql, {
+      at: now,
+      actorId: actor.id,
+      action: "player.anonymize",
+      target: `player:${playerId}`,
+    });
+    return { ok: true };
+  });
+}
+
 // "Former player N", N the player's id. Such names are reserved (src/players.ts), but a
 // player or open invite may have taken one before they were: then the first free suffix,
 // as in "Former player 3 (2)" (SPEC.md §3.13 #18).
@@ -161,8 +223,12 @@ function anonymizePlayer(sql: SqlStorage, target: TargetRow, now: number): void 
     target.id,
   );
   // The new-player invites that carried the old name: the one the player joined with, and
-  // any earlier ones that were revoked or expired. None can be open, since the player's
-  // name was taken while they existed. Matched by key, computed here as for nameTaken.
+  // any earlier ones that were revoked or expired. Matched by key, computed here as for
+  // nameTaken. This relies on the name staying taken from the moment the player joined,
+  // removal included: keyInUse ignores status, and the players table's unique name
+  // columns enforce it. So no invite for someone else can carry the name, and none can
+  // be open. Anything that frees a removed player's name must also stop renaming
+  // invites created after the removal, or anonymizing later would rename them.
   const oldKey = target.display_name_key ?? displayNameKey(target.display_name);
   const invites = sql
     .exec<{ id: number; display_name: string }>(

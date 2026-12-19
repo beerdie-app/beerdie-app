@@ -1,10 +1,12 @@
 // SPEC.md §2 "Admin" and §3.4: admins promote and demote admins, send re-enroll links,
-// and remove players, optionally anonymizing them. The last admin can't be demoted or
-// removed, and every admin action writes an audit row.
+// and remove players, optionally anonymizing them, then or later. The last admin can't be
+// demoted or removed, and every admin action writes an audit row.
 import { runInDurableObject } from "cloudflare:test";
 import { expect, it } from "vitest";
 import { listAudit } from "../src/admin/audit";
 import {
+  anonymizationTarget as anonymizationTargetService,
+  anonymizeRemoved as anonymizeService,
   demote as demoteService,
   promote as promoteService,
   removalTarget as removalTargetService,
@@ -18,6 +20,7 @@ import {
 } from "../src/auth/invites";
 import {
   acceptInvite,
+  anonymize,
   blob,
   createInvite,
   createReenroll,
@@ -47,6 +50,7 @@ const NO_PLAYER = "There is no such player.";
 const LAST_DEMOTE = "The last admin cannot be demoted.";
 const LAST_REMOVE = "The last admin cannot be removed.";
 const INVALID_INVITE = { error: "invalid invite: ask an admin for a new link" };
+const ONLY_REMOVED = "Only a removed player can be anonymized: remove them first.";
 
 function get(league: TestLeague, path: string, cookie: string): Promise<Response> {
   return league.fetch(path, { headers: { Cookie: cookie } });
@@ -311,8 +315,15 @@ it("removing a player revokes their sessions", async () => {
     "Ada (admin)",
     "Cy",
   ]);
+  // On the admin page, Bo is only under Removed players, where anonymizing is all that's
+  // left: no other control names player 2.
   const adminPage = await (await get(league, "/admin", admin.cookie)).text();
-  expect(adminPage).not.toContain('<th scope="row">Bo</th>');
+  expect([...adminPage.matchAll(/\/admin\/players\/2\/[a-z]+/g)].map(([path]) => path)).toEqual([
+    "/admin/players/2/anonymize",
+  ]);
+  const [playersPart, removedPart] = adminPage.split("<h2>Removed players</h2>");
+  expect(playersPart).not.toContain('<th scope="row">Bo</th>');
+  expect(removedPart?.split('<th scope="row">Bo</th>')).toHaveLength(2);
   await expectRefused(await removePlayer(league, admin.cookie, 2), 404, NO_PLAYER);
   await expectRefused(await get(league, "/admin/players/2/remove", admin.cookie), 404, NO_PLAYER);
   await expectRefused(await promote(league, admin.cookie, 2), 404, NO_PLAYER);
@@ -404,6 +415,72 @@ it("anonymizing never collides with an existing or invited name", async () => {
   ]);
 });
 
+it("a removed player can be anonymized later", async () => {
+  // The box at removal is easy to miss, and a player who has left may ask later for their
+  // name to go (SPEC.md §4 "Privacy").
+  const { league, admin } = await leagueWithPlayers(["Bo", "Cy"]);
+  await expectRedirect(await removePlayer(league, admin.cookie, 2), "/admin");
+  const listed = await (await get(league, "/admin", admin.cookie)).text();
+  expect(listed).toContain("<h2>Removed players</h2>");
+  expect(listed).toContain('<th scope="row">Bo</th>');
+  expect(listed).toContain('href="/admin/players/2/anonymize"');
+  const removed = await (await get(league, "/admin/audit", admin.cookie)).text();
+  expect(auditRows(removed)[0]).toEqual(["2026-12-17 20:00 UTC", "Ada", "removed Bo"]);
+
+  const confirm = await get(league, "/admin/players/2/anonymize", admin.cookie);
+  expect(confirm.status).toBe(200);
+  expect(await confirm.text()).toContain("Anonymize Bo?");
+  league.clock.now = T0 + MINUTE;
+  await expectRedirect(await anonymize(league, admin.cookie, 2), "/admin");
+
+  expect(
+    await league.query(
+      "SELECT display_name, display_name_key, anonymized, status FROM players WHERE id = 2",
+    ),
+  ).toEqual([
+    {
+      display_name: "Former player 2",
+      display_name_key: "former player 2",
+      anonymized: 1,
+      status: "removed",
+    },
+  ]);
+  // As at removal, the name goes from the invite that carried it and from the log.
+  expect(await league.query("SELECT display_name FROM invites ORDER BY id")).toEqual([
+    { display_name: "Former player 2" },
+    { display_name: "Cy" },
+  ]);
+  const page = await (await get(league, "/admin", admin.cookie)).text();
+  expect(page).not.toContain("Removed players");
+  expect(page).not.toMatch(/\bBo\b/);
+  const audit = await (await get(league, "/admin/audit", admin.cookie)).text();
+  expect(audit).not.toMatch(/\bBo\b/);
+  expect(auditRows(audit).slice(0, 2)).toEqual([
+    ["2026-12-17 20:01 UTC", "Ada", "anonymized Former player 2"],
+    ["2026-12-17 20:00 UTC", "Ada", "removed Former player 2"],
+  ]);
+});
+
+it("only a removed player who keeps their name can be anonymized", async () => {
+  // An active player is anonymized by removing them; an anonymized one has no name left.
+  const { league, admin } = await leagueWithPlayers(["Bo", "Cy"]);
+  await expectRedirect(await removePlayer(league, admin.cookie, 3, { anonymize: true }), "/admin");
+  const players = () =>
+    league.query("SELECT id, display_name, display_name_key, status, anonymized FROM players");
+  const before = await players();
+  const audit = await league.query("SELECT id, action FROM audit_log ORDER BY id");
+
+  const page = (id: number) => get(league, `/admin/players/${id}/anonymize`, admin.cookie);
+  const post = (id: number) => anonymize(league, admin.cookie, id);
+  for (const send of [page, post]) {
+    await expectRefused(await send(2), 409, ONLY_REMOVED);
+    await expectRefused(await send(3), 409, "That player is already anonymized.");
+    await expectRefused(await send(9), 404, NO_PLAYER);
+  }
+  expect(await players()).toEqual(before);
+  expect(await league.query("SELECT id, action FROM audit_log ORDER BY id")).toEqual(audit);
+});
+
 it("members cannot manage players", async () => {
   const { league, admin, players } = await leagueWithPlayers(["Bo", "Cy"]);
   const bo = players.Bo.cookie;
@@ -412,6 +489,8 @@ it("members cannot manage players", async () => {
     demote: await demote(league, bo, 1),
     remove: await removePlayer(league, bo, 3, { anonymize: true }),
     "remove page": await get(league, "/admin/players/3/remove", bo),
+    "anonymize page": await get(league, "/admin/players/3/anonymize", bo),
+    anonymize: await anonymize(league, bo, 3),
     reenroll: await league.fetch("/admin/players/3/reenroll", formPost({}, bo)),
     audit: await get(league, "/admin/audit", bo),
   };
@@ -432,6 +511,8 @@ it("members cannot manage players", async () => {
         promote: promoteService(context, actor, 2),
         demote: demoteService(context, actor, 1),
         remove: removeService(context, actor, 1, true),
+        anonymizationTarget: anonymizationTargetService(context, actor, 3),
+        anonymize: anonymizeService(context, actor, 3),
         reenroll: await createReenrollInvite(context, actor, 1),
         audit: listAudit(context, actor, null),
       };
@@ -440,6 +521,8 @@ it("members cannot manage players", async () => {
       promote: refusal,
       demote: refusal,
       remove: refusal,
+      anonymizationTarget: refusal,
+      anonymize: refusal,
       reenroll: refusal,
       audit: refusal,
     });
@@ -475,6 +558,8 @@ it("an admin action is refused once the session behind it is gone", async () => 
         demote: demoteService(context, actor, 1),
         removalTarget: removalTargetService(context, actor, 2),
         remove: removeService(context, actor, 2, true),
+        anonymizationTarget: anonymizationTargetService(context, actor, 2),
+        anonymize: anonymizeService(context, actor, 2),
         audit: listAudit(context, actor, null),
       };
     });
@@ -487,6 +572,8 @@ it("an admin action is refused once the session behind it is gone", async () => 
       demote: refusal,
       removalTarget: refusal,
       remove: refusal,
+      anonymizationTarget: refusal,
+      anonymize: refusal,
       audit: refusal,
     });
   }
@@ -631,8 +718,10 @@ it("every admin action writes an audit row", async () => {
   await expectRedirect(await removePlayer(league, admin.cookie, 3, { anonymize: true }), "/admin");
   at(12);
   await expectRedirect(await removePlayer(league, admin.cookie, 2), "/admin");
-  // Recovery is done by whoever holds the hosting account, not by a player.
   at(13);
+  await expectRedirect(await anonymize(league, admin.cookie, 2), "/admin");
+  // Recovery is done by whoever holds the hosting account, not by a player.
+  at(14);
   const newToken = randomToken();
   expect(newToken).not.toBe(token);
   await rotateSetupToken(league, newToken);
@@ -739,6 +828,14 @@ it("every admin action writes an audit row", async () => {
     {
       id: 13,
       at: T0 + 13 * MINUTE,
+      actor_id: 1,
+      action: "player.anonymize",
+      target: "player:2",
+      detail: "{}",
+    },
+    {
+      id: 14,
+      at: T0 + 14 * MINUTE,
       actor_id: null,
       action: "admin.recover",
       target: "player:1",
@@ -746,25 +843,27 @@ it("every admin action writes an audit row", async () => {
     },
   ]);
 
-  // The audit page, newest first, with names as they are now: Cy was anonymized.
+  // The audit page, newest first, with names as they are now: Cy was anonymized at
+  // removal, Bo later.
   const page = await get(league, "/admin/audit", recovered.cookie);
   expect(page.status).toBe(200);
   expect(auditRows(await page.text())).toEqual([
-    ["2026-12-17 20:13 UTC", "<em>setup token</em>", "recovered admin access for Ada"],
-    ["2026-12-17 20:12 UTC", "Ada", "removed Bo"],
+    ["2026-12-17 20:14 UTC", "<em>setup token</em>", "recovered admin access for Ada"],
+    ["2026-12-17 20:13 UTC", "Ada", "anonymized Former player 2"],
+    ["2026-12-17 20:12 UTC", "Ada", "removed Former player 2"],
     ["2026-12-17 20:11 UTC", "Ada", "removed and anonymized Former player 3"],
-    ["2026-12-17 20:10 UTC", "Ada", "revoked the re-enroll link for Bo"],
-    ["2026-12-17 20:09 UTC", "Ada", "created a re-enroll link for Bo"],
+    ["2026-12-17 20:10 UTC", "Ada", "revoked the re-enroll link for Former player 2"],
+    ["2026-12-17 20:09 UTC", "Ada", "created a re-enroll link for Former player 2"],
     ["2026-12-17 20:08 UTC", "Former player 3", "re-enrolled with a new passkey"],
     ["2026-12-17 20:07 UTC", "Ada", "created a re-enroll link for Former player 3"],
-    ["2026-12-17 20:06 UTC", "Ada", "demoted Bo from admin"],
-    ["2026-12-17 20:05 UTC", "Ada", "promoted Bo to admin"],
+    ["2026-12-17 20:06 UTC", "Ada", "demoted Former player 2 from admin"],
+    ["2026-12-17 20:05 UTC", "Ada", "promoted Former player 2 to admin"],
     ["2026-12-17 20:04 UTC", "Ada", "created an invite for Former player 3"],
     ["2026-12-17 20:03 UTC", "Ada", "revoked the invite for Former player 3"],
     ["2026-12-17 20:02 UTC", "Ada", "created an invite for Former player 3"],
-    ["2026-12-17 20:01 UTC", "Ada", "created an invite for Bo"],
+    ["2026-12-17 20:01 UTC", "Ada", "created an invite for Former player 2"],
   ]);
-  // Bo was removed but not anonymized, so his sessions are gone and his name stays.
+  // Bo's sessions went with the removal.
   await expectRedirect(await get(league, "/", bo.cookie), "/signin");
 });
 

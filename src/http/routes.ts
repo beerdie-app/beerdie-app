@@ -3,6 +3,8 @@
 // participant, submitter and admin checks are repeated in the service layer.
 import type { Handler, Hono, MiddlewareHandler } from "hono";
 import {
+  adminAnonymize,
+  adminAnonymizePage,
   adminAudit,
   adminCreateInvite,
   adminDemote,
@@ -73,6 +75,18 @@ export const ROUTES: readonly Route[] = [
   { method: "POST", path: "/admin/players/:id/reenroll", access: "admin", handler: adminReenroll },
   { method: "GET", path: "/admin/players/:id/remove", access: "admin", handler: adminRemovePage },
   { method: "POST", path: "/admin/players/:id/remove", access: "admin", handler: adminRemove },
+  {
+    method: "GET",
+    path: "/admin/players/:id/anonymize",
+    access: "admin",
+    handler: adminAnonymizePage,
+  },
+  {
+    method: "POST",
+    path: "/admin/players/:id/anonymize",
+    access: "admin",
+    handler: adminAnonymize,
+  },
   { method: "GET", path: "/admin/audit", access: "admin", handler: adminAudit },
 ];
 

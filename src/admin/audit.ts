@@ -9,6 +9,7 @@ export type AuditAction =
   | "player.promote"
   | "player.demote"
   | "player.remove"
+  | "player.anonymize"
   | "player.reenrolled"
   | "admin.recover";
 
@@ -164,6 +165,8 @@ function describe(
       return `demoted ${name} from admin`;
     case "player.remove":
       return detail.anonymized === true ? `removed and anonymized ${name}` : `removed ${name}`;
+    case "player.anonymize":
+      return `anonymized ${name}`;
     case "player.reenrolled":
       return "re-enrolled with a new passkey";
     case "admin.recover":
