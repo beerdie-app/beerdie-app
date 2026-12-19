@@ -5,7 +5,9 @@
 //
 // Phases are added slice by slice (SPEC.md §6). --state carries facts between runs: the
 // health phase records instanceId on its first run, and later runs (after a container
-// restart, say) assert it is unchanged. The file is written only when a phase passes.
+// restart, say) assert it is unchanged. Setup records instanceId for its new league, and
+// Ada's credential ID and user handle (never a key). The file is written only when a phase
+// passes.
 //
 // The setup and full phases need a fresh instance and its setup token: from SETUP_TOKEN
 // in the environment, or typed at a prompt (not echoed) when run in a terminal. After
@@ -13,12 +15,17 @@
 // through the slices built so far (invites: Bo, Cy and Di enroll; admin management: Bo is
 // promoted and demoted, Cy re-enrolls, Eve joins and is removed and anonymized).
 //
-// The recover phase needs an instance that full has run against, restarted with a new
-// SETUP_TOKEN (given the same way): Ada recovers admin access with a new passkey.
+// The recover phase needs an instance that full has run against with --state, restarted
+// with a new SETUP_TOKEN (given the same way), and the same --state file: Ada recovers
+// admin access with a new passkey, and her old one stops working.
 import { readFile, writeFile } from "node:fs/promises";
 import { parseArgs } from "node:util";
 // TypeScript, run directly: Node strips the types. The tests use the same authenticator.
-import { SoftAuthenticator } from "../test/helpers/soft-authenticator.ts";
+import {
+  fromBase64url,
+  SoftAuthenticator,
+  toBase64url,
+} from "../test/helpers/soft-authenticator.ts";
 
 // SPEC.md §4: on every response.
 const SECURITY_HEADERS = {
@@ -138,7 +145,7 @@ function jsonPoster(request, origin) {
 // SPEC.md §3.4: the first admin registers a passkey with the setup token and lands signed
 // in on the members-only home page. Needs an instance where setup hasn't run. Returns the
 // Cookie header of Ada's session.
-async function setup({ request, base }) {
+async function setup({ request, base, state }) {
   const token = await setupToken();
   const origin = base.origin;
   const postJson = jsonPoster(request, origin);
@@ -175,6 +182,19 @@ async function setup({ request, base }) {
   check(reply.redirect === "/", `/setup/register: redirect ${reply.redirect}`);
   const cookie = sessionCookie(registered, "/setup/register");
   console.log("ok   Ada registered an ES256 passkey and got a session");
+  if (state) {
+    // For the recover phase, which runs in another process after a restart: what it needs
+    // to show Ada's old passkey is gone (probeOldPasskey). Every sign-in sends both values,
+    // and neither signs anything. This is a new league, so any earlier instanceId goes.
+    const [passkey] = authenticator.credentials;
+    state.ada = {
+      credentialId: toBase64url(passkey.id),
+      userHandle: toBase64url(passkey.userHandle),
+    };
+    state.instanceId = (await (await request("/health")).json()).instanceId;
+    check(UUID.test(String(state.instanceId)), `/health: instanceId is ${state.instanceId}`);
+    console.log("ok   instanceId and Ada's credential ID recorded in the state file");
+  }
 
   await expectHome(request, cookie);
   const anonymous = await request("/");
@@ -523,11 +543,57 @@ async function adminManagement({ request, base, cookie, postForm, sessions, auth
   return { ...sessions, Cy: cy };
 }
 
+// Signs in as Ada's old passkey, by its credential ID and user handle from the state
+// file, but with a key of its own, and returns which check refused it. While the passkey
+// exists, the lookup finds it and the signature fails; once it is gone, the lookup fails.
+// So the old key itself is never needed, or written anywhere.
+async function probeOldPasskey({ postJson, base, saved }) {
+  const { privateKey } = await crypto.subtle.generateKey(
+    { name: "ECDSA", namedCurve: "P-256" },
+    false,
+    ["sign"],
+  );
+  const options = await (await postJson("/signin/options", {})).json();
+  const lookalike = {
+    id: fromBase64url(saved.credentialId),
+    alg: -7,
+    rpId: options.rpId,
+    userHandle: fromBase64url(saved.userHandle),
+    privateKey,
+    signCount: 0,
+  };
+  const response = await postJson(
+    "/signin/verify",
+    await new SoftAuthenticator(-7).authenticate(options, {
+      origin: base.origin,
+      credential: lookalike,
+    }),
+  );
+  return { status: response.status, error: (await response.json()).error };
+}
+
 // SPEC.md §3.4 "Recovery": the instance was restarted with a new SETUP_TOKEN, so /setup
-// opens once more. Ada gets a new passkey and admin access back, and setup closes again.
-async function recover({ request, base }) {
+// opens once more. Ada gets a new passkey and admin access back, her old passkey stops
+// working, and setup closes again.
+async function recover({ request, base, state }) {
+  check(
+    state?.ada && state.instanceId,
+    "--phase recover needs --state with the file that full wrote (Ada's credential ID)",
+  );
   const token = await setupToken();
   const postJson = jsonPoster(request, base.origin);
+
+  const { instanceId } = await (await request("/health")).json();
+  check(
+    instanceId === state.instanceId,
+    `instanceId changed: was ${state.instanceId}, now ${instanceId} (a new volume?)`,
+  );
+  const before = await probeOldPasskey({ postJson, base, saved: state.ada });
+  check(
+    before.status === 400 && before.error === "invalid signature",
+    `Ada's old passkey before recovery: status ${before.status}, ${before.error}`,
+  );
+  console.log("ok   same instance after the restart, and Ada's old passkey still on file");
 
   const page = await request("/setup");
   check(
@@ -572,6 +638,13 @@ async function recover({ request, base }) {
     "/admin/audit: no recovery entry",
   );
   console.log("ok   Ada recovered admin access with a new passkey, and it is audited");
+
+  const after = await probeOldPasskey({ postJson, base, saved: state.ada });
+  check(
+    after.status === 400 && after.error === "unknown credential",
+    `Ada's old passkey after recovery: status ${after.status}, ${after.error}`,
+  );
+  console.log("ok   Ada's old passkey is gone once recovery has run");
 
   const closed = await request("/setup");
   check(closed.status === 404, `/setup after recovery: status ${closed.status}, expected 404`);
