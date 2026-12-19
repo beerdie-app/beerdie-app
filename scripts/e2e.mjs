@@ -654,11 +654,77 @@ async function recover({ request, base, state }) {
   await signOutAndIn({ request, postJson, base, cookie, authenticator });
 }
 
+// The inner HTML of a home page section (#waiting, #open).
+function homeSection(html, id) {
+  return new RegExp(`<section id="${id}">(.*?)</section>`, "s").exec(html)?.[1] ?? "";
+}
+
+// The nav bar's count of games waiting for the signed-in player.
+function waitingBadge(html) {
+  return /<a href="\/#waiting" data-waiting="(\d+)">\1 waiting<\/a>/.exec(html)?.[1];
+}
+
+// SPEC.md §3.5 "Submitting": Ada records A(Ada, Bo) 7–5 B(Cy, Di) through the form. It
+// waits for Bo, Cy and Di, who each see it on their home page and in the nav bar's count.
+async function games({ request, cookie, postForm, sessions }) {
+  const ids = await playerIds(request, cookie);
+  const form = await request("/games/new", { headers: { Cookie: cookie } });
+  check(form.status === 200, `/games/new: status ${form.status}, expected 200`);
+  checkSecurityHeaders(form, "/games/new");
+  check(
+    (await form.text()).includes('<form method="post" action="/games">'),
+    "/games/new: no form that posts to /games",
+  );
+
+  const fields = {
+    a1: ids.Ada,
+    a1Points: "4",
+    a1Sinks: "0",
+    a2: ids.Bo,
+    a2Points: "3",
+    a2Sinks: "0",
+    scoreA: "7",
+    b1: ids.Cy,
+    b1Points: "3",
+    b1Sinks: "0",
+    b2: ids.Di,
+    b2Points: "2",
+    b2Sinks: "0",
+    scoreB: "5",
+  };
+  const invalid = await postForm("/games", { ...fields, b2Points: "3", scoreB: "6" }, cookie);
+  check(invalid.status === 400, `a 7–6 game: status ${invalid.status}, expected 400`);
+  check(
+    (await invalid.text()).includes("7–6 can&#39;t be a final score: first to 7, win by 2."),
+    "a 7–6 game: no score error on the form",
+  );
+  console.log("ok   a 7–6 game is refused under the default rules (win by 2)");
+
+  await expectRedirect(await postForm("/games", fields, cookie), "/", "Ada records 7–5");
+  const line = "Ada &amp; Bo 7–5 Cy &amp; Di · submitted by Ada";
+  for (const name of ["Bo", "Cy", "Di"]) {
+    const home = await request("/", { headers: { Cookie: sessions[name] } });
+    check(home.status === 200, `${name}'s home: status ${home.status}`);
+    const html = await home.text();
+    check(homeSection(html, "waiting").includes(line), `${name}'s home: the game isn't waiting`);
+    check(waitingBadge(html) === "1", `${name}'s nav count is ${waitingBadge(html)}, expected 1`);
+  }
+  const home = await (await request("/", { headers: { Cookie: cookie } })).text();
+  check(waitingBadge(home) === "0", `Ada's nav count is ${waitingBadge(home)}, expected 0`);
+  check(
+    homeSection(home, "open").includes(line) &&
+      homeSection(home, "open").includes("waiting for Bo, Cy and Di"),
+    "Ada's home: the game isn't under her open games, waiting for Bo, Cy and Di",
+  );
+  console.log("ok   Ada recorded A(Ada, Bo) 7–5 B(Cy, Di); Bo, Cy and Di each see it waiting");
+}
+
 // SPEC.md §6 step 4, as far as the slices built so far go.
 async function full(context) {
   const cookie = await setup(context);
   const enrolled = await invites({ ...context, cookie });
-  await adminManagement({ ...context, cookie, ...enrolled });
+  const sessions = await adminManagement({ ...context, cookie, ...enrolled });
+  await games({ ...context, cookie, postForm: enrolled.postForm, sessions });
 }
 
 const PHASES = { health, setup, full, recover };

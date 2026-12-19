@@ -3,6 +3,7 @@
 import type { Context, Handler } from "hono";
 import { createInvite, createReenrollInvite, listOpenInvites, revokeInvite } from "../auth/invites";
 import { type AppEnv, signedIn } from "../http/context";
+import { formFields } from "../http/form";
 import { listPlayers, listRemovedPlayers } from "../players";
 import {
   AdminPage,
@@ -55,15 +56,6 @@ function renderAdmin(
 function refused(c: Context<AppEnv>, refusal: Refusal, displayName?: string) {
   if (refusal.status === 403) return adminsOnly(c, refusal);
   return renderAdmin(c, refusal.status, { error: refusal.error, displayName });
-}
-
-// The form's fields, or none if the body isn't a form.
-async function formFields(c: Context<AppEnv>): Promise<Record<string, unknown>> {
-  try {
-    return await c.req.parseBody();
-  } catch {
-    return {};
-  }
 }
 
 // Row ids in paths and the audit page's cursor: a positive integer, written plainly.

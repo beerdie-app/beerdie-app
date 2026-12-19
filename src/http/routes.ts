@@ -29,6 +29,7 @@ import {
 } from "../auth/routes";
 import { findSession } from "../auth/session";
 import { getMeta } from "../db/meta";
+import { createGame, newGamePage } from "../games/routes";
 import { home } from "../views/home";
 import { players } from "../views/players";
 import type { AppEnv } from "./context";
@@ -62,6 +63,8 @@ export const ROUTES: readonly Route[] = [
   { method: "GET", path: "/", access: "member", handler: home },
   { method: "POST", path: "/signout", access: "member", handler: signout },
   { method: "GET", path: "/players", access: "member", handler: players },
+  { method: "GET", path: "/games/new", access: "member", handler: newGamePage },
+  { method: "POST", path: "/games", access: "member", handler: createGame },
   { method: "GET", path: "/admin", access: "admin", handler: adminPage },
   { method: "POST", path: "/admin/invites", access: "admin", handler: adminCreateInvite },
   {

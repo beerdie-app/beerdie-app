@@ -1,11 +1,7 @@
 import type { AuditEntry } from "../admin/audit";
 import type { OpenInvite } from "../auth/invites";
 import type { ListedPlayer, RemovedPlayer } from "../players";
-
-// In UTC: the server doesn't know the reader's time zone, and there's no i18n.
-function formatTime(ms: number): string {
-  return `${new Date(ms).toISOString().slice(0, 16).replace("T", " ")} UTC`;
-}
+import { formatTime } from "./time";
 
 function inviteLabel(invite: OpenInvite): string {
   return invite.kind === "reenroll" ? `${invite.displayName} (re-enroll)` : invite.displayName;

@@ -185,6 +185,72 @@ export const MIGRATIONS: readonly Migration[] = [
     CREATE INDEX invites_created_by ON invites (created_by);
     CREATE INDEX invites_player ON invites (player_id);`,
   },
+  {
+    version: 8,
+    // S6: games, their four players, and the confirmations (SPEC.md §3.3). A game takes
+    // the current season and rules when it is submitted. `winner` is stored because
+    // under "ends the game" the winner can be behind on points.
+    //
+    // Every status and column of the full lifecycle is here now, with the CHECKs and the
+    // foreign key that keep it, since changing those later would mean rebuilding the
+    // table. S8 and S12 write the dispute, confirmation and void columns; the database
+    // refuses what the lifecycle can't produce (§3.5): a confirmation time on a game that
+    // was never confirmed (a voided one was), a void without who, when and why, a dispute
+    // without who, a reason over 200 characters, or a confirmation by someone who isn't
+    // one of the game's players.
+    //
+    // A player's open games are read from the open games (games_status), not from every
+    // game they ever played, which grows for good: every member page counts the ones
+    // waiting for them. Every submission counts the submitter's (games_submitted_by).
+    sql: `CREATE TABLE games (
+      id INTEGER PRIMARY KEY,
+      status TEXT NOT NULL CHECK (
+        status IN ('pending', 'disputed', 'confirmed', 'expired', 'withdrawn', 'voided')
+      ),
+      revision INTEGER NOT NULL CHECK (revision >= 1),
+      submitted_by INTEGER NOT NULL REFERENCES players (id),
+      season_id INTEGER NOT NULL REFERENCES seasons (id),
+      rules_id INTEGER NOT NULL REFERENCES rules (id),
+      played_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL,
+      score_a INTEGER NOT NULL CHECK (score_a BETWEEN 0 AND 99),
+      score_b INTEGER NOT NULL CHECK (score_b BETWEEN 0 AND 99),
+      winner TEXT NOT NULL CHECK (winner IN ('A', 'B')),
+      dispute_by INTEGER REFERENCES players (id),
+      dispute_reason TEXT CHECK (length(dispute_reason) <= 200),
+      confirmed_at INTEGER,
+      voided_by INTEGER REFERENCES players (id),
+      voided_at INTEGER,
+      void_reason TEXT CHECK (length(void_reason) BETWEEN 1 AND 200),
+      CHECK ((status IN ('confirmed', 'voided')) = (confirmed_at IS NOT NULL)),
+      CHECK (
+        (status = 'voided')
+        = (voided_by IS NOT NULL AND voided_at IS NOT NULL AND void_reason IS NOT NULL)
+      ),
+      CHECK (status <> 'disputed' OR dispute_by IS NOT NULL)
+    ) STRICT;
+    CREATE INDEX games_status ON games (status);
+    CREATE INDEX games_submitted_by ON games (submitted_by, status);
+
+    CREATE TABLE game_players (
+      game_id INTEGER NOT NULL REFERENCES games (id),
+      player_id INTEGER NOT NULL REFERENCES players (id),
+      team TEXT NOT NULL CHECK (team IN ('A', 'B')),
+      points INTEGER NOT NULL CHECK (points BETWEEN 0 AND 99),
+      sinks INTEGER NOT NULL CHECK (sinks BETWEEN 0 AND 9),
+      PRIMARY KEY (game_id, player_id)
+    ) STRICT;
+
+    CREATE TABLE confirmations (
+      game_id INTEGER NOT NULL REFERENCES games (id),
+      player_id INTEGER NOT NULL REFERENCES players (id),
+      revision INTEGER NOT NULL CHECK (revision >= 1),
+      confirmed_at INTEGER NOT NULL,
+      PRIMARY KEY (game_id, player_id),
+      FOREIGN KEY (game_id, player_id) REFERENCES game_players (game_id, player_id)
+    ) STRICT;`,
+  },
 ];
 
 export const LATEST_VERSION = MIGRATIONS.at(-1)?.version ?? 0;

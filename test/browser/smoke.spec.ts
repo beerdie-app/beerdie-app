@@ -243,3 +243,60 @@ test("an admin anonymizes a removed player later", async ({ browser }) => {
     page.getByRole("cell", { name: "anonymized Former player 3", exact: true }),
   ).toBeVisible();
 });
+
+test("a player records a game, and the others see it waiting", async ({ browser }) => {
+  // Bo and Di were removed above, so three more players join, each on their own device.
+  const joined = [];
+  try {
+    for (const name of ["Cy", "Eve", "Fay"]) {
+      await page.goto("/admin");
+      await page.getByLabel("Display name").fill(name);
+      await page.getByRole("button", { name: "Create invite link" }).click();
+      const link = await page.getByLabel("Invite link").inputValue();
+      const device = await deviceWithPasskeys(browser, BASE_URL, errors);
+      joined.push(device);
+      await device.page.goto(link);
+      await device.page.getByRole("button", { name: "Create passkey and join" }).click();
+      await expect(device.page.getByText(`Signed in as ${name}.`)).toBeVisible();
+    }
+
+    await page.goto("/");
+    await page.getByRole("link", { name: "Record a game" }).click();
+    await expect(page).toHaveURL("/games/new");
+    const place = (legend: string) => page.getByRole("group", { name: legend });
+    // Ada, the one recording it, is already in the first place.
+    await expect(place("Team A, player 1").getByLabel("Player", { exact: true })).toHaveValue("1");
+    const entries = [
+      ["Team A, player 1", null, "4"],
+      ["Team A, player 2", "Cy", "3"],
+      ["Team B, player 1", "Eve", "3"],
+      ["Team B, player 2", "Fay", "2"],
+    ] as const;
+    for (const [legend, name, points] of entries) {
+      if (name)
+        await place(legend).getByLabel("Player", { exact: true }).selectOption({ label: name });
+      await place(legend).getByLabel("Points", { exact: true }).fill(points);
+    }
+    await page.getByLabel("Team A score").fill("7");
+    await page.getByLabel("Team B score").fill("5");
+    const post = nextRequest(page, "/games");
+    await page.getByRole("button", { name: "Record game" }).click();
+    await expectPageOrigin(post);
+
+    await expect(page).toHaveURL("/");
+    await expect(page.locator("#open").getByRole("listitem")).toHaveText(
+      /^Ada & Cy 7–5 Eve & Fay · submitted by Ada · .+ UTC · waiting for Cy, Eve and Fay$/,
+    );
+    await expect(page.getByRole("link", { name: "0 waiting" })).toBeVisible();
+
+    const cy = joined[0]?.page;
+    if (!cy) throw new Error("Cy's device is missing");
+    await cy.goto("/");
+    await expect(cy.locator("#waiting").getByRole("listitem")).toHaveText(
+      /^Ada & Cy 7–5 Eve & Fay · submitted by Ada · .+ UTC$/,
+    );
+    await expect(cy.getByRole("link", { name: "1 waiting" })).toBeVisible();
+  } finally {
+    for (const device of joined) await device.page.context().close();
+  }
+});
