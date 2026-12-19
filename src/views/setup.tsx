@@ -46,6 +46,53 @@ export function SetupPage() {
   );
 }
 
+// Setup reopened by a rotated SETUP_TOKEN (SPEC.md §3.4 "Recovery"). The page is public,
+// so it never lists the players: the holder of the token types the name.
+export function RecoveryPage() {
+  return (
+    <>
+      <h1>Recover admin access</h1>
+      <p>
+        <code>SETUP_TOKEN</code> has changed since this league was set up, so setup is open once
+        more to recover admin access. Enter the new token and the display name of the player who
+        should become admin. They create a new passkey on this device, and their old passkeys and
+        sessions stop working.
+      </p>
+      <form
+        method="post"
+        action="/setup/options"
+        data-webauthn="register"
+        data-finish="/setup/register"
+      >
+        <p>
+          <label>
+            Setup token{" "}
+            <input
+              type="password"
+              name="token"
+              required
+              minlength={MIN_SETUP_TOKEN_LENGTH}
+              autocomplete="off"
+            />
+          </label>
+        </p>
+        <p>
+          <label>
+            Display name <input name="displayName" required autocomplete="off" />
+          </label>
+        </p>
+        <p>
+          <button type="submit">Recover admin passkey</button>
+        </p>
+        <p class="status" role="status" />
+      </form>
+      <noscript>
+        <p>Creating a passkey needs JavaScript.</p>
+      </noscript>
+    </>
+  );
+}
+
 export function SetupUnavailablePage() {
   return (
     <>

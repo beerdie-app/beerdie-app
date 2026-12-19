@@ -21,6 +21,7 @@ import {
   ORIGIN,
   randomToken,
   revokeInvite,
+  sessionActor,
   signinOptions,
   startInvite,
   T0,
@@ -300,7 +301,7 @@ it("members cannot create invites", async () => {
     T0,
   );
   const refusal = { ok: false, status: 403, error: "admins only" };
-  for (const actor of [2, 3]) {
+  for (const actor of [await sessionActor(league, 2), await sessionActor(league, 3)]) {
     const service = await runInDurableObject(league.stub, async (instance, state) => {
       const context = leagueContext(instance, state);
       return {
@@ -309,7 +310,7 @@ it("members cannot create invites", async () => {
         list: listOpenInvitesService(context, actor),
       };
     });
-    expect(service, `player ${actor}`).toEqual({
+    expect(service, `player ${actor.id}`).toEqual({
       create: refusal,
       revoke: refusal,
       list: refusal,
@@ -439,14 +440,20 @@ it("an invite registration needs its own unexpired challenge", async () => {
   expect(await league.query("SELECT used_at FROM invites")).toEqual([{ used_at: null }]);
 });
 
-it("a re-enroll invite does not enroll a new player", async () => {
-  // Re-enroll invites (S5) name an existing player, not a display name; until S5 redeems
-  // them, a link to one is refused like any other invalid one, and counted.
+it("a re-enroll invite for a removed player is refused", async () => {
+  // Removing a player revokes their open re-enroll links (test/admin-players.test.ts), so
+  // only a link that escaped that reaches this check: redemption looks at the player too,
+  // and refuses it like any other invalid link, counted.
   const { league } = await adminLeague();
+  await league.query(
+    `INSERT INTO players (display_name, display_name_key, webauthn_user_id, status, created_at)
+     VALUES ('Bo', 'bo', randomblob(16), 'removed', ?)`,
+    T0,
+  );
   const token = randomToken();
   await league.query(
     `INSERT INTO invites (token_hash, kind, player_id, created_by, created_at, expires_at)
-     VALUES (?, 'reenroll', 1, 1, ?, ?)`,
+     VALUES (?, 'reenroll', 2, 1, ?, ?)`,
     await sha256(fromBase64url(token)),
     T0,
     T0 + WEEK,

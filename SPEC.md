@@ -151,8 +151,9 @@ browser ──HTTPS──▶ Worker entry (src/index.ts)
 | `games` | `id` PK, `status` (`pending`/`disputed`/`confirmed`/`expired`/`withdrawn`/`voided`), `revision`, `submitted_by`, `season_id`, `rules_id`, `played_at`, `updated_at`, `expires_at`, `score_a`, `score_b`, `winner` (`A`/`B`), `dispute_by`, `dispute_reason`, `confirmed_at`, `voided_by`, `voided_at`, `void_reason` |
 | `game_players` | (`game_id`, `player_id`) PK, `team` (`A`/`B`), `points`, `sinks` |
 | `confirmations` | (`game_id`, `player_id`) PK, `revision`, `confirmed_at` |
-| `audit_log` | `id` PK, `at`, `actor_id`, `action`, `target`, `detail` (JSON, no secrets) |
+| `audit_log` | `id` PK, `at`, `actor_id`, `action`, `target`, `detail` (JSON, no secrets) — added in S5: `actor_id` is NULL for a recovery (the setup-token holder, not a player); `target` is `player:<id>` or `invite:<id>`; `detail` holds no names, which are looked up when the log is shown, so an anonymized player's never returns |
 | `rate_limits` | `bucket` PK, `window_start`, `count` |
+| `setup_tokens` | `token_hash` BLOB PK — added in S5 (2026-12-19): the hash of every `SETUP_TOKEN` that setup or a recovery has used, so a used token never reopens `/setup` (§3.4). Migration 7 copies in an existing league's `meta.setup_token_hash` |
 
 `season_id` and `rules_id` are fixed when a game is submitted. Edits update `rules_id`
 to the current rules. `winner` is stored because under "ends the game" the winner can be
@@ -193,6 +194,27 @@ more. The holder enters the new token, picks an active player, and registers a p
 for them. That player becomes admin and their old passkeys and sessions are revoked.
 This is audited.
 
+- The holder picks the player by typing their display name, matched on
+  `display_name_key` among active players, and only after the token check. The page is
+  public, so it never lists players (S5, 2026-12-19).
+- The new passkey keeps the player's WebAuthn user handle, so their device replaces any
+  passkey it still holds for them.
+- A token unset after setup, or unchanged, keeps `/setup` at 404. One rotated to a weak
+  value gets the "too weak" page.
+- Added after review (S5, 2026-12-19):
+  - Any token setup or a recovery has used keeps `/setup` at 404, not only the latest
+    (`setup_tokens`). Rotating back to an older token doesn't reopen it.
+  - `SETUP_TOKEN` is read without surrounding whitespace, so the same token stored with
+    a trailing newline (`echo … | wrangler secret put`, a CRLF `.env`) is still the used
+    one, not a new one.
+  - The transaction that finishes a recovery checks again that recovery is open and the
+    player is active, so of two recoveries in flight only the first finishes.
+  - A recovery also revokes the open re-enroll link for the player and every open link
+    the player created, so nothing issued before it can undo it.
+  - Removing a player drops a recovery started for them.
+  - The audit log shows a recovery's actor as "setup token" in italics, which a player's
+    name never renders as.
+
 **Invites.**
 
 - An admin creates an invite: `new` (with a display name) or `reenroll` (for an
@@ -203,6 +225,17 @@ This is audited.
   reaches the server in a URL, a log line, or a `Referer`. `public/app.js` reads the
   fragment and POSTs it.
 - A successful `reenroll` revokes the player's existing passkeys and sessions.
+  - Added in S5 (2026-12-19): the new passkey keeps the player's WebAuthn user handle,
+    so an old passkey fails as an unknown credential.
+  - A player has at most one open re-enroll invite; removing the player revokes it.
+  - Using one is audited (`player.reenrolled`, the player as actor), since it replaces
+    credentials.
+  - Using one also revokes every open link the player created, as a recovery does
+    (added after review, S5, 2026-12-19).
+- Demoting or removing an admin revokes every open link they created, so their invites
+  stop working with their admin rights (added after review, S5, 2026-12-19).
+- Promoting a player revokes their open re-enroll link, which would otherwise take over
+  an admin account it was issued for a member's (added after review, S5, 2026-12-19).
 - A valid invite (unused, unexpired, not revoked) is always accepted. Failed
   redemptions are counted globally, and after 20 in 15 minutes they get 429.
   - As with setup, the count is only a signal to clients. The token's 256 bits defeat
@@ -245,6 +278,11 @@ are no CSRF tokens.
 `member`, `participant` (resolved per game), `submitter`, or `admin`. A route without
 one fails at startup. A test walks the route table and checks each level against an
 anonymous, a member, and an admin request.
+
+- The service layer's admin check, inside the transaction that writes, is on the
+  session as well as the player: a request whose session was revoked while it waited
+  (a recovery, a re-enroll, sign-out) changes nothing (added after review, S5,
+  2026-12-19).
 
 ### 3.5 Game lifecycle
 
@@ -375,7 +413,10 @@ and the form re-renders with the errors next to the fields.
     "Record a game" button), `/games/new`, `/games/:id` (detail with
     confirm/reject/edit/withdraw/void as permitted), `/games/:id/edit`,
     `/standings?season=`, `/players` (the player list; added in S4), `/players/:id`;
-  - admins: `/admin` (players & invites, rules, seasons, audit log, export).
+  - admins: `/admin` (players & invites, rules, seasons, audit log, export). Added in S5:
+    `/admin/audit` (the audit log, 50 entries a page, newest first) and
+    `/admin/players/:id/remove` (a confirmation page with the anonymize box, since
+    removal can't be undone).
 - The nav bar on every member page shows the count of games waiting for you. The app
   sets the app badge to the same number.
 - **Service worker (`public/sw.js`):**
@@ -397,8 +438,8 @@ and the form re-renders with the errors next to the fields.
   `{ format: "beerdie-export", version: 1, exported_at, players, rules, seasons, games,
   game_players, confirmations, audit_log }`.
   - Players are exported without `webauthn_user_id`.
-  - Passkeys, sessions, invites, challenges, rate limits, `meta` and `schema_migrations`
-    are never exported.
+  - Passkeys, sessions, invites, challenges, rate limits, `meta`, `setup_tokens` (added
+    in S5, 2026-12-19) and `schema_migrations` are never exported.
 - **Import.** Allowed only during `/setup` on an instance with no players, after the
   `SETUP_TOKEN` check.
   - The upload must be ≤ 5 MB with `format` and `version` exactly as expected (a newer
@@ -574,6 +615,10 @@ docs/self-hosting.md, docs/ci/release.yml, README.md
       collide with a player's or an open invite's (added after S4, 2026-12-19).
     - A player or open invite that took such a name before the rule doesn't make
       anonymizing fail: it adds the first free suffix, as in "Former player 3 (2)".
+    - Anonymizing also rewrites the old name in the new-player invites that carried it
+      (matched by key; none can be open), so it survives nowhere (S5, 2026-12-19).
+    - Removal, anonymized or not, also clears `is_admin`; passkeys stay, and sign-in
+      rejects them by the player's status.
 19. The last admin can't be demoted or removed.
 
 ## 4. Security & privacy
@@ -819,7 +864,7 @@ real container instead.
 **Export and import**
 
 - The export contains every listed table, and no passkey, session, invite, challenge,
-  `meta` or `schema_migrations` fields, and no `webauthn_user_id`.
+  `meta`, `setup_tokens` or `schema_migrations` fields, and no `webauthn_user_id`.
 - An export → fresh import → export round trip is equal apart from `exported_at`.
 - Imported standings are identical.
 - Import is rejected when:
@@ -839,6 +884,9 @@ What the API tests can't see, because they choose the headers themselves.
 - **How it runs.** `scripts/browser-test.sh` starts a fresh container on a scratch
   volume with a throwaway `SETUP_TOKEN`, then runs Chromium from the pinned Playwright
   image. Chrome's virtual authenticator stands in for the device.
+  - Then a recovery pass (added in S5, 2026-12-19): the container is recreated on the
+    same volume with a new throwaway token, and `recovery.spec.ts` runs against the
+    league the first pass set up.
 - **What it can't touch.**
   - The scratch instance is built under its own image name
     (`docker/compose.scratch.yml`), never the release tag.
@@ -854,6 +902,12 @@ What the API tests can't see, because they choose the headers themselves.
   - sign-out, a plain form post, carries the page's `Origin` (not `null`) and ends the
     session;
   - the passkey signs back in with no username;
+  - added in S5 (2026-12-19): promote, demote, the re-enroll link (and the new device
+    using it) and remove with anonymize, each a plain form post carrying the page's
+    `Origin`;
+  - the recovery pass (S5, 2026-12-19): a new device recovers admin through the
+    recovery form, both of its requests carrying the page's `Origin`; the audit log
+    shows it, and `/setup` is 404 again;
   - from S13, the PWA cases listed under "PWA" above.
 
 ## 6. Verification
@@ -996,7 +1050,7 @@ It does not build S1.
   - Done when: the tests pass, and `e2e.mjs --phase full` enrolls Bo, Cy and Di
     against both runtimes.
 
-- [ ] **S5: Admin management and recovery** — admins promote/demote, issue re-enroll
+- [x] **S5: Admin management and recovery** — admins promote/demote, issue re-enroll
   invites, remove (optionally anonymize) players and view the audit log. A rotated
   `SETUP_TOKEN` reopens setup once to recover admin.
   - Depends on: S4

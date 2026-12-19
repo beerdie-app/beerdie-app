@@ -2,14 +2,8 @@
 // drive every ceremony with the soft authenticator, but they choose the headers
 // themselves; here Chromium does, with its virtual authenticator standing in for a
 // device. The steps share one page and run in order, as a player would go.
-import {
-  type Browser,
-  type CDPSession,
-  expect,
-  type Page,
-  type Request,
-  test,
-} from "@playwright/test";
+import { type CDPSession, expect, type Page, type Request, test } from "@playwright/test";
+import { deviceWithPasskeys } from "./device";
 
 const BASE_URL = process.env.BASE_URL ?? "";
 // A throwaway token from scripts/browser-test.sh; never a real credential.
@@ -27,35 +21,10 @@ let inviteLink = "";
 // app.js. Each step must leave this empty.
 const errors: string[] = [];
 
-// A page in a browser context of its own (its own cookies), with a platform
-// authenticator with user verification, as on a phone or laptop.
-async function deviceWithPasskeys(browser: Browser) {
-  const context = await browser.newContext({ baseURL: BASE_URL });
-  const devicePage = await context.newPage();
-  devicePage.on("console", (message) => {
-    if (message.type() === "error") errors.push(`${message.location().url}: ${message.text()}`);
-  });
-  devicePage.on("pageerror", (error) => errors.push(`uncaught: ${error.name}`));
-  const session = await context.newCDPSession(devicePage);
-  await session.send("WebAuthn.enable");
-  const { authenticatorId: id } = await session.send("WebAuthn.addVirtualAuthenticator", {
-    options: {
-      protocol: "ctap2",
-      ctap2Version: "ctap2_1",
-      transport: "internal",
-      hasResidentKey: true,
-      hasUserVerification: true,
-      isUserVerified: true,
-      automaticPresenceSimulation: true,
-    },
-  });
-  return { page: devicePage, cdp: session, authenticatorId: id };
-}
-
 test.beforeAll(async ({ browser }) => {
   expect(BASE_URL, "BASE_URL must be set").not.toBe("");
   expect(SETUP_TOKEN, "SETUP_TOKEN must be set").not.toBe("");
-  ({ page, cdp, authenticatorId } = await deviceWithPasskeys(browser));
+  ({ page, cdp, authenticatorId } = await deviceWithPasskeys(browser, BASE_URL, errors));
 });
 
 test.afterEach(() => {
@@ -152,7 +121,7 @@ test("an admin revokes an unused invite", async () => {
 
 test("the invitee opens the link, creates a passkey and is signed in", async ({ browser }) => {
   // Bo's own device: no session, no passkey for this league.
-  const bo = await deviceWithPasskeys(browser);
+  const bo = await deviceWithPasskeys(browser, BASE_URL, errors);
   try {
     const options = nextRequest(bo.page, "/invite/options");
     await bo.page.goto(inviteLink);
@@ -172,4 +141,68 @@ test("the invitee opens the link, creates a passkey and is signed in", async ({ 
   } finally {
     await bo.page.context().close();
   }
+});
+
+// Bo is player 2: Cy's invite was revoked, so Bo was the second to join.
+function boRow() {
+  return page.getByRole("row", { name: /Bo/ });
+}
+
+test("an admin promotes and demotes a player", async () => {
+  await page.goto("/admin");
+  const promote = nextRequest(page, "/admin/players/2/promote");
+  await boRow().getByRole("button", { name: "Promote" }).click();
+  await expectPageOrigin(promote);
+  await expect(page).toHaveURL("/admin");
+  await expect(boRow().getByRole("cell", { name: "Admin", exact: true })).toBeVisible();
+
+  const demote = nextRequest(page, "/admin/players/2/demote");
+  await boRow().getByRole("button", { name: "Demote" }).click();
+  await expectPageOrigin(demote);
+  await expect(page).toHaveURL("/admin");
+  await expect(boRow().getByRole("cell", { name: "Player", exact: true })).toBeVisible();
+});
+
+test("a re-enroll link gives a player's new device a passkey", async ({ browser }) => {
+  await page.goto("/admin");
+  const post = nextRequest(page, "/admin/players/2/reenroll");
+  await boRow().getByRole("button", { name: "Re-enroll link" }).click();
+  await expectPageOrigin(post);
+  const link = await page.getByLabel("Re-enroll link").inputValue();
+  expect(link).toMatch(/^[^#]+\/invite#[A-Za-z0-9_-]{43}$/);
+
+  // Bo's replacement device: no session, no passkey for this league.
+  const bo = await deviceWithPasskeys(browser, BASE_URL, errors);
+  try {
+    await bo.page.goto(link);
+    await bo.page.getByRole("button", { name: "Create passkey and join" }).click();
+    await expect(bo.page).toHaveURL("/");
+    await expect(bo.page.getByText("Signed in as Bo.")).toBeVisible();
+    const { credentials } = await bo.cdp.send("WebAuthn.getCredentials", {
+      authenticatorId: bo.authenticatorId,
+    });
+    expect(credentials.map(({ isResidentCredential }) => isResidentCredential)).toEqual([true]);
+  } finally {
+    await bo.page.context().close();
+  }
+});
+
+test("an admin removes a player and anonymizes them", async () => {
+  await page.goto("/admin");
+  await boRow().getByRole("link", { name: "Remove…" }).click();
+  await expect(page).toHaveURL("/admin/players/2/remove");
+  await page.getByLabel("Also anonymize").check();
+  const post = nextRequest(page, "/admin/players/2/remove");
+  await page.getByRole("button", { name: "Remove Bo" }).click();
+  const request = await post;
+  expect(request.postData()).toBe("anonymize=1");
+  await expectPageOrigin(Promise.resolve(request));
+
+  await expect(page).toHaveURL("/admin");
+  await expect(boRow()).toHaveCount(0);
+  await page.getByRole("link", { name: "Audit log" }).click();
+  await expect(page).toHaveURL("/admin/audit");
+  await expect(
+    page.getByRole("cell", { name: "removed and anonymized Former player 2", exact: true }),
+  ).toBeVisible();
 });

@@ -139,6 +139,46 @@ it("display name with zero-width or bidi characters is rejected", async () => {
   }
 });
 
+it("a display name in the form Former player N is rejected", async () => {
+  // SPEC.md §3.13 #18: anonymizing renames a player to "Former player N", so no player or
+  // invite may take a name of that form, however it is cased, spaced or written.
+  const RESERVED = "display names of the form Former player N are reserved for removed players";
+  const reserved = [
+    "Former player 3",
+    "former PLAYER 12",
+    " Former   player 7 ",
+    "Former player \uFF13",
+    "\uFF26ormer player 4",
+    "Former player 0",
+  ];
+  const { league, admin } = await adminLeague();
+  for (const name of reserved) {
+    const { response, html } = await createInvite(league, admin.cookie, name);
+    expect(response.status, JSON.stringify(name)).toBe(400);
+    expect(html, JSON.stringify(name)).toContain(RESERVED);
+  }
+  expect(await league.query("SELECT * FROM invites")).toEqual([]);
+
+  const token = randomToken();
+  const fresh = await freshLeague({ SETUP_TOKEN: token });
+  for (const name of reserved) {
+    const response = await startSetup(fresh, token, name);
+    expect(await response.json(), JSON.stringify(name)).toEqual({ error: RESERVED });
+    expect(response.status, JSON.stringify(name)).toBe(400);
+  }
+
+  // Names that only start the same way are fine.
+  for (const name of [
+    "Former player",
+    "Former player 3a",
+    "Former player 3 (2)",
+    "Former players 3",
+    "Former player N",
+  ]) {
+    expect((await createInvite(league, admin.cookie, name)).response.status, name).toBe(200);
+  }
+});
+
 it("display name with markup renders escaped", async () => {
   const name = "<script>Bo</script>";
   const escaped = "&lt;script&gt;Bo&lt;/script&gt;";

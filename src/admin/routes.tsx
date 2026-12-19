@@ -1,11 +1,13 @@
-// The admin page (SPEC.md §3.8): players and invites for now. Rules, seasons, the audit
-// log and export arrive with their slices. Every action is a plain form post.
+// The admin pages (SPEC.md §3.8): players and invites, and the audit log. Rules, seasons
+// and export arrive with their slices. Every action is a plain form post.
 import type { Context, Handler } from "hono";
-import { type AdminResult, createInvite, listOpenInvites, revokeInvite } from "../auth/invites";
+import { createInvite, createReenrollInvite, listOpenInvites, revokeInvite } from "../auth/invites";
 import { type AppEnv, signedIn } from "../http/context";
-import { AdminPage, InviteCreatedPage } from "../views/admin";
-
-type Refusal = Extract<AdminResult, { ok: false }>;
+import { listPlayers } from "../players";
+import { AdminPage, AuditPage, InviteCreatedPage, RemovePlayerPage } from "../views/admin";
+import { NO_PLAYER, type Refusal } from "./access";
+import { listAudit } from "./audit";
+import { demote, promote, removalTarget, removePlayer } from "./players";
 
 // A refusal from the service's own admin check reads like the route guard's.
 function adminsOnly(c: Context<AppEnv>, refusal: Refusal) {
@@ -21,11 +23,12 @@ function renderAdmin(
   },
 ) {
   const player = signedIn(c);
-  const listed = listOpenInvites(c.var.league, player.id);
+  const listed = listOpenInvites(c.var.league, player);
   if (!listed.ok) return adminsOnly(c, listed);
   c.status(status);
   return c.render(
     <AdminPage
+      players={listPlayers(c.var.league.sql)}
       invites={listed.invites}
       error={refusal?.error}
       displayName={refusal?.displayName}
@@ -49,34 +52,105 @@ async function formFields(c: Context<AppEnv>): Promise<Record<string, unknown>> 
   }
 }
 
+// Row ids in paths and the audit page's cursor: a positive integer, written plainly.
+const ID = /^[1-9][0-9]{0,14}$/;
+
+function parseId(value: string | undefined): number | null {
+  return value !== undefined && ID.test(value) ? Number(value) : null;
+}
+
 export const adminPage: Handler<AppEnv> = (c) => renderAdmin(c, 200);
 
-export const adminCreateInvite: Handler<AppEnv> = async (c) => {
-  const { displayName } = await formFields(c);
-  const result = await createInvite(c.var.league, signedIn(c).id, displayName);
-  if (!result.ok) {
-    return refused(c, result, typeof displayName === "string" ? displayName : undefined);
-  }
-  // The only time the link is shown, so the page answers the post itself instead of
-  // redirecting, and nothing may keep a copy: the token in it is a credential.
+// The page that shows a new link. It answers the post itself instead of redirecting,
+// since this is the only time the link is shown, and nothing may keep a copy: the token in
+// it is a credential.
+function linkCreated(
+  c: Context<AppEnv>,
+  kind: "new" | "reenroll",
+  created: { token: string; displayName: string; expiresAt: number },
+) {
   c.header("Cache-Control", "private, no-store");
   return c.render(
     <InviteCreatedPage
-      link={`${c.var.origin}/invite#${result.token}`}
-      displayName={result.displayName}
-      expiresAt={result.expiresAt}
+      kind={kind}
+      link={`${c.var.origin}/invite#${created.token}`}
+      displayName={created.displayName}
+      expiresAt={created.expiresAt}
     />,
-    { title: "Invite link", player: signedIn(c) },
+    { title: kind === "reenroll" ? "Re-enroll link" : "Invite link", player: signedIn(c) },
   );
+}
+
+export const adminCreateInvite: Handler<AppEnv> = async (c) => {
+  const { displayName } = await formFields(c);
+  const result = await createInvite(c.var.league, signedIn(c), displayName);
+  if (!result.ok) {
+    return refused(c, result, typeof displayName === "string" ? displayName : undefined);
+  }
+  return linkCreated(c, "new", result);
 };
 
-const INVITE_ID = /^[1-9][0-9]{0,14}$/;
-
 export const adminRevokeInvite: Handler<AppEnv> = (c) => {
-  const id = c.req.param("id") ?? "";
-  const result = INVITE_ID.test(id)
-    ? revokeInvite(c.var.league, signedIn(c).id, Number(id))
-    : ({ ok: false, status: 404, error: "There is no such invite." } as const);
+  const id = parseId(c.req.param("id"));
+  const result =
+    id === null
+      ? ({ ok: false, status: 404, error: "There is no such invite." } as const)
+      : revokeInvite(c.var.league, signedIn(c), id);
   if (!result.ok) return refused(c, result);
   return c.redirect("/admin", 303);
+};
+
+export const adminPromote: Handler<AppEnv> = (c) => {
+  const id = parseId(c.req.param("id"));
+  const result = id === null ? NO_PLAYER : promote(c.var.league, signedIn(c), id);
+  if (!result.ok) return refused(c, result);
+  return c.redirect("/admin", 303);
+};
+
+export const adminDemote: Handler<AppEnv> = (c) => {
+  const actor = signedIn(c);
+  const id = parseId(c.req.param("id"));
+  const result = id === null ? NO_PLAYER : demote(c.var.league, actor, id);
+  if (!result.ok) return refused(c, result);
+  // An admin who steps down can't open the admin page any more.
+  return c.redirect(id === actor.id ? "/" : "/admin", 303);
+};
+
+export const adminReenroll: Handler<AppEnv> = async (c) => {
+  const id = parseId(c.req.param("id"));
+  const result =
+    id === null ? NO_PLAYER : await createReenrollInvite(c.var.league, signedIn(c), id);
+  if (!result.ok) return refused(c, result);
+  return linkCreated(c, "reenroll", result);
+};
+
+export const adminRemovePage: Handler<AppEnv> = (c) => {
+  const player = signedIn(c);
+  const id = parseId(c.req.param("id"));
+  const result = id === null ? NO_PLAYER : removalTarget(c.var.league, player, id);
+  if (!result.ok) return refused(c, result);
+  return c.render(<RemovePlayerPage id={result.id} displayName={result.displayName} />, {
+    title: "Remove a player",
+    player,
+  });
+};
+
+export const adminRemove: Handler<AppEnv> = async (c) => {
+  const actor = signedIn(c);
+  const { anonymize } = await formFields(c);
+  const id = parseId(c.req.param("id"));
+  const result = id === null ? NO_PLAYER : removePlayer(c.var.league, actor, id, anonymize === "1");
+  if (!result.ok) return refused(c, result);
+  // An admin who removes themselves has just lost their sessions.
+  return c.redirect(id === actor.id ? "/signin" : "/admin", 303);
+};
+
+export const adminAudit: Handler<AppEnv> = (c) => {
+  const player = signedIn(c);
+  const result = listAudit(c.var.league, player, parseId(c.req.query("before")));
+  if (!result.ok) return adminsOnly(c, result);
+  return c.render(<AuditPage entries={result.entries} older={result.older} />, {
+    title: "Audit log",
+    player,
+  });
 };

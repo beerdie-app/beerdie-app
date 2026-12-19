@@ -1,5 +1,6 @@
 import { runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
+import { insertSession, newSession } from "../../src/auth/session";
 import { type ConfigEnv, readConfig } from "../../src/config";
 import { LATEST_VERSION } from "../../src/db/migrations";
 import type { LeagueContext } from "../../src/http/context";
@@ -228,6 +229,49 @@ export function revokeInvite(league: TestLeague, cookie: string, id: number | st
   return league.fetch(`/admin/invites/${id}/revoke`, formPost({}, cookie));
 }
 
+// The re-enroll button in the admin page's players table, as a browser posts it.
+export async function createReenroll(
+  league: TestLeague,
+  cookie: string,
+  playerId: number | string,
+): Promise<CreatedInvite> {
+  const response = await league.fetch(`/admin/players/${playerId}/reenroll`, formPost({}, cookie));
+  const html = await response.text();
+  const token = /\/invite#([A-Za-z0-9_-]{43})"/.exec(html)?.[1] ?? "";
+  return { response, html, token };
+}
+
+export function promote(league: TestLeague, cookie: string, playerId: number | string) {
+  return league.fetch(`/admin/players/${playerId}/promote`, formPost({}, cookie));
+}
+
+export function demote(league: TestLeague, cookie: string, playerId: number | string) {
+  return league.fetch(`/admin/players/${playerId}/demote`, formPost({}, cookie));
+}
+
+// The remove confirmation page's form; its checkbox sends anonymize=1 when ticked.
+export function removePlayer(
+  league: TestLeague,
+  cookie: string,
+  playerId: number | string,
+  { anonymize = false }: { anonymize?: boolean } = {},
+) {
+  const fields: Record<string, string> = anonymize ? { anonymize: "1" } : {};
+  return league.fetch(`/admin/players/${playerId}/remove`, formPost(fields, cookie));
+}
+
+// What the hosting-account holder does to recover admin: set a new SETUP_TOKEN (or
+// unset it with null). The rest of the configuration stays.
+export async function rotateSetupToken(league: TestLeague, token: string | null): Promise<void> {
+  await runInDurableObject(league.stub, (instance: League) => {
+    instance.config = readConfig({
+      RUNTIME: instance.config.runtime,
+      SETUP_TOKEN: token,
+      PUBLIC_ORIGIN: instance.config.publicOrigin,
+    });
+  });
+}
+
 // What public/app.js posts once it has read the token from the link's fragment.
 export function startInvite(league: TestLeague, token: string): Promise<Response> {
   return league.fetch("/invite/options", jsonPost({ token }));
@@ -269,6 +313,44 @@ export async function acceptInvite(
     credential,
     authenticator,
   };
+}
+
+export interface LeagueWithPlayers<Name extends string> extends LeagueWithAdmin {
+  // Each invited player's enrollment, by name.
+  players: Record<Name, AcceptedInvite>;
+}
+
+// A league after setup, with Ada as its admin and each of `names` enrolled through an
+// invite: the first gets player id 2, the next 3, and so on.
+export async function leagueWithPlayers<const Name extends string>(
+  names: readonly Name[],
+): Promise<LeagueWithPlayers<Name>> {
+  const { league, token, admin } = await adminLeague();
+  const players = {} as Record<Name, AcceptedInvite>;
+  for (const name of names) {
+    const invite = await createInvite(league, admin.cookie, name);
+    if (invite.response.status !== 200)
+      throw new Error(`invite ${name}: ${invite.response.status}`);
+    const accepted = await acceptInvite(league, invite.token);
+    if (accepted.response.status !== 200) {
+      throw new Error(`enroll ${name}: ${accepted.response.status}`);
+    }
+    players[name] = accepted;
+  }
+  return { league, token, admin, players };
+}
+
+// A new session for `playerId`, and the actor a handler would pass the service layer
+// for a request that came with it.
+export async function sessionActor(
+  league: TestLeague,
+  playerId: number,
+): Promise<{ id: number; sessionHash: Uint8Array }> {
+  const session = await newSession();
+  await runInDurableObject(league.stub, (_instance, state) =>
+    insertSession(state.storage.sql, session, playerId, league.clock.now),
+  );
+  return { id: playerId, sessionHash: session.hash };
 }
 
 // What the DO gives a handler, for calling the service layer directly.

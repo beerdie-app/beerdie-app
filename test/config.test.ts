@@ -31,6 +31,21 @@ it("reads a null or empty setting as unset", () => {
   ).toEqual({ runtime: "cloudflare", setupToken: "x".repeat(24), publicOrigin: null, error: null });
 });
 
+// A secret stored with `echo "$TOKEN" | wrangler secret put`, or read from a CRLF .env,
+// carries a trailing newline or CR. It is still the same token (SPEC.md §3.4).
+it("reads SETUP_TOKEN without the whitespace around it", () => {
+  const token = "x".repeat(24);
+  for (const value of [`${token}\n`, `${token}\r\n`, `\t${token} `]) {
+    expect(
+      readConfig({ RUNTIME: "cloudflare", SETUP_TOKEN: value, PUBLIC_ORIGIN: null }).setupToken,
+      JSON.stringify(value),
+    ).toBe(token);
+  }
+  expect(
+    readConfig({ RUNTIME: "cloudflare", SETUP_TOKEN: " \n", PUBLIC_ORIGIN: null }).setupToken,
+  ).toBeNull();
+});
+
 it("docker mode requires PUBLIC_ORIGIN", () => {
   for (const value of [null, undefined, ""]) {
     expect(
