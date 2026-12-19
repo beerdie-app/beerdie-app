@@ -1,6 +1,7 @@
 // @ts-check
-// The app's one script (SPEC.md §3.8): the passkey ceremonies, registration and sign-in.
-// Pages work as plain forms otherwise; there is no inline script.
+// The app's one script (SPEC.md §3.8): the passkey ceremonies, registration and sign-in,
+// and the invite link's fragment. Pages work as plain forms otherwise; there is no inline
+// script.
 
 /** @param {ArrayBuffer} buffer */
 function toBase64url(buffer) {
@@ -140,6 +141,12 @@ function ceremonyForm(form, ceremony) {
       if (submit) submit.disabled = false;
     }
   });
+}
+
+// An invite link carries its token in the fragment, which the browser never sends to the
+// server (SPEC.md §3.4). Copied into the form, it is posted with the other fields.
+for (const input of document.querySelectorAll("input[data-from-fragment]")) {
+  /** @type {HTMLInputElement} */ (input).value = window.location.hash.slice(1);
 }
 
 for (const form of document.querySelectorAll("form[data-webauthn]")) {

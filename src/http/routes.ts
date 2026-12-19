@@ -2,7 +2,11 @@
 // refuses to start with one that doesn't. The guard here only knows who is signed in:
 // participant, submitter and admin checks are repeated in the service layer.
 import type { Handler, Hono, MiddlewareHandler } from "hono";
+import { adminCreateInvite, adminPage, adminRevokeInvite } from "../admin/routes";
 import {
+  inviteOptions,
+  invitePage,
+  inviteRegister,
   setupOptions,
   setupPage,
   setupRegister,
@@ -14,6 +18,7 @@ import {
 import { findSession } from "../auth/session";
 import { getMeta } from "../db/meta";
 import { home } from "../views/home";
+import { players } from "../views/players";
 import type { AppEnv } from "./context";
 
 export const ACCESS_LEVELS = ["public", "member", "participant", "submitter", "admin"] as const;
@@ -39,8 +44,20 @@ export const ROUTES: readonly Route[] = [
   { method: "GET", path: "/signin", access: "public", handler: signinPage },
   { method: "POST", path: "/signin/options", access: "public", handler: signinOptions },
   { method: "POST", path: "/signin/verify", access: "public", handler: signinVerify },
+  { method: "GET", path: "/invite", access: "public", handler: invitePage },
+  { method: "POST", path: "/invite/options", access: "public", handler: inviteOptions },
+  { method: "POST", path: "/invite/register", access: "public", handler: inviteRegister },
   { method: "GET", path: "/", access: "member", handler: home },
   { method: "POST", path: "/signout", access: "member", handler: signout },
+  { method: "GET", path: "/players", access: "member", handler: players },
+  { method: "GET", path: "/admin", access: "admin", handler: adminPage },
+  { method: "POST", path: "/admin/invites", access: "admin", handler: adminCreateInvite },
+  {
+    method: "POST",
+    path: "/admin/invites/:id/revoke",
+    access: "admin",
+    handler: adminRevokeInvite,
+  },
 ];
 
 function guard(access: Access): MiddlewareHandler<AppEnv> {

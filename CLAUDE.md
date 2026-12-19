@@ -24,7 +24,7 @@ four players must confirm the game.
 | Build | `npm run build` (`wrangler deploy --dry-run --outdir dist`; no account needed) |
 | Docker (build + run) | `npm run build && PUBLIC_ORIGIN=http://localhost:8080 docker compose up -d --build` (http://localhost:8080) |
 | Docker restart / stop | `docker compose restart` / `docker compose down` (`-v` also deletes the data volume) |
-| E2E | `node scripts/e2e.mjs --base http://localhost:8080 --phase health [--state /tmp/e2e.json]` (8787 for `npm run dev`). `--phase setup` needs a fresh instance, and its token in `SETUP_TOKEN` or typed at the prompt |
+| E2E | `node scripts/e2e.mjs --base http://localhost:8080 --phase health [--state /tmp/e2e.json]` (8787 for `npm run dev`). `--phase setup` and `--phase full` (setup, then the slices built so far) need a fresh instance, and its token in `SETUP_TOKEN` or typed at the prompt |
 | E2E setup (agents) | Fresh instance, throwaway token: `export SETUP_TOKEN="$(openssl rand -base64 32)"`, then `npx wrangler dev --persist-to "$(mktemp -d)" --var "SETUP_TOKEN:$SETUP_TOKEN"` (or the same env for `docker compose -p <scratch> -f docker-compose.yml -f docker/compose.scratch.yml up -d --build`, which never retags the release image; `down -v` with the same flags afterwards). Never read a token from `.env*`; running setup against a real deployment is the user's job, at the prompt. |
 
 Prefer running a single test file over the whole suite while iterating. Toolchain:

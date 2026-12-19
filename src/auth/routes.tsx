@@ -1,9 +1,12 @@
 import type { Context, Handler } from "hono";
 import type { AppEnv } from "../http/context";
+import { DISPLAY_NAME_ERROR, parseDisplayName } from "../players";
+import { InvitePage } from "../views/invite";
 import { SetupPage, SetupUnavailablePage } from "../views/setup";
 import { SignInPage } from "../views/signin";
+import { checkInviteToken, finishInvite, startInvite } from "./invites";
 import { endSession, setSessionCookie } from "./session";
-import { checkSetupToken, finishSetup, parseDisplayName, setupState, startSetup } from "./setup";
+import { checkSetupToken, finishSetup, setupState, startSetup } from "./setup";
 import { finishSignIn, startSignIn } from "./signin";
 import { parseAuthenticationJSON, parseRegistrationJSON, WebAuthnError } from "./webauthn";
 
@@ -50,12 +53,7 @@ export const setupOptions: Handler<AppEnv> = async (c) => {
   if (check.result === "wrong") return c.json({ error: "wrong setup token" }, 403);
 
   const displayName = parseDisplayName(body.displayName);
-  if (displayName === null) {
-    return c.json(
-      { error: "display name must be 1 to 24 characters, with no control characters" },
-      400,
-    );
-  }
+  if (displayName === null) return c.json({ error: DISPLAY_NAME_ERROR }, 400);
   return c.json(startSetup(league, c.var.origin, displayName, check.tokenHash));
 };
 
@@ -97,6 +95,45 @@ export const signinVerify: Handler<AppEnv> = async (c) => {
   } catch (error) {
     if (error instanceof WebAuthnError) return c.json({ error: error.message }, 400);
     throw error;
+  }
+  setSessionCookie(c, sessionToken);
+  return c.json({ redirect: "/" });
+};
+
+export const invitePage: Handler<AppEnv> = (c) =>
+  c.render(<InvitePage />, { title: "Join the league" });
+
+// Step 1: the token from the link's fragment in, creation options for a passkey out.
+export const inviteOptions: Handler<AppEnv> = async (c) => {
+  const body = await readJson(c);
+  if (!isRecord(body) || typeof body.token !== "string") {
+    return c.json({ error: "malformed request" }, 400);
+  }
+  const league = c.var.league;
+  const check = await checkInviteToken(league, body.token);
+  if (check.result === "limited") {
+    c.header("Retry-After", String(Math.ceil(check.retryAfterMs / 1000)));
+    return c.json({ error: "too many invalid invites; try again later" }, 429);
+  }
+  if (check.result === "invalid") {
+    return c.json({ error: "invalid invite: ask an admin for a new link" }, 403);
+  }
+  return c.json(startInvite(league, c.var.origin, check.tokenHash, check.displayName));
+};
+
+// Step 2: the new passkey in; the player and a session out.
+export const inviteRegister: Handler<AppEnv> = async (c) => {
+  const credential = parseRegistrationJSON(await readJson(c));
+  if (!credential) return c.json({ error: "malformed request" }, 400);
+  let sessionToken: string | null;
+  try {
+    sessionToken = await finishInvite(c.var.league, c.var.origin, credential);
+  } catch (error) {
+    if (error instanceof WebAuthnError) return c.json({ error: error.message }, 400);
+    throw error;
+  }
+  if (sessionToken === null) {
+    return c.json({ error: "invite no longer valid: ask an admin for a new link" }, 409);
   }
   setSessionCookie(c, sessionToken);
   return c.json({ redirect: "/" });

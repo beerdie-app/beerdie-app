@@ -144,7 +144,7 @@ browser ──HTTPS──▶ Worker entry (src/index.ts)
 | `players` | `id` PK, `display_name` UNIQUE COLLATE NOCASE, `display_name_key` UNIQUE (added in S4; see §3.13 #11), `webauthn_user_id` BLOB (16 random bytes), `is_admin`, `status` (`active`/`removed`), `anonymized`, `created_at`, `removed_at` |
 | `passkeys` | `id` PK, `player_id` FK, `credential_id` BLOB UNIQUE, `public_key_jwk`, `alg` (-7/-257), `sign_count`, `created_at`, `last_used_at` |
 | `sessions` | `token_hash` BLOB PK, `player_id` FK, `created_at`, `expires_at`, `last_seen_at` |
-| `invites` | `token_hash` BLOB PK, `kind` (`new`/`reenroll`), `display_name` (new), `player_id` (reenroll), `created_by`, `created_at`, `expires_at`, `used_at`, `revoked_at` |
+| `invites` | `id` PK, `token_hash` BLOB UNIQUE (`id` added in S4: the revoke form names an invite by it, never by its hash), `kind` (`new`/`reenroll`), `display_name` (new), `player_id` (reenroll), `created_by`, `created_at`, `expires_at`, `used_at`, `revoked_at` |
 | `challenges` | `id` PK, `challenge` BLOB, `purpose` (`setup`/`invite`/`signin`), `context` (invite hash, etc.), `expires_at` |
 | `rules` | `id` PK, `target`, `win_by` (1/2), `sink_rule` (`tally`/`points`/`ends_game`), `sink_points`, `created_by`, `created_at` — rows are immutable; the current rules are the latest row |
 | `seasons` | `id` PK, `name`, `started_at`, `started_by` — "Season 1" is created at setup |
@@ -374,7 +374,7 @@ and the form re-renders with the errors next to the fields.
   - members: `/` (home: "Waiting for you" list, your open games, recent results, a
     "Record a game" button), `/games/new`, `/games/:id` (detail with
     confirm/reject/edit/withdraw/void as permitted), `/games/:id/edit`,
-    `/standings?season=`, `/players/:id`;
+    `/standings?season=`, `/players` (the player list; added in S4), `/players/:id`;
   - admins: `/admin` (players & invites, rules, seasons, audit log, export).
 - The nav bar on every member page shows the count of games waiting for you. The app
   sets the app badge to the same number.
@@ -545,9 +545,17 @@ docs/self-hosting.md, docs/ci/release.yml, README.md
     - **Rejected characters:** anything in Unicode category C: control, format
       (zero-width and bidi marks), surrogate, private use, unassigned. This also
       rejects emoji joined with a zero-width joiner; single emoji are fine.
-    - **Uniqueness:** checked on `display_name_key`, the name lowercased and then
-      NFKC-normalized. Names that differ only in case (non-ASCII too), width or
-      composed form are duplicates.
+      - Also rejected since S4, because they show nothing either: the other
+        default-ignorable code points (Hangul fillers, the combining grapheme joiner,
+        variation selectors), except the emoji variation selectors U+FE0E and U+FE0F,
+        and the blank braille pattern U+2800.
+    - **Uniqueness:** checked on `display_name_key`: the name NFKC-normalized, emoji
+      variation selectors removed, lowercased, NFKC-normalized again, then whitespace
+      collapsed and trimmed. Names that differ only in case (non-ASCII too), width,
+      composed form or an emoji variation selector are duplicates. A name whose key is
+      empty is rejected. An open invite reserves its name.
+      - The first NFKC was added in S4: lowercasing first missed compatibility capitals
+        that have no lowercase form, so `𝐀da` and `Ada` got different keys.
     - **Not caught:** look-alikes across scripts, such as Cyrillic "А" and Latin "A".
 12. Using a `reenroll` invite revokes the player's old passkeys and sessions.
 13. User verification is required on every passkey ceremony.
@@ -559,7 +567,13 @@ docs/self-hosting.md, docs/ci/release.yml, README.md
     valid invite is always accepted.
 16. Invites last 7 days; WebAuthn challenges 5 minutes.
 17. Imports are capped at 5 MB and allowed only on a fresh instance.
-18. Removed players stay in history. Anonymizing renames them to "Former player N".
+18. Removed players stay in history. Anonymizing renames them to "Former player N",
+    where N is the player's id.
+    - Names of that form (a `display_name_key` of `former player ` and then ASCII
+      digits) are reserved: setup and invites reject them, so an anonymized name can't
+      collide with a player's or an open invite's (added after S4, 2026-12-19).
+    - A player or open invite that took such a name before the rule doesn't make
+      anonymizing fail: it adds the first free suffix, as in "Former player 3 (2)".
 19. The last admin can't be demoted or removed.
 
 ## 4. Security & privacy
@@ -719,10 +733,12 @@ real container instead.
 - A re-enroll invite revokes old passkeys and sessions; the old passkey can't sign in.
 - Promote and demote work. Demoting or removing the last admin is refused.
 - Remove with anonymize shows "Former player N" in standings; the history stays intact.
+  A display name of that form is rejected, and anonymizing never collides with an
+  existing or invited name.
 - A display name that differs from an existing one only in case (non-ASCII too),
   width or composed form is rejected. So is one containing zero-width or bidi
   characters.
-- Every admin action writes an audit row.
+- Every admin action writes an audit row, including S4's invite create and revoke.
 
 **Validation (table-driven, `validate.ts`)**
 
@@ -961,7 +977,7 @@ It does not build S1.
     runtimes, `npm run test:browser` passes, and `security-reviewer` findings are
     resolved.
 
-- [ ] **S4: Invite players** — an admin creates a new-player invite link (token in the
+- [x] **S4: Invite players** — an admin creates a new-player invite link (token in the
   fragment), and the invitee enrolls a passkey and is signed in. Members see the player
   list. Admins list and revoke unused invites.
   - It also tightens display names (§3.13 #11), wherever a name is entered, setup
@@ -987,8 +1003,10 @@ It does not build S1.
   - Tests: "promote and demote admins", "cannot demote or remove the last admin",
     "re-enroll invite revokes old passkeys and sessions", "an old passkey can't sign in
     after re-enroll", "removing a player revokes their sessions", "anonymized player
-    shows as Former player N", "rotated token reopens setup once and revokes the chosen
-    player's old passkeys", "every admin action writes an audit row"
+    shows as Former player N", "a display name in the form Former player N is
+    rejected", "anonymizing never collides with an existing or invited name", "rotated
+    token reopens setup once and revokes the chosen player's old passkeys", "every
+    admin action writes an audit row" (S4's invite create and revoke included)
   - Note: "an old passkey can't sign in after re-enroll" reaches sign-in's "unknown
     credential" check. A revocation that lands during the signature check's await
     can't be staged deterministically. So sign-in's in-transaction re-check covers it
