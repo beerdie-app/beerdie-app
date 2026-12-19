@@ -449,6 +449,10 @@ and the form re-renders with the errors next to the fields.
   - Every row is validated: types, enums, ranges, and referential integrity (every FK
     resolves, game players are 4 distinct with 2 per team, confirmation revisions are
     ≤ the game's revision).
+    - Added after S6 (2026-12-19): also the game lifecycle that migration 8 enforces. A
+      game has `confirmed_at` exactly when it is confirmed or voided. A voided game has
+      who voided it, when, and a reason. A disputed game has who disputed it. Reasons
+      are at most 200 characters. Each confirmation is by one of the game's players.
   - Everything is inserted in one transaction, keeping the original ids.
   - The importer then picks which imported active player they are. That player is made
     admin and registers a passkey. Every other player has no passkey until an admin
@@ -701,8 +705,13 @@ invite and session tokens, WebAuthn challenges, credentials and client data, dis
 names, error messages. V8 copies part of the input into parse errors (`JSON.parse`,
 `new URL`), so a message can carry a body or a token.
 
-Admin actions and game state changes go to `audit_log` in the database, not to the
-console.
+Admin actions go to `audit_log` in the database, not to the console. Decided after S6
+(2026-12-19):
+- Only two other entries go there: a recovery and the use of a re-enroll link. Both
+  replace a player's credentials, and no admin makes either.
+- Players' own game actions (submit, confirm, reject, edit, withdraw) and expiry are not
+  audited. The `games`, `game_players` and `confirmations` rows are their record.
+- A void is an admin action, so it is audited.
 
 ## 5. Test plan
 
@@ -881,7 +890,10 @@ real container instead.
   - a foreign key dangles;
   - a game has 3 players;
   - a confirmation's revision is above the game's revision;
-  - an enum value is invalid.
+  - an enum value is invalid;
+  - added after S6 (2026-12-19): a game's columns contradict its status (a confirmation
+    time on a pending game, a void without a reason);
+  - added after S6 (2026-12-19): a confirmation is by a player who isn't in the game.
 - A rejected import leaves the database empty (transaction rollback).
 
 **Browser (Chromium smoke test, `npm run test:browser`)**
@@ -1113,7 +1125,20 @@ It does not build S1.
     "stale revision is 409", "reject makes it disputed", "edit clears confirmations
     and bumps revision", "only the submitter edits or withdraws", "expires exactly at
     expires_at", "confirming an expired or withdrawn game is 409", "edit revalidates
-    against current rules"
+    against current rules", "an expired game leaves the waiting list and the nav count"
+    (added after S6, 2026-12-19)
+  - Notes from S6 (2026-12-19):
+    - It also builds `/games/:id` (§3.8), where a game is confirmed, rejected, edited or
+      withdrawn, and links the home page's waiting list and open games to it. The
+      home page's recent results arrive here too, with the first confirmed games.
+    - Lazy expiry must also run before the nav bar's waiting count. The layout's
+      renderer computes that count on every member page (`src/views/layout.tsx`), not
+      a route handler.
+    - An edit deletes the game's confirmations before it replaces its `game_players`
+      rows. Migration 8's foreign key from `confirmations` to `game_players` refuses
+      the other order.
+    - Until S8, nothing frees a place under the open-game cap. The cap's message
+      ("once some are confirmed") should then also name withdrawing and expiry.
   - Done when: the tests pass, and `e2e.mjs` runs the reject → edit → confirm sequence
     against both runtimes.
 
@@ -1135,11 +1160,15 @@ It does not build S1.
 
 - [ ] **S11: Seasons** — admins start a named season. Games are tied to the season they
   were submitted in, and standings, pairs and player pages take a season picker with
-  "All time". Migration backfills existing games into Season 1.
+  "All time".
+  - Note from S6 (2026-12-19): there is no backfill. Setup has created Season 1 since
+    S2, and since S6 a game takes the current season (the latest `seasons` row) when it
+    is submitted. So every game already has its season, and the migration and its test
+    were dropped.
   - Depends on: S10
-  - Tests: "migration backfills games into season 1", "new season resets elo to
-    1000", "game submitted in season 1 and confirmed in season 2 counts in season 1",
-    "all time spans seasons", "members cannot start seasons"
+  - Tests: "new season resets elo to 1000", "game submitted in season 1 and confirmed
+    in season 2 counts in season 1", "all time spans seasons", "members cannot start
+    seasons"
   - Done when: the tests pass, and starting a season in the e2e league empties the
     current table while "All time" is unchanged.
 
@@ -1175,6 +1204,10 @@ It does not build S1.
 - [ ] **S15: Import during setup** — on a fresh instance, `/setup` accepts an export,
   validates and imports it in one transaction, and the importer picks which player
   they are. Others re-enroll through invites.
+  - Note from S6 (2026-12-19): migration 8's CHECKs on `games` and its foreign key from
+    `confirmations` to `game_players` are part of what the import validates (§3.9).
+    Without that, a file that breaks them would still roll back, but as a 500 rather
+    than a message saying what is wrong.
   - Depends on: S14, S5
   - Tests: "export → import → export round-trips", "imported standings are
     identical", each import rejection case in §5, "a rejected import leaves the
