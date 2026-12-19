@@ -25,10 +25,14 @@
   container restarts with a new `SETUP_TOKEN`.
 
 ## Queries
-- A query that runs on every request, sign-in, setup or invite redemption and filters or
-  deletes by a column must use an index, shown by an `EXPLAIN QUERY PLAN` test in
-  `test/migrations.test.ts`. A full scan there lets anyone who can repeat the request
-  make it cost more each time.
+- A query that runs on every request, sign-in, setup or invite redemption must cost what
+  a bounded set of rows costs, not what one member can grow. An index alone isn't
+  enough: a search through an index over a player's whole game history grows with every
+  game any member records naming them. Start such a query from rows that are bounded
+  (open games through `games_status`, capped per submitter), and make its
+  `EXPLAIN QUERY PLAN` test in `test/migrations.test.ts` check the index its first step
+  uses, not only that no step is a `SCAN`. Otherwise anyone who can repeat the request
+  can make it cost more each time.
 
 ## Authorization
 - Every route in `src/` is registered through the route table in `src/http/routes.ts`
