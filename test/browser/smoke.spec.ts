@@ -2,7 +2,14 @@
 // drive every ceremony with the soft authenticator, but they choose the headers
 // themselves; here Chromium does, with its virtual authenticator standing in for a
 // device. The steps share one page and run in order, as a player would go.
-import { type CDPSession, expect, type Page, test } from "@playwright/test";
+import {
+  type Browser,
+  type CDPSession,
+  expect,
+  type Page,
+  type Request,
+  test,
+} from "@playwright/test";
 
 const BASE_URL = process.env.BASE_URL ?? "";
 // A throwaway token from scripts/browser-test.sh; never a real credential.
@@ -14,24 +21,24 @@ test.describe.configure({ mode: "serial" });
 let page: Page;
 let cdp: CDPSession;
 let authenticatorId: string;
+// The link the admin creates for Bo, opened by Bo's own browser later.
+let inviteLink = "";
 // Console errors and uncaught exceptions: a CSP violation, a failed request or an error in
 // app.js. Each step must leave this empty.
 const errors: string[] = [];
 
-test.beforeAll(async ({ browser }) => {
-  expect(BASE_URL, "BASE_URL must be set").not.toBe("");
-  expect(SETUP_TOKEN, "SETUP_TOKEN must be set").not.toBe("");
+// A page in a browser context of its own (its own cookies), with a platform
+// authenticator with user verification, as on a phone or laptop.
+async function deviceWithPasskeys(browser: Browser) {
   const context = await browser.newContext({ baseURL: BASE_URL });
-  page = await context.newPage();
-  page.on("console", (message) => {
+  const devicePage = await context.newPage();
+  devicePage.on("console", (message) => {
     if (message.type() === "error") errors.push(`${message.location().url}: ${message.text()}`);
   });
-  page.on("pageerror", (error) => errors.push(`uncaught: ${error.name}`));
-
-  // A platform authenticator with user verification, as on a phone or laptop.
-  cdp = await context.newCDPSession(page);
-  await cdp.send("WebAuthn.enable");
-  ({ authenticatorId } = await cdp.send("WebAuthn.addVirtualAuthenticator", {
+  devicePage.on("pageerror", (error) => errors.push(`uncaught: ${error.name}`));
+  const session = await context.newCDPSession(devicePage);
+  await session.send("WebAuthn.enable");
+  const { authenticatorId: id } = await session.send("WebAuthn.addVirtualAuthenticator", {
     options: {
       protocol: "ctap2",
       ctap2Version: "ctap2_1",
@@ -41,15 +48,36 @@ test.beforeAll(async ({ browser }) => {
       isUserVerified: true,
       automaticPresenceSimulation: true,
     },
-  }));
+  });
+  return { page: devicePage, cdp: session, authenticatorId: id };
+}
+
+test.beforeAll(async ({ browser }) => {
+  expect(BASE_URL, "BASE_URL must be set").not.toBe("");
+  expect(SETUP_TOKEN, "SETUP_TOKEN must be set").not.toBe("");
+  ({ page, cdp, authenticatorId } = await deviceWithPasskeys(browser));
 });
 
 test.afterEach(() => {
   expect(errors).toEqual([]);
 });
 
-async function sessionCookie() {
-  return (await page.context().cookies()).find(({ name }) => name === COOKIE);
+async function sessionCookie(on = page) {
+  return (await on.context().cookies()).find(({ name }) => name === COOKIE);
+}
+
+// The next request `on` sends to `path`.
+function nextRequest(on: Page, path: string | RegExp): Promise<Request> {
+  return on.waitForRequest((request) => {
+    const { pathname } = new URL(request.url());
+    return typeof path === "string" ? pathname === path : path.test(pathname);
+  });
+}
+
+// A plain form post: the browser, not app.js, decides what Origin it carries.
+async function expectPageOrigin(request: Promise<Request>) {
+  const headers = await (await request).allHeaders();
+  expect(headers.origin).toBe(new URL(BASE_URL).origin);
 }
 
 test("setup registers a passkey and lands signed in", async () => {
@@ -72,11 +100,9 @@ test("setup registers a passkey and lands signed in", async () => {
 });
 
 test("sign-out sends the page's origin and ends the session", async () => {
-  // A plain form post: the browser, not app.js, decides what Origin it carries.
-  const signOut = page.waitForRequest((request) => new URL(request.url()).pathname === "/signout");
+  const signOut = nextRequest(page, "/signout");
   await page.getByRole("button", { name: "Sign out" }).click();
-  const headers = await (await signOut).allHeaders();
-  expect(headers.origin).toBe(new URL(BASE_URL).origin);
+  await expectPageOrigin(signOut);
 
   await expect(page).toHaveURL("/signin");
   expect(await sessionCookie()).toBeUndefined();
@@ -94,4 +120,56 @@ test("the passkey signs back in with no username", async () => {
   // The virtual authenticator counts up, so the server's sign-count check saw a real value.
   const { credentials } = await cdp.send("WebAuthn.getCredentials", { authenticatorId });
   expect(credentials[0]?.signCount).toBeGreaterThan(0);
+});
+
+test("an admin creates an invite link", async () => {
+  await page.getByRole("link", { name: "Admin" }).click();
+  await expect(page).toHaveURL("/admin");
+  await page.getByLabel("Display name").fill("Bo");
+  const post = nextRequest(page, "/admin/invites");
+  await page.getByRole("button", { name: "Create invite link" }).click();
+  await expectPageOrigin(post);
+
+  inviteLink = await page.getByLabel("Invite link").inputValue();
+  expect(inviteLink).toMatch(/^[^#]+\/invite#[A-Za-z0-9_-]{43}$/);
+  expect(new URL(inviteLink).origin).toBe(new URL(BASE_URL).origin);
+});
+
+test("an admin revokes an unused invite", async () => {
+  await page.goto("/admin");
+  await page.getByLabel("Display name").fill("Cy");
+  await page.getByRole("button", { name: "Create invite link" }).click();
+  await expect(page.getByLabel("Invite link")).toBeVisible();
+
+  await page.goto("/admin");
+  const post = nextRequest(page, /^\/admin\/invites\/\d+\/revoke$/);
+  await page.getByRole("row", { name: /Cy/ }).getByRole("button", { name: "Revoke" }).click();
+  await expectPageOrigin(post);
+  await expect(page).toHaveURL("/admin");
+  await expect(page.getByRole("row", { name: /Cy/ })).toHaveCount(0);
+  await expect(page.getByRole("row", { name: /Bo/ })).toHaveCount(1);
+});
+
+test("the invitee opens the link, creates a passkey and is signed in", async ({ browser }) => {
+  // Bo's own device: no session, no passkey for this league.
+  const bo = await deviceWithPasskeys(browser);
+  try {
+    const options = nextRequest(bo.page, "/invite/options");
+    await bo.page.goto(inviteLink);
+    await bo.page.getByRole("button", { name: "Create passkey and join" }).click();
+    // The token travels in the body, read from the fragment by app.js, never in a URL.
+    const request = await options;
+    expect(new URL(request.url()).search).toBe("");
+    expect(request.postDataJSON()).toEqual({ token: new URL(inviteLink).hash.slice(1) });
+
+    await expect(bo.page).toHaveURL("/");
+    await expect(bo.page.getByText("Signed in as Bo.")).toBeVisible();
+    expect(await sessionCookie(bo.page)).toBeDefined();
+    const { credentials } = await bo.cdp.send("WebAuthn.getCredentials", {
+      authenticatorId: bo.authenticatorId,
+    });
+    expect(credentials.map(({ isResidentCredential }) => isResidentCredential)).toEqual([true]);
+  } finally {
+    await bo.page.context().close();
+  }
 });

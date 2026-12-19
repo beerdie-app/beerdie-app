@@ -109,6 +109,7 @@ it("setup creates an admin, season 1, default rules and a session", async () => 
   expect({ ...player, webauthn_user_id: blob(player?.webauthn_user_id) }).toEqual({
     id: 1,
     display_name: "Ada",
+    display_name_key: "ada",
     webauthn_user_id: fromBase64url(options.user.id),
     is_admin: 1,
     status: "active",

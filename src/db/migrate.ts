@@ -16,8 +16,9 @@ function currentVersion(sql: SqlStorage): number {
   );
 }
 
-// Brings the database up to the latest migration. Each migration and its version row
-// commit together, so a failure leaves the database at the last complete version.
+// Brings the database up to the latest migration. Each migration, its backfill and its
+// version row commit together, so a failure leaves the database at the last complete
+// version.
 export function migrate(
   storage: DurableObjectStorage,
   migrations: readonly Migration[] = MIGRATIONS,
@@ -34,6 +35,7 @@ export function migrate(
   for (const migration of migrations.slice(current)) {
     storage.transactionSync(() => {
       storage.sql.exec(migration.sql);
+      migration.backfill?.(storage.sql);
       storage.sql.exec("INSERT INTO schema_migrations (version) VALUES (?)", migration.version);
     });
   }

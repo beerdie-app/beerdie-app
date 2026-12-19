@@ -1,6 +1,8 @@
 import { runInDurableObject } from "cloudflare:test";
 import { env } from "cloudflare:workers";
 import { type ConfigEnv, readConfig } from "../../src/config";
+import { LATEST_VERSION } from "../../src/db/migrations";
+import type { LeagueContext } from "../../src/http/context";
 import type { League } from "../../src/league";
 import {
   type AuthenticateOptions,
@@ -177,6 +179,106 @@ export async function signIn(
     cookie: `__Host-bd_session=${sessionTokenOf(response)}`,
     options,
     credential,
+  };
+}
+
+// A plain HTML form post, as a browser sends one: urlencoded fields, with the session
+// cookie if given.
+export function formPost(fields: Record<string, string>, cookie?: string): FetchInit {
+  const headers: Record<string, string> = { "Content-Type": "application/x-www-form-urlencoded" };
+  if (cookie !== undefined) headers.Cookie = cookie;
+  return { method: "POST", headers, body: new URLSearchParams(fields).toString() };
+}
+
+export interface LeagueWithAdmin {
+  league: TestLeague;
+  token: string;
+  admin: AdminSetup;
+}
+
+// A league after setup, with Ada as its admin.
+export async function adminLeague(): Promise<LeagueWithAdmin> {
+  const token = randomToken();
+  const league = await freshLeague({ SETUP_TOKEN: token });
+  const admin = await setupAdmin(league, { token });
+  if (admin.response.status !== 200) throw new Error(`setup: ${admin.response.status}`);
+  return { league, token, admin };
+}
+
+export interface CreatedInvite {
+  response: Response;
+  html: string;
+  // The token from the link the page shows, or "" if it shows none.
+  token: string;
+}
+
+// The admin page's invite form, as a browser posts it.
+export async function createInvite(
+  league: TestLeague,
+  cookie: string,
+  displayName: string,
+): Promise<CreatedInvite> {
+  const response = await league.fetch("/admin/invites", formPost({ displayName }, cookie));
+  const html = await response.text();
+  const token = /\/invite#([A-Za-z0-9_-]{43})"/.exec(html)?.[1] ?? "";
+  return { response, html, token };
+}
+
+export function revokeInvite(league: TestLeague, cookie: string, id: number | string) {
+  return league.fetch(`/admin/invites/${id}/revoke`, formPost({}, cookie));
+}
+
+// What public/app.js posts once it has read the token from the link's fragment.
+export function startInvite(league: TestLeague, token: string): Promise<Response> {
+  return league.fetch("/invite/options", jsonPost({ token }));
+}
+
+export async function inviteOptions(
+  league: TestLeague,
+  token: string,
+): Promise<CreationOptionsJSON> {
+  const response = await startInvite(league, token);
+  if (response.status !== 200) {
+    throw new Error(`invite options: ${response.status} ${await response.text()}`);
+  }
+  return response.json<CreationOptionsJSON>();
+}
+
+export interface AcceptedInvite {
+  response: Response;
+  // The Cookie request header that carries the new player's session.
+  cookie: string;
+  options: CreationOptionsJSON;
+  credential: RegistrationResponseJSON;
+  authenticator: SoftAuthenticator;
+}
+
+// The invitee's whole enrollment, as public/app.js runs it.
+export async function acceptInvite(
+  league: TestLeague,
+  token: string,
+  authenticator = new SoftAuthenticator(),
+): Promise<AcceptedInvite> {
+  const options = await inviteOptions(league, token);
+  const credential = await authenticator.register(options, { origin: ORIGIN });
+  const response = await league.fetch("/invite/register", jsonPost(credential));
+  return {
+    response,
+    cookie: `__Host-bd_session=${sessionTokenOf(response)}`,
+    options,
+    credential,
+    authenticator,
+  };
+}
+
+// What the DO gives a handler, for calling the service layer directly.
+export function leagueContext(instance: League, state: DurableObjectState): LeagueContext {
+  return {
+    storage: state.storage,
+    sql: state.storage.sql,
+    config: instance.config,
+    schemaVersion: LATEST_VERSION,
+    now: () => instance.now(),
   };
 }
 

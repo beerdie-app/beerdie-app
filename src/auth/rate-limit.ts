@@ -8,6 +8,7 @@ export interface Limit {
 }
 
 export const SETUP_LIMIT: Limit = { bucket: "setup", max: 5, windowMs: 15 * 60_000 };
+export const INVITE_LIMIT: Limit = { bucket: "invite", max: 20, windowMs: 15 * 60_000 };
 
 // Milliseconds until the window ends if `max` failures are already in it, else null.
 export function limitedFor(sql: SqlStorage, limit: Limit, now: number): number | null {

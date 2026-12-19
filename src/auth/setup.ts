@@ -2,6 +2,7 @@
 // admin passkey. Recovery by rotating the token is S5; import during setup is S15.
 import { getMeta, setMeta } from "../db/meta";
 import type { LeagueContext } from "../http/context";
+import { createPlayer } from "../players";
 import { limitedFor, recordFailure, SETUP_LIMIT } from "./rate-limit";
 import { insertSession, newSession } from "./session";
 import {
@@ -66,14 +67,6 @@ export async function checkSetupToken(
   if (retryAfterMs !== null) return { result: "limited", retryAfterMs };
   recordFailure(league.sql, SETUP_LIMIT, now);
   return { result: "wrong" };
-}
-
-// 1-24 characters after trimming, no control characters (SPEC.md §3.13).
-export function parseDisplayName(value: unknown): string | null {
-  if (typeof value !== "string") return null;
-  const name = value.trim();
-  const length = [...name].length;
-  return length >= 1 && length <= 24 && !/\p{Cc}/u.test(name) ? name : null;
 }
 
 // Stored with the challenge, so registration needs nothing from the client but the
@@ -149,25 +142,13 @@ export async function finishSetup(
   return league.storage.transactionSync(() => {
     if (setupState(league) !== "open") return null;
     const now = league.now();
-    const { id } = sql
-      .exec<{ id: number }>(
-        `INSERT INTO players (display_name, webauthn_user_id, is_admin, created_at)
-         VALUES (?, ?, 1, ?) RETURNING id`,
-        context.displayName,
-        fromBase64url(context.userId),
-        now,
-      )
-      .one();
-    sql.exec(
-      `INSERT INTO passkeys (player_id, credential_id, public_key_jwk, alg, sign_count, created_at)
-       VALUES (?, ?, ?, ?, ?, ?)`,
-      id,
-      registered.id,
-      JSON.stringify(registered.publicKeyJwk),
-      registered.alg,
-      registered.signCount,
+    const id = createPlayer(sql, {
+      displayName: context.displayName,
+      webauthnUserId: fromBase64url(context.userId) ?? new Uint8Array(),
+      isAdmin: true,
+      passkey: registered,
       now,
-    );
+    });
     sql.exec(
       "INSERT INTO seasons (name, started_at, started_by) VALUES ('Season 1', ?, ?)",
       now,

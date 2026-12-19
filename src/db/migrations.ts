@@ -4,6 +4,9 @@
 export interface Migration {
   version: number;
   sql: string;
+  // Runs after `sql`, in the same transaction, for what SQL alone can't do (SQLite has no
+  // NFKC, say). Like the SQL, frozen once shipped: it must not call code that may change.
+  backfill?: (sql: SqlStorage) => void;
 }
 
 export const MIGRATIONS: readonly Migration[] = [
@@ -98,6 +101,56 @@ export const MIGRATIONS: readonly Migration[] = [
     // sessions, so a member scripting sign-ins could grow the table; without an index
     // every later sign-in would scan it.
     sql: "CREATE INDEX sessions_expires ON sessions (expires_at);",
+  },
+  {
+    version: 5,
+    // S4: invite links. Only the token's SHA-256 is stored; its UNIQUE index serves every
+    // redemption's lookup. `id` names an invite in the admin's revoke form, so the hash
+    // never appears in a page. A `new` invite carries the display name, a `reenroll` one
+    // (S5) the player; both kinds are allowed now, since changing a CHECK later would
+    // mean rebuilding the table.
+    sql: `CREATE TABLE invites (
+      id INTEGER PRIMARY KEY,
+      token_hash BLOB NOT NULL UNIQUE CHECK (length(token_hash) = 32),
+      kind TEXT NOT NULL CHECK (kind IN ('new', 'reenroll')),
+      display_name TEXT,
+      player_id INTEGER REFERENCES players (id),
+      created_by INTEGER NOT NULL REFERENCES players (id),
+      created_at INTEGER NOT NULL,
+      expires_at INTEGER NOT NULL,
+      used_at INTEGER,
+      revoked_at INTEGER,
+      CHECK (
+        (kind = 'new' AND display_name IS NOT NULL AND player_id IS NULL)
+        OR (kind = 'reenroll' AND player_id IS NOT NULL AND display_name IS NULL)
+      )
+    ) STRICT;`,
+  },
+  {
+    version: 6,
+    // S4: names must be unique by a key that folds case, width and composed form (SPEC.md
+    // §3.13 #11). ALTER TABLE can't add a NOT NULL column without a default, so the column
+    // is nullable and every insert sets it (src/players.ts). A unique index allows many
+    // NULLs, so it can exist before the backfill.
+    sql: `ALTER TABLE players ADD COLUMN display_name_key TEXT;
+      CREATE UNIQUE INDEX players_display_name_key ON players (display_name_key);`,
+    // A frozen copy of displayNameKey (src/players.ts) as of S4. Before S4 only setup
+    // created players, so there is at most one row and no key can collide.
+    backfill(sql) {
+      const players = sql
+        .exec<{ id: number; display_name: string }>("SELECT id, display_name FROM players")
+        .toArray();
+      for (const { id, display_name } of players) {
+        const key = display_name
+          .normalize("NFKC")
+          .replace(/[\u{FE0E}\u{FE0F}]/gu, "")
+          .toLowerCase()
+          .normalize("NFKC")
+          .replace(/\s+/gu, " ")
+          .trim();
+        sql.exec("UPDATE players SET display_name_key = ? WHERE id = ?", key, id);
+      }
+    },
   },
 ];
 

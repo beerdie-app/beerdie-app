@@ -7,9 +7,10 @@
 // health phase records instanceId on its first run, and later runs (after a container
 // restart, say) assert it is unchanged. The file is written only when a phase passes.
 //
-// The setup phase needs a fresh instance and its setup token: from SETUP_TOKEN in the
-// environment, or typed at a prompt (not echoed) when run in a terminal. After setup it
-// signs the new admin out and back in with the same passkey.
+// The setup and full phases need a fresh instance and its setup token: from SETUP_TOKEN
+// in the environment, or typed at a prompt (not echoed) when run in a terminal. After
+// setup, both sign the new admin out and back in with the same passkey; full then goes on
+// through the slices built so far (invites: Bo, Cy and Di enroll).
 import { readFile, writeFile } from "node:fs/promises";
 import { parseArgs } from "node:util";
 // TypeScript, run directly: Node strips the types. The tests use the same authenticator.
@@ -120,17 +121,23 @@ async function setupToken() {
   return promptHidden("Setup token: ");
 }
 
-// SPEC.md §3.4: the first admin registers a passkey with the setup token and lands signed
-// in on the members-only home page. Needs an instance where setup hasn't run.
-async function setup({ request, base }) {
-  const token = await setupToken();
-  const origin = base.origin;
-  const postJson = (path, body, headers = { Origin: origin }) =>
+// POSTs JSON from the league's own origin, as public/app.js does.
+function jsonPoster(request, origin) {
+  return (path, body, headers = { Origin: origin }) =>
     request(path, {
       method: "POST",
       headers: { "Content-Type": "application/json", ...headers },
       body: JSON.stringify(body),
     });
+}
+
+// SPEC.md §3.4: the first admin registers a passkey with the setup token and lands signed
+// in on the members-only home page. Needs an instance where setup hasn't run. Returns the
+// Cookie header of Ada's session.
+async function setup({ request, base }) {
+  const token = await setupToken();
+  const origin = base.origin;
+  const postJson = jsonPoster(request, origin);
 
   const page = await request("/setup");
   check(page.status === 200, `/setup: status ${page.status}, expected 200 (is setup done?)`);
@@ -179,7 +186,7 @@ async function setup({ request, base }) {
   await closed.arrayBuffer();
   console.log("ok   /setup is 404 once used");
 
-  await signOutAndIn({ request, postJson, base, cookie, authenticator });
+  return signOutAndIn({ request, postJson, base, cookie, authenticator });
 }
 
 // The Cookie header for the session a response sets.
@@ -191,11 +198,14 @@ function sessionCookie(response, label) {
   return `__Host-bd_session=${session[1]}`;
 }
 
-async function expectHome(request, cookie) {
+async function expectHome(request, cookie, name = "Ada") {
   const home = await request("/", { headers: { Cookie: cookie } });
   check(home.status === 200, `/ signed in: status ${home.status}, expected 200`);
   checkSecurityHeaders(home, "/");
-  check((await home.text()).includes("Signed in as Ada"), "/ signed in: no greeting for Ada");
+  check(
+    (await home.text()).includes(`Signed in as ${name}`),
+    `/ signed in: no greeting for ${name}`,
+  );
 }
 
 async function expectSignInRedirect(response, label) {
@@ -253,9 +263,130 @@ async function signOutAndIn({ request, postJson, base, cookie, authenticator }) 
   check(replayed.status === 400, `replayed sign-in: status ${replayed.status}, expected 400`);
   await replayed.arrayBuffer();
   console.log("ok   a replayed sign-in is refused");
+  return signedIn;
 }
 
-const PHASES = { health, setup };
+// The admin page's invite form, as a browser posts it. Returns the token from the link the
+// page shows. The token is a credential, so no message ever prints it.
+async function createInvite({ base, postForm, cookie }, name) {
+  const created = await postForm("/admin/invites", { displayName: name }, cookie);
+  check(created.status === 200, `invite for ${name}: status ${created.status}, expected 200`);
+  checkSecurityHeaders(created, "/admin/invites");
+  check(
+    created.headers.get("cache-control") === "private, no-store",
+    `invite for ${name}: cache-control ${created.headers.get("cache-control")}`,
+  );
+  const link = /value="([^"#]*\/invite#[A-Za-z0-9_-]{43})"/.exec(await created.text())?.[1];
+  check(link, `invite for ${name}: no invite link on the page`);
+  const url = new URL(link);
+  check(
+    url.origin === base.origin && url.pathname === "/invite",
+    `invite for ${name}: link to ${url.origin}${url.pathname}`,
+  );
+  return url.hash.slice(1);
+}
+
+// SPEC.md §3.4: Ada invites Bo, Cy and Di; each enrolls a passkey from their link and
+// lands signed in. A used link is refused, a member can't invite, and a revoked link is
+// refused.
+async function invites({ request, base, cookie }) {
+  const origin = base.origin;
+  const postJson = jsonPoster(request, origin);
+  const postForm = (path, fields, sessionCookie) =>
+    request(path, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Origin: origin,
+        Cookie: sessionCookie,
+      },
+      body: new URLSearchParams(fields).toString(),
+    });
+  const ctx = { base, postForm, cookie };
+  const players = ["Bo", "Cy", "Di"];
+
+  const tokens = {};
+  for (const name of players) tokens[name] = await createInvite(ctx, name);
+  console.log("ok   Ada created invite links for Bo, Cy and Di");
+
+  const page = await request("/invite");
+  check(page.status === 200, `/invite: status ${page.status}, expected 200`);
+  checkSecurityHeaders(page, "/invite");
+  check((await page.text()).includes("data-from-fragment"), "/invite: no form for the token");
+
+  const sessions = {};
+  for (const name of players) {
+    const started = await postJson("/invite/options", { token: tokens[name] });
+    check(started.status === 200, `${name}'s /invite/options: status ${started.status}`);
+    const options = await started.json();
+    check(
+      options.user?.displayName === name,
+      `${name}'s options name ${options.user?.displayName}`,
+    );
+    check(
+      options.rp?.id === base.hostname,
+      `RP ID is ${options.rp?.id}, expected ${base.hostname}`,
+    );
+    // Cy's device uses RS256, the others ES256.
+    const authenticator = new SoftAuthenticator(name === "Cy" ? -257 : -7);
+    const registered = await postJson(
+      "/invite/register",
+      await authenticator.register(options, { origin }),
+    );
+    const reply = await registered.json();
+    check(
+      registered.status === 200,
+      `${name}'s /invite/register: status ${registered.status}, ${JSON.stringify(reply)}`,
+    );
+    check(reply.redirect === "/", `${name}'s /invite/register: redirect ${reply.redirect}`);
+    sessions[name] = sessionCookie(registered, `${name}'s /invite/register`);
+    await expectHome(request, sessions[name], name);
+  }
+  console.log("ok   Bo, Cy and Di enrolled passkeys from their links and landed signed in");
+
+  const reused = await postJson("/invite/options", { token: tokens.Bo });
+  check(reused.status === 403, `a used invite: status ${reused.status}, expected 403`);
+  await reused.arrayBuffer();
+  console.log("ok   a used invite link is refused");
+
+  const byMember = await postForm("/admin/invites", { displayName: "Eve" }, sessions.Bo);
+  check(byMember.status === 403, `a member's invite: status ${byMember.status}, expected 403`);
+  await byMember.arrayBuffer();
+  console.log("ok   a member can't create invites");
+
+  const eve = await createInvite(ctx, "Eve");
+  const admin = await request("/admin", { headers: { Cookie: cookie } });
+  check(admin.status === 200, `/admin: status ${admin.status}, expected 200`);
+  const revokeForms = [
+    ...(await admin.text()).matchAll(/action="(\/admin\/invites\/\d+\/revoke)"/g),
+  ];
+  check(revokeForms.length === 1, `/admin: ${revokeForms.length} open invites, expected Eve's`);
+  const revoked = await postForm(revokeForms[0][1], {}, cookie);
+  check(
+    revoked.status === 303 && revoked.headers.get("location") === "/admin",
+    `revoke: status ${revoked.status}, location ${revoked.headers.get("location")}`,
+  );
+  await revoked.arrayBuffer();
+  const refused = await postJson("/invite/options", { token: eve });
+  check(refused.status === 403, `a revoked invite: status ${refused.status}, expected 403`);
+  await refused.arrayBuffer();
+  console.log("ok   Ada revoked Eve's invite, and its link is refused");
+
+  const list = await request("/players", { headers: { Cookie: sessions.Di } });
+  check(list.status === 200, `/players: status ${list.status}, expected 200`);
+  const names = [...(await list.text()).matchAll(/<li>([^<]*)<\/li>/g)].map((match) => match[1]);
+  const expected = ["Ada (admin)", ...players];
+  check(names.join("|") === expected.join("|"), `/players lists ${names.join(", ")}`);
+  console.log("ok   members see Ada, Bo, Cy and Di on /players");
+}
+
+// SPEC.md §6 step 4, as far as the slices built so far go.
+async function full(context) {
+  const cookie = await setup(context);
+  await invites({ ...context, cookie });
+}
+
+const PHASES = { health, setup, full };
 
 const USAGE = `usage: node scripts/e2e.mjs --base <url> --phase <${Object.keys(PHASES).join("|")}> [--state <file>]`;
 

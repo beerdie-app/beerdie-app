@@ -33,6 +33,14 @@ export function Layout({ title, player, children }: PropsWithChildren<PageProps>
             <a href="/">beerdie</a>
             {player && (
               <>
+                {" · "}
+                <a href="/players">Players</a>
+                {player.isAdmin && (
+                  <>
+                    {" · "}
+                    <a href="/admin">Admin</a>
+                  </>
+                )}
                 <span> · {player.displayName}</span>
                 <form method="post" action="/signout">
                   <button type="submit">Sign out</button>
