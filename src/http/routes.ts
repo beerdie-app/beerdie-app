@@ -2,7 +2,19 @@
 // refuses to start with one that doesn't. The guard here only knows who is signed in:
 // participant, submitter and admin checks are repeated in the service layer.
 import type { Handler, Hono, MiddlewareHandler } from "hono";
-import { adminCreateInvite, adminPage, adminRevokeInvite } from "../admin/routes";
+import {
+  adminAnonymize,
+  adminAnonymizePage,
+  adminAudit,
+  adminCreateInvite,
+  adminDemote,
+  adminPage,
+  adminPromote,
+  adminReenroll,
+  adminRemove,
+  adminRemovePage,
+  adminRevokeInvite,
+} from "../admin/routes";
 import {
   inviteOptions,
   invitePage,
@@ -58,6 +70,24 @@ export const ROUTES: readonly Route[] = [
     access: "admin",
     handler: adminRevokeInvite,
   },
+  { method: "POST", path: "/admin/players/:id/promote", access: "admin", handler: adminPromote },
+  { method: "POST", path: "/admin/players/:id/demote", access: "admin", handler: adminDemote },
+  { method: "POST", path: "/admin/players/:id/reenroll", access: "admin", handler: adminReenroll },
+  { method: "GET", path: "/admin/players/:id/remove", access: "admin", handler: adminRemovePage },
+  { method: "POST", path: "/admin/players/:id/remove", access: "admin", handler: adminRemove },
+  {
+    method: "GET",
+    path: "/admin/players/:id/anonymize",
+    access: "admin",
+    handler: adminAnonymizePage,
+  },
+  {
+    method: "POST",
+    path: "/admin/players/:id/anonymize",
+    access: "admin",
+    handler: adminAnonymize,
+  },
+  { method: "GET", path: "/admin/audit", access: "admin", handler: adminAudit },
 ];
 
 function guard(access: Access): MiddlewareHandler<AppEnv> {

@@ -9,7 +9,9 @@ process.env.PLAYWRIGHT_NO_COPY_PROMPT = "1";
 
 export default defineConfig({
   testDir: ".",
-  testMatch: "*.spec.ts",
+  // scripts/browser-test.sh runs the smoke pass, then recreates the container with a new
+  // SETUP_TOKEN and runs the recovery pass, which needs the league the first one set up.
+  testMatch: process.env.BROWSER_PASS === "recovery" ? "recovery.spec.ts" : "smoke.spec.ts",
   outputDir: "../../test-results/browser",
   forbidOnly: true,
   retries: 0,

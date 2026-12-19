@@ -1,7 +1,9 @@
 #!/usr/bin/env bash
 # The browser smoke test (SPEC.md §5 "Browser"): Chromium from the Playwright image,
-# pinned by digest, against a fresh container on a scratch volume. Needs Docker; leaves
-# nothing running. Extra arguments go to `playwright test`.
+# pinned by digest, against a fresh container on a scratch volume. Then the recovery pass
+# (SPEC.md §3.4 "Recovery"): the same league, its container recreated with a new
+# SETUP_TOKEN. Needs Docker; leaves nothing running. Extra arguments go to each
+# `playwright test`.
 #
 #   npm run test:browser
 set -euo pipefail
@@ -59,8 +61,27 @@ fi
 # The checkout is read-only inside the container: the Playwright packages run only
 # there, so they can't plant anything the host runs later. Only test-results/ is
 # writable. The local bin, never npx, so a missing install fails instead of downloading.
+# BROWSER_PASS picks the spec (test/browser/playwright.config.ts).
 mkdir -p test-results
-docker run --rm --network host "${user_args[@]}" \
-  -e HOME=/tmp -e BASE_URL -e SETUP_TOKEN \
-  -v "$PWD:/work:ro" -v "$PWD/test-results:/work/test-results" -w /work \
-  "$IMAGE" node_modules/.bin/playwright test -c test/browser "$@"
+playwright() {
+  docker run --rm --network host "${user_args[@]}" \
+    -e HOME=/tmp -e BASE_URL -e SETUP_TOKEN -e BROWSER_PASS \
+    -v "$PWD:/work:ro" -v "$PWD/test-results:/work/test-results" -w /work \
+    "$IMAGE" node_modules/.bin/playwright test -c test/browser "$@"
+}
+
+BROWSER_PASS=smoke
+export BROWSER_PASS
+playwright "$@"
+
+# A new throwaway token, the same volume: compose recreates the container with it, and
+# setup reopens for recovery.
+SETUP_TOKEN="$(openssl rand -base64 32)"
+BROWSER_PASS=recovery
+run_quietly "${COMPOSE[@]}" up -d --quiet-pull
+curl -s --retry 60 --retry-delay 1 --retry-all-errors -o /dev/null "$BASE_URL/health"
+# Arguments that pick smoke tests may pick none here. Without any, an empty recovery pass
+# (a renamed spec) fails instead of passing quietly.
+extra=()
+if (($#)); then extra=(--pass-with-no-tests); fi
+playwright "${extra[@]}" "$@"

@@ -1,0 +1,177 @@
+// The audit log (SPEC.md §3.3, §4 "Logged"): admin actions and recoveries, written to the
+// database in the same transaction as the change they record.
+import type { LeagueContext } from "../http/context";
+import { type Actor, ADMINS_ONLY, type AdminResult, isAdmin } from "./access";
+
+export type AuditAction =
+  | "invite.create"
+  | "invite.revoke"
+  | "player.promote"
+  | "player.demote"
+  | "player.remove"
+  | "player.anonymize"
+  | "player.reenrolled"
+  | "admin.recover";
+
+export type AuditTarget = `player:${number}` | `invite:${number}`;
+
+export interface AuditRecord {
+  at: number;
+  // null for a recovery: whoever holds SETUP_TOKEN, not a player.
+  actorId: number | null;
+  action: AuditAction;
+  target: AuditTarget;
+  // Facts no row keeps. Typed so that no name or other string can go in: names are looked
+  // up when the log is shown.
+  detail?: Record<string, boolean | number>;
+}
+
+// Synchronous, for the transactionSync of the change it records.
+export function recordAudit(sql: SqlStorage, record: AuditRecord): void {
+  sql.exec(
+    "INSERT INTO audit_log (at, actor_id, action, target, detail) VALUES (?, ?, ?, ?, ?)",
+    record.at,
+    record.actorId,
+    record.action,
+    record.target,
+    JSON.stringify(record.detail ?? {}),
+  );
+}
+
+export const AUDIT_PAGE_SIZE = 50;
+
+export interface AuditEntry {
+  id: number;
+  at: number;
+  // The acting player's name, or null for a recovery, which no player did. Kept apart
+  // rather than spelled as a name, since a player could be called anything.
+  who: string | null;
+  what: string;
+}
+
+export interface AuditPage {
+  entries: AuditEntry[];
+  // The `before` of the next page, or null if this is the oldest.
+  older: number | null;
+}
+
+interface AuditRow extends Record<string, SqlStorageValue> {
+  id: number;
+  at: number;
+  actor_id: number | null;
+  action: string;
+  target: string;
+  detail: string;
+}
+
+interface InviteName {
+  kind: string;
+  name: string;
+}
+
+const TARGET = /^(player|invite):([1-9][0-9]*)$/;
+
+function parseTarget(target: string): { table: "player" | "invite"; id: number } | null {
+  const match = TARGET.exec(target);
+  if (!match) return null;
+  return { table: match[1] === "player" ? "player" : "invite", id: Number(match[2]) };
+}
+
+function parseDetail(detail: string): Record<string, unknown> {
+  try {
+    const value: unknown = JSON.parse(detail);
+    return typeof value === "object" && value !== null ? (value as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
+
+// One page of the log, newest first, `before` an entry id (or null for the newest). Names
+// are the players' current ones, so an anonymized player reads "Former player N".
+export function listAudit(
+  league: LeagueContext,
+  actor: Actor,
+  before: number | null,
+): AdminResult<AuditPage> {
+  const { sql } = league;
+  if (!isAdmin(sql, actor, league.now())) return ADMINS_ONLY;
+  const rows = sql
+    .exec<AuditRow>(
+      `SELECT id, at, actor_id, action, target, detail FROM audit_log
+       WHERE ?1 IS NULL OR id < ?1 ORDER BY id DESC LIMIT ?2`,
+      before,
+      AUDIT_PAGE_SIZE + 1,
+    )
+    .toArray();
+  const shown = rows.slice(0, AUDIT_PAGE_SIZE);
+
+  const players = new Map(
+    sql
+      .exec<{ id: number; display_name: string }>("SELECT id, display_name FROM players")
+      .toArray()
+      .map((row) => [row.id, row.display_name]),
+  );
+  const inviteIds = shown.flatMap((row) => {
+    const target = parseTarget(row.target);
+    return target?.table === "invite" ? [target.id] : [];
+  });
+  const invites = new Map<number, InviteName>(
+    sql
+      .exec<{ id: number; kind: string; name: string | null }>(
+        `SELECT invites.id, invites.kind,
+                COALESCE(invites.display_name, players.display_name) AS name
+         FROM invites LEFT JOIN players ON players.id = invites.player_id
+         WHERE invites.id IN (SELECT value FROM json_each(?))`,
+        JSON.stringify(inviteIds),
+      )
+      .toArray()
+      .map((row) => [row.id, { kind: row.kind, name: row.name ?? "?" }]),
+  );
+
+  const playerName = (id: number) => players.get(id) ?? `player ${id}`;
+  const entries = shown.map((row): AuditEntry => {
+    const target = parseTarget(row.target);
+    const invite = target?.table === "invite" ? invites.get(target.id) : undefined;
+    const name = target?.table === "player" ? playerName(target.id) : (invite?.name ?? row.target);
+    return {
+      id: row.id,
+      at: row.at,
+      who: row.actor_id === null ? null : playerName(row.actor_id),
+      what: describe(row.action, name, invite?.kind === "reenroll", parseDetail(row.detail)),
+    };
+  });
+  const last = shown.at(-1);
+  return {
+    ok: true,
+    entries,
+    older: rows.length > AUDIT_PAGE_SIZE && last ? last.id : null,
+  };
+}
+
+function describe(
+  action: string,
+  name: string,
+  reenroll: boolean,
+  detail: Record<string, unknown>,
+): string {
+  switch (action) {
+    case "invite.create":
+      return reenroll ? `created a re-enroll link for ${name}` : `created an invite for ${name}`;
+    case "invite.revoke":
+      return reenroll ? `revoked the re-enroll link for ${name}` : `revoked the invite for ${name}`;
+    case "player.promote":
+      return `promoted ${name} to admin`;
+    case "player.demote":
+      return `demoted ${name} from admin`;
+    case "player.remove":
+      return detail.anonymized === true ? `removed and anonymized ${name}` : `removed ${name}`;
+    case "player.anonymize":
+      return `anonymized ${name}`;
+    case "player.reenrolled":
+      return "re-enrolled with a new passkey";
+    case "admin.recover":
+      return `recovered admin access for ${name}`;
+    default:
+      return `${action} ${name}`;
+  }
+}

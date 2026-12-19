@@ -22,6 +22,9 @@ export interface SessionPlayer {
   id: number;
   displayName: string;
   isAdmin: boolean;
+  // The session the request came with, so the service layer can check it is still live
+  // when it writes (src/admin/access.ts).
+  sessionHash: Uint8Array;
 }
 
 export interface NewSession {
@@ -98,7 +101,12 @@ export async function findSession(
     // The browser drops the cookie at its own Max-Age, so it is extended to match.
     setSessionCookie(c, token.value);
   }
-  return { id: row.id, displayName: row.display_name, isAdmin: row.is_admin === 1 };
+  return {
+    id: row.id,
+    displayName: row.display_name,
+    isAdmin: row.is_admin === 1,
+    sessionHash: token.hash,
+  };
 }
 
 // Signs this browser out: deletes its session row, so the token is dead even if the

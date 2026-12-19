@@ -48,8 +48,76 @@ export function displayNameKey(name: string): string {
     .trim();
 }
 
-export function keyInUse(sql: SqlStorage, key: string): boolean {
-  return sql.exec("SELECT 1 FROM players WHERE display_name_key = ?", key).toArray().length > 0;
+export const RESERVED_NAME_ERROR =
+  "display names of the form Former player N are reserved for removed players";
+
+// SPEC.md §3.13 #18: anonymizing renames a player to "Former player N", so a name whose
+// key has that form is refused wherever a name is entered. Matched on the key, so case,
+// spacing and full-width digits don't get around it.
+export function reservedName(name: string): boolean {
+  return /^former player [0-9]+$/.test(displayNameKey(name));
+}
+
+// A player's key, or another player's when `exceptPlayerId` is given.
+export function keyInUse(sql: SqlStorage, key: string, exceptPlayerId?: number): boolean {
+  return (
+    sql
+      .exec(
+        "SELECT 1 FROM players WHERE display_name_key = ? AND id IS NOT ?",
+        key,
+        exceptPlayerId ?? null,
+      )
+      .toArray().length > 0
+  );
+}
+
+export interface ActivePlayer {
+  id: number;
+  displayName: string;
+  webauthnUserId: Uint8Array;
+}
+
+// The active player whose name has this key, for recovery: the holder of SETUP_TOKEN
+// names the player, and the key makes case, width and composed form not matter.
+export function activePlayerByName(sql: SqlStorage, name: string): ActivePlayer | null {
+  return activePlayer(
+    sql.exec<PlayerRow>(
+      `SELECT id, display_name, webauthn_user_id FROM players
+       WHERE display_name_key = ? AND status = 'active'`,
+      displayNameKey(name),
+    ),
+  );
+}
+
+export function activePlayerById(sql: SqlStorage, id: number): ActivePlayer | null {
+  return activePlayer(
+    sql.exec<PlayerRow>(
+      "SELECT id, display_name, webauthn_user_id FROM players WHERE id = ? AND status = 'active'",
+      id,
+    ),
+  );
+}
+
+interface PlayerRow extends Record<string, SqlStorageValue> {
+  id: number;
+  display_name: string;
+  webauthn_user_id: ArrayBuffer;
+}
+
+function activePlayer(cursor: SqlStorageCursor<PlayerRow>): ActivePlayer | null {
+  const row = cursor.toArray()[0];
+  if (!row) return null;
+  return {
+    id: row.id,
+    displayName: row.display_name,
+    webauthnUserId: new Uint8Array(row.webauthn_user_id),
+  };
+}
+
+// A re-enrollment or a recovery: the player's passkeys and sessions stop working.
+export function revokeCredentials(sql: SqlStorage, playerId: number): void {
+  sql.exec("DELETE FROM passkeys WHERE player_id = ?", playerId);
+  sql.exec("DELETE FROM sessions WHERE player_id = ?", playerId);
 }
 
 export interface NewPlayer {
@@ -75,24 +143,49 @@ export function createPlayer(sql: SqlStorage, player: NewPlayer): number {
       player.now,
     )
     .one();
-  const { passkey } = player;
+  insertPasskey(sql, id, player.passkey, player.now);
+  return id;
+}
+
+export function insertPasskey(
+  sql: SqlStorage,
+  playerId: number,
+  passkey: RegisteredCredential,
+  now: number,
+): void {
   sql.exec(
     `INSERT INTO passkeys (player_id, credential_id, public_key_jwk, alg, sign_count, created_at)
      VALUES (?, ?, ?, ?, ?, ?)`,
-    id,
+    playerId,
     passkey.id,
     JSON.stringify(passkey.publicKeyJwk),
     passkey.alg,
     passkey.signCount,
-    player.now,
+    now,
   );
-  return id;
 }
 
 export interface ListedPlayer {
   id: number;
   displayName: string;
   isAdmin: boolean;
+}
+
+export interface RemovedPlayer {
+  id: number;
+  displayName: string;
+}
+
+// Removed players who still have their names, for the admin page: they can be anonymized
+// later (SPEC.md §3.13 #18). Alphabetically by key, as listPlayers.
+export function listRemovedPlayers(sql: SqlStorage): RemovedPlayer[] {
+  return sql
+    .exec<{ id: number; display_name: string }>(
+      `SELECT id, display_name FROM players
+       WHERE status = 'removed' AND anonymized = 0 ORDER BY display_name_key, id`,
+    )
+    .toArray()
+    .map((row) => ({ id: row.id, displayName: row.display_name }));
 }
 
 // Active players, alphabetically by key, so case doesn't split the order.

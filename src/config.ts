@@ -38,7 +38,10 @@ function parseOrigin(value: string): string | null {
 
 export function readConfig(env: ConfigEnv): Config {
   const runtime = env.RUNTIME;
-  const setupToken = setting(env.SETUP_TOKEN);
+  // Trimmed: a secret stored with `echo "$TOKEN" | wrangler secret put`, or read from a
+  // CRLF .env, ends in a newline or CR. That is still the token setup used, and must keep
+  // /setup closed rather than reopen it for recovery (SPEC.md §3.4).
+  const setupToken = setting(env.SETUP_TOKEN?.trim());
   const rawOrigin = setting(env.PUBLIC_ORIGIN);
   if (rawOrigin === null) {
     // On Cloudflare the first setup pins the origin; in Docker request.url can't be

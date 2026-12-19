@@ -39,10 +39,13 @@ it("applies migrations to an empty database", async () => {
     expect(appliedVersions(state.storage)).toEqual(ALL_VERSIONS);
     expect(schema(state.storage).map(({ type, name }) => `${type} ${name}`)).toEqual([
       "index challenges_expires",
+      "index invites_created_by",
+      "index invites_player",
       "index passkeys_player",
       "index players_display_name_key",
       "index sessions_expires",
       "index sessions_player",
+      "table audit_log",
       "table challenges",
       "table invites",
       "table meta",
@@ -53,6 +56,7 @@ it("applies migrations to an empty database", async () => {
       "table schema_migrations",
       "table seasons",
       "table sessions",
+      "table setup_tokens",
     ]);
     expect(metaRows(state.storage).map(({ key }) => key)).toEqual(["created_at", "instance_id"]);
   });
@@ -92,8 +96,8 @@ it("invites are found by token hash through an index", async () => {
   await runInDurableObject(stub, (_instance, state) => {
     const plan = state.storage.sql
       .exec<{ detail: string }>(
-        `EXPLAIN QUERY PLAN SELECT id, display_name FROM invites
-         WHERE token_hash = x'00' AND kind = 'new'
+        `EXPLAIN QUERY PLAN SELECT id, kind, display_name, player_id FROM invites
+         WHERE token_hash = x'00'
            AND used_at IS NULL AND revoked_at IS NULL AND expires_at > 0`,
       )
       .toArray()
@@ -101,6 +105,77 @@ it("invites are found by token hash through an index", async () => {
     expect(plan).toEqual([
       expect.stringMatching(/USING INDEX sqlite_autoindex_invites_\d \(token_hash=\?\)/),
     ]);
+  });
+});
+
+// The query plan of each statement, one detail line per step.
+function plan(storage: DurableObjectStorage, statement: string): string[] {
+  return storage.sql
+    .exec<{ detail: string }>(`EXPLAIN QUERY PLAN ${statement}`)
+    .toArray()
+    .map(({ detail }) => detail);
+}
+
+// S5: a re-enrollment and a recovery revoke the player's passkeys and sessions, and the
+// open links for and by them; recovery finds the player by name, and every /setup request
+// looks its token up among the used ones.
+it("recovery and re-enrollment find their rows through indexes", async () => {
+  const stub = env.LEAGUE.get(env.LEAGUE.newUniqueId());
+  await runInDurableObject(stub, (_instance, state) => {
+    const { storage } = state;
+    expect(plan(storage, "DELETE FROM passkeys WHERE player_id = 1")).toEqual([
+      expect.stringMatching(/USING (COVERING )?INDEX passkeys_player \(player_id=\?\)/),
+    ]);
+    expect(plan(storage, "DELETE FROM sessions WHERE player_id = 1")).toEqual([
+      expect.stringMatching(/USING (COVERING )?INDEX sessions_player \(player_id=\?\)/),
+    ]);
+    expect(
+      plan(
+        storage,
+        `UPDATE invites SET revoked_at = 0 WHERE created_by = 1
+         AND used_at IS NULL AND revoked_at IS NULL AND expires_at > 0`,
+      ),
+    ).toEqual([expect.stringMatching(/USING INDEX invites_created_by \(created_by=\?\)/)]);
+    expect(
+      plan(
+        storage,
+        `UPDATE invites SET revoked_at = 0 WHERE kind = 'reenroll' AND player_id = 1
+         AND used_at IS NULL AND revoked_at IS NULL AND expires_at > 0`,
+      ),
+    ).toEqual([expect.stringMatching(/USING INDEX invites_player \(player_id=\?\)/)]);
+    expect(
+      plan(
+        storage,
+        `SELECT id, display_name, webauthn_user_id FROM players
+         WHERE display_name_key = 'ada' AND status = 'active'`,
+      ),
+    ).toEqual([
+      expect.stringMatching(/USING INDEX players_display_name_key \(display_name_key=\?\)/),
+    ]);
+    expect(plan(storage, "SELECT 1 FROM setup_tokens WHERE token_hash = x'00'")).toEqual([
+      expect.stringMatching(
+        /USING COVERING INDEX sqlite_autoindex_setup_tokens_\d \(token_hash=\?\)/,
+      ),
+    ]);
+  });
+});
+
+// S5: a token setup used must never reopen setup, so migration 7 records the one an
+// existing league was set up with.
+it("migration 7 records the setup token an existing league used", async () => {
+  const stub = env.LEAGUE.get(env.LEAGUE.newUniqueId());
+  await runInDurableObject(stub, (_instance, state) => {
+    const { sql } = state.storage;
+    for (const { name } of schema(state.storage).filter(({ type }) => type === "table")) {
+      sql.exec(`DROP TABLE ${name}`);
+    }
+    expect(migrate(state.storage, MIGRATIONS.slice(0, 6))).toEqual({ ok: true, version: 6 });
+    const hash = crypto.getRandomValues(new Uint8Array(32));
+    sql.exec("INSERT INTO meta (key, value) VALUES ('setup_token_hash', ?)", hash);
+
+    expect(migrate(state.storage, MIGRATIONS.slice(0, 7))).toEqual({ ok: true, version: 7 });
+    const used = sql.exec<{ token_hash: ArrayBuffer }>("SELECT token_hash FROM setup_tokens");
+    expect(used.toArray().map(({ token_hash }) => new Uint8Array(token_hash))).toEqual([hash]);
   });
 });
 

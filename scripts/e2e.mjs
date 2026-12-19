@@ -5,16 +5,27 @@
 //
 // Phases are added slice by slice (SPEC.md §6). --state carries facts between runs: the
 // health phase records instanceId on its first run, and later runs (after a container
-// restart, say) assert it is unchanged. The file is written only when a phase passes.
+// restart, say) assert it is unchanged. Setup records instanceId for its new league, and
+// Ada's credential ID and user handle (never a key). The file is written only when a phase
+// passes.
 //
 // The setup and full phases need a fresh instance and its setup token: from SETUP_TOKEN
 // in the environment, or typed at a prompt (not echoed) when run in a terminal. After
 // setup, both sign the new admin out and back in with the same passkey; full then goes on
-// through the slices built so far (invites: Bo, Cy and Di enroll).
+// through the slices built so far (invites: Bo, Cy and Di enroll; admin management: Bo is
+// promoted and demoted, Cy re-enrolls, Eve joins and is removed and anonymized).
+//
+// The recover phase needs an instance that full has run against with --state, restarted
+// with a new SETUP_TOKEN (given the same way), and the same --state file: Ada recovers
+// admin access with a new passkey, and her old one stops working.
 import { readFile, writeFile } from "node:fs/promises";
 import { parseArgs } from "node:util";
 // TypeScript, run directly: Node strips the types. The tests use the same authenticator.
-import { SoftAuthenticator } from "../test/helpers/soft-authenticator.ts";
+import {
+  fromBase64url,
+  SoftAuthenticator,
+  toBase64url,
+} from "../test/helpers/soft-authenticator.ts";
 
 // SPEC.md §4: on every response.
 const SECURITY_HEADERS = {
@@ -134,7 +145,7 @@ function jsonPoster(request, origin) {
 // SPEC.md §3.4: the first admin registers a passkey with the setup token and lands signed
 // in on the members-only home page. Needs an instance where setup hasn't run. Returns the
 // Cookie header of Ada's session.
-async function setup({ request, base }) {
+async function setup({ request, base, state }) {
   const token = await setupToken();
   const origin = base.origin;
   const postJson = jsonPoster(request, origin);
@@ -171,6 +182,19 @@ async function setup({ request, base }) {
   check(reply.redirect === "/", `/setup/register: redirect ${reply.redirect}`);
   const cookie = sessionCookie(registered, "/setup/register");
   console.log("ok   Ada registered an ES256 passkey and got a session");
+  if (state) {
+    // For the recover phase, which runs in another process after a restart: what it needs
+    // to show Ada's old passkey is gone (probeOldPasskey). Every sign-in sends both values,
+    // and neither signs anything. This is a new league, so any earlier instanceId goes.
+    const [passkey] = authenticator.credentials;
+    state.ada = {
+      credentialId: toBase64url(passkey.id),
+      userHandle: toBase64url(passkey.userHandle),
+    };
+    state.instanceId = (await (await request("/health")).json()).instanceId;
+    check(UUID.test(String(state.instanceId)), `/health: instanceId is ${state.instanceId}`);
+    console.log("ok   instanceId and Ada's credential ID recorded in the state file");
+  }
 
   await expectHome(request, cookie);
   const anonymous = await request("/");
@@ -315,6 +339,7 @@ async function invites({ request, base, cookie }) {
   check((await page.text()).includes("data-from-fragment"), "/invite: no form for the token");
 
   const sessions = {};
+  const authenticators = {};
   for (const name of players) {
     const started = await postJson("/invite/options", { token: tokens[name] });
     check(started.status === 200, `${name}'s /invite/options: status ${started.status}`);
@@ -329,6 +354,7 @@ async function invites({ request, base, cookie }) {
     );
     // Cy's device uses RS256, the others ES256.
     const authenticator = new SoftAuthenticator(name === "Cy" ? -257 : -7);
+    authenticators[name] = authenticator;
     const registered = await postJson(
       "/invite/register",
       await authenticator.register(options, { origin }),
@@ -378,15 +404,264 @@ async function invites({ request, base, cookie }) {
   const expected = ["Ada (admin)", ...players];
   check(names.join("|") === expected.join("|"), `/players lists ${names.join(", ")}`);
   console.log("ok   members see Ada, Bo, Cy and Di on /players");
+  return { postForm, sessions, authenticators };
+}
+
+// A plain form post that should redirect to `location`.
+async function expectRedirect(response, location, label) {
+  const actual = response.headers.get("location");
+  check(
+    response.status === 303 && actual === location,
+    `${label}: status ${response.status}, location ${actual}`,
+  );
+  await response.arrayBuffer();
+}
+
+// Each player's id, by name, from the admin page's players table.
+async function playerIds(request, cookie) {
+  const admin = await request("/admin", { headers: { Cookie: cookie } });
+  check(admin.status === 200, `/admin: status ${admin.status}, expected 200`);
+  const rows = (await admin.text()).matchAll(
+    /<th scope="row">([^<]*)<\/th><td>[^<]*<\/td><td><form method="post" action="\/admin\/players\/(\d+)\//g,
+  );
+  return Object.fromEntries([...rows].map((match) => [match[1], match[2]]));
+}
+
+// Enrolls a passkey from an invite or re-enroll link's token, as public/app.js does.
+// Returns the Cookie header of the new session.
+async function enroll(postJson, base, token, authenticator, name) {
+  const started = await postJson("/invite/options", { token });
+  check(started.status === 200, `${name}'s /invite/options: status ${started.status}`);
+  const options = await started.json();
+  check(options.user?.displayName === name, `${name}'s options name ${options.user?.displayName}`);
+  const registered = await postJson(
+    "/invite/register",
+    await authenticator.register(options, { origin: base.origin }),
+  );
+  const reply = await registered.json();
+  check(
+    registered.status === 200,
+    `${name}'s /invite/register: status ${registered.status}, ${JSON.stringify(reply)}`,
+  );
+  return sessionCookie(registered, `${name}'s /invite/register`);
+}
+
+// SPEC.md §2 "Admin": Ada promotes and demotes Bo, sends Cy a re-enroll link for a new
+// device, and removes Eve with anonymization. Every action shows in the audit log, and
+// the last admin can't step down.
+async function adminManagement({ request, base, cookie, postForm, sessions, authenticators }) {
+  const postJson = jsonPoster(request, base.origin);
+  const ids = await playerIds(request, cookie);
+  check(ids.Bo && ids.Cy && ids.Di, `/admin lists players ${Object.keys(ids).join(", ")}`);
+
+  await expectRedirect(
+    await postForm(`/admin/players/${ids.Bo}/promote`, {}, cookie),
+    "/admin",
+    "promote Bo",
+  );
+  const asAdmin = await request("/admin", { headers: { Cookie: sessions.Bo } });
+  check(asAdmin.status === 200, `/admin as promoted Bo: status ${asAdmin.status}`);
+  await asAdmin.arrayBuffer();
+  await expectRedirect(
+    await postForm(`/admin/players/${ids.Bo}/demote`, {}, cookie),
+    "/admin",
+    "demote Bo",
+  );
+  const asMember = await request("/admin", { headers: { Cookie: sessions.Bo } });
+  check(asMember.status === 403, `/admin as demoted Bo: status ${asMember.status}`);
+  await asMember.arrayBuffer();
+  console.log("ok   Ada promoted Bo to admin, then demoted Bo again");
+
+  const lastAdmin = await postForm(`/admin/players/${ids.Ada}/demote`, {}, cookie);
+  check(lastAdmin.status === 409, `demote the last admin: status ${lastAdmin.status}`);
+  await lastAdmin.arrayBuffer();
+  console.log("ok   the last admin can't be demoted");
+
+  const created = await postForm(`/admin/players/${ids.Cy}/reenroll`, {}, cookie);
+  check(created.status === 200, `re-enroll link for Cy: status ${created.status}`);
+  check(
+    created.headers.get("cache-control") === "private, no-store",
+    `re-enroll link: cache-control ${created.headers.get("cache-control")}`,
+  );
+  const link = /value="[^"#]*\/invite#([A-Za-z0-9_-]{43})"/.exec(await created.text())?.[1];
+  check(link, "re-enroll link for Cy: no link on the page");
+  const newDevice = new SoftAuthenticator(-7);
+  const cy = await enroll(postJson, base, link, newDevice, "Cy");
+  await expectHome(request, cy, "Cy");
+  await expectSignInRedirect(
+    await request("/", { headers: { Cookie: sessions.Cy } }),
+    "Cy's old session after re-enroll",
+  );
+  const options = await (await postJson("/signin/options", {})).json();
+  const oldPasskey = await postJson(
+    "/signin/verify",
+    await authenticators.Cy.authenticate(options, { origin: base.origin }),
+  );
+  const refusal = await oldPasskey.json();
+  check(
+    oldPasskey.status === 400 && refusal.error === "unknown credential",
+    `Cy's old passkey: status ${oldPasskey.status}, ${JSON.stringify(refusal)}`,
+  );
+  console.log("ok   Cy re-enrolled on a new device; the old session and passkey are refused");
+
+  const eveToken = await createInvite({ base, postForm, cookie }, "Eve");
+  const eve = await enroll(postJson, base, eveToken, new SoftAuthenticator(-7), "Eve");
+  const eveId = (await playerIds(request, cookie)).Eve;
+  const confirm = await request(`/admin/players/${eveId}/remove`, { headers: { Cookie: cookie } });
+  check(confirm.status === 200, `remove page for Eve: status ${confirm.status}`);
+  check((await confirm.text()).includes('name="anonymize"'), "remove page: no anonymize box");
+  await expectRedirect(
+    await postForm(`/admin/players/${eveId}/remove`, { anonymize: "1" }, cookie),
+    "/admin",
+    "remove Eve",
+  );
+  await expectSignInRedirect(
+    await request("/", { headers: { Cookie: eve } }),
+    "Eve's session after removal",
+  );
+  const list = await request("/players", { headers: { Cookie: sessions.Di } });
+  const names = [...(await list.text()).matchAll(/<li>([^<]*)<\/li>/g)].map((match) => match[1]);
+  check(names.join("|") === "Ada (admin)|Bo|Cy|Di", `/players lists ${names.join(", ")}`);
+  console.log("ok   Ada removed Eve with anonymization; Eve's session ended");
+
+  const audit = await request("/admin/audit", { headers: { Cookie: cookie } });
+  check(audit.status === 200, `/admin/audit: status ${audit.status}`);
+  checkSecurityHeaders(audit, "/admin/audit");
+  const log = await audit.text();
+  for (const entry of [
+    `removed and anonymized Former player ${eveId}`,
+    "created a re-enroll link for Cy",
+    "re-enrolled with a new passkey",
+    "demoted Bo from admin",
+    "promoted Bo to admin",
+    "created an invite for Bo",
+  ]) {
+    check(log.includes(entry), `/admin/audit: no "${entry}"`);
+  }
+  check(!/\bEve\b/.test(log), "/admin/audit still names Eve");
+  console.log("ok   the audit log lists every action, and Eve only as a former player");
+  return { ...sessions, Cy: cy };
+}
+
+// Signs in as Ada's old passkey, by its credential ID and user handle from the state
+// file, but with a key of its own, and returns which check refused it. While the passkey
+// exists, the lookup finds it and the signature fails; once it is gone, the lookup fails.
+// So the old key itself is never needed, or written anywhere.
+async function probeOldPasskey({ postJson, base, saved }) {
+  const { privateKey } = await crypto.subtle.generateKey(
+    { name: "ECDSA", namedCurve: "P-256" },
+    false,
+    ["sign"],
+  );
+  const options = await (await postJson("/signin/options", {})).json();
+  const lookalike = {
+    id: fromBase64url(saved.credentialId),
+    alg: -7,
+    rpId: options.rpId,
+    userHandle: fromBase64url(saved.userHandle),
+    privateKey,
+    signCount: 0,
+  };
+  const response = await postJson(
+    "/signin/verify",
+    await new SoftAuthenticator(-7).authenticate(options, {
+      origin: base.origin,
+      credential: lookalike,
+    }),
+  );
+  return { status: response.status, error: (await response.json()).error };
+}
+
+// SPEC.md §3.4 "Recovery": the instance was restarted with a new SETUP_TOKEN, so /setup
+// opens once more. Ada gets a new passkey and admin access back, her old passkey stops
+// working, and setup closes again.
+async function recover({ request, base, state }) {
+  check(
+    state?.ada && state.instanceId,
+    "--phase recover needs --state with the file that full wrote (Ada's credential ID)",
+  );
+  const token = await setupToken();
+  const postJson = jsonPoster(request, base.origin);
+
+  const { instanceId } = await (await request("/health")).json();
+  check(
+    instanceId === state.instanceId,
+    `instanceId changed: was ${state.instanceId}, now ${instanceId} (a new volume?)`,
+  );
+  const before = await probeOldPasskey({ postJson, base, saved: state.ada });
+  check(
+    before.status === 400 && before.error === "invalid signature",
+    `Ada's old passkey before recovery: status ${before.status}, ${before.error}`,
+  );
+  console.log("ok   same instance after the restart, and Ada's old passkey still on file");
+
+  const page = await request("/setup");
+  check(
+    page.status === 200,
+    `/setup: status ${page.status}, expected 200 (was the token rotated?)`,
+  );
+  checkSecurityHeaders(page, "/setup");
+  const html = await page.text();
+  check(html.includes("Recover admin access"), "/setup: no recovery form");
+  check(!html.includes("Ada"), "/setup: the public recovery page names a player");
+  console.log("ok   /setup reopened for recovery, naming no player");
+
+  const wrong = await postJson("/setup/options", { token: `${token}-wrong`, displayName: "Ada" });
+  check(wrong.status === 403, `wrong setup token: status ${wrong.status}, expected 403`);
+  await wrong.arrayBuffer();
+  const nobody = await postJson("/setup/options", { token, displayName: "Nobody" });
+  check(nobody.status === 404, `recovery for an unknown name: status ${nobody.status}`);
+  await nobody.arrayBuffer();
+  console.log("ok   a wrong token is 403, and an unknown player's name 404");
+
+  const started = await postJson("/setup/options", { token, displayName: "Ada" });
+  check(started.status === 200, `/setup/options: status ${started.status}, expected 200`);
+  const options = await started.json();
+  check(options.user?.displayName === "Ada", `recovery options name ${options.user?.displayName}`);
+  check(options.rp?.id === base.hostname, `RP ID is ${options.rp?.id}, expected ${base.hostname}`);
+  const authenticator = new SoftAuthenticator(-7);
+  const registered = await postJson(
+    "/setup/register",
+    await authenticator.register(options, { origin: base.origin }),
+  );
+  const reply = await registered.json();
+  check(
+    registered.status === 200,
+    `/setup/register: status ${registered.status}, ${JSON.stringify(reply)}`,
+  );
+  const cookie = sessionCookie(registered, "/setup/register");
+  await expectHome(request, cookie);
+  const admin = await request("/admin/audit", { headers: { Cookie: cookie } });
+  check(admin.status === 200, `/admin/audit after recovery: status ${admin.status}`);
+  check(
+    (await admin.text()).includes("recovered admin access for Ada"),
+    "/admin/audit: no recovery entry",
+  );
+  console.log("ok   Ada recovered admin access with a new passkey, and it is audited");
+
+  const after = await probeOldPasskey({ postJson, base, saved: state.ada });
+  check(
+    after.status === 400 && after.error === "unknown credential",
+    `Ada's old passkey after recovery: status ${after.status}, ${after.error}`,
+  );
+  console.log("ok   Ada's old passkey is gone once recovery has run");
+
+  const closed = await request("/setup");
+  check(closed.status === 404, `/setup after recovery: status ${closed.status}, expected 404`);
+  await closed.arrayBuffer();
+  console.log("ok   /setup is 404 again once recovery has run");
+
+  await signOutAndIn({ request, postJson, base, cookie, authenticator });
 }
 
 // SPEC.md §6 step 4, as far as the slices built so far go.
 async function full(context) {
   const cookie = await setup(context);
-  await invites({ ...context, cookie });
+  const enrolled = await invites({ ...context, cookie });
+  await adminManagement({ ...context, cookie, ...enrolled });
 }
 
-const PHASES = { health, setup, full };
+const PHASES = { health, setup, full, recover };
 
 const USAGE = `usage: node scripts/e2e.mjs --base <url> --phase <${Object.keys(PHASES).join("|")}> [--state <file>]`;
 

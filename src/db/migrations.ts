@@ -152,6 +152,39 @@ export const MIGRATIONS: readonly Migration[] = [
       }
     },
   },
+  {
+    version: 7,
+    // S5: what admins did, and recoveries. actor_id is NULL for a recovery, done by whoever
+    // holds SETUP_TOKEN rather than by a player. target names a row ('player:2',
+    // 'invite:5'), and detail holds facts that no row keeps, never a name or a secret:
+    // names are looked up when the log is shown, so an anonymized player's never returns.
+    // No CHECK on action: later slices add their own (rules, seasons, voids).
+    //
+    // setup_tokens holds the SHA-256 of every SETUP_TOKEN that setup or a recovery used,
+    // so none of them opens setup again (meta.setup_token_hash keeps only the latest). It
+    // starts with the one an existing league was set up with.
+    //
+    // Recovery and re-enroll redemption revoke the open links for and by the player, so
+    // invites gets an index on each of those columns.
+    sql: `CREATE TABLE audit_log (
+      id INTEGER PRIMARY KEY,
+      at INTEGER NOT NULL,
+      actor_id INTEGER REFERENCES players (id),
+      action TEXT NOT NULL,
+      target TEXT NOT NULL,
+      detail TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(detail))
+    ) STRICT;
+
+    CREATE TABLE setup_tokens (
+      token_hash BLOB PRIMARY KEY NOT NULL CHECK (length(token_hash) = 32)
+    ) STRICT;
+    INSERT INTO setup_tokens (token_hash)
+      SELECT value FROM meta
+      WHERE key = 'setup_token_hash' AND typeof(value) = 'blob' AND length(value) = 32;
+
+    CREATE INDEX invites_created_by ON invites (created_by);
+    CREATE INDEX invites_player ON invites (player_id);`,
+  },
 ];
 
 export const LATEST_VERSION = MIGRATIONS.at(-1)?.version ?? 0;

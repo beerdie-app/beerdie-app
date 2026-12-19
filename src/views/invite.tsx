@@ -10,6 +10,10 @@ export function InvitePage() {
         You've been invited to this league. Create a passkey on this device to join: there's no
         password. The admin who invited you chose the name other players will see.
       </p>
+      <p>
+        If an admin sent you this link because you lost your device, the passkey you create here
+        replaces your old ones, which stop working.
+      </p>
       <form
         method="post"
         action="/invite/options"

@@ -19,12 +19,12 @@ four players must confirm the game.
 | Test (all) | `npm test` |
 | Test (single file) | `npm run test -- test/health.test.ts` |
 | Lint | `npm run lint` (Biome lint + format check; `npm run format` fixes) |
-| Test (browser) | `npm run test:browser` (Docker: Chromium from the pinned Playwright image against a scratch container on 8080, removed afterwards; port 8080 must be free) |
+| Test (browser) | `npm run test:browser` (Docker: Chromium from the pinned Playwright image against a scratch container on 8080, removed afterwards; port 8080 must be free). Two passes: `smoke.spec.ts`, then `recovery.spec.ts` after the container is recreated with a new throwaway token (`BROWSER_PASS` picks the spec) |
 | Typecheck | `npm run typecheck` (regenerates `worker-configuration.d.ts`, then `tsc --noEmit` for the Worker and for `test/browser`) |
 | Build | `npm run build` (`wrangler deploy --dry-run --outdir dist`; no account needed) |
 | Docker (build + run) | `npm run build && PUBLIC_ORIGIN=http://localhost:8080 docker compose up -d --build` (http://localhost:8080) |
 | Docker restart / stop | `docker compose restart` / `docker compose down` (`-v` also deletes the data volume) |
-| E2E | `node scripts/e2e.mjs --base http://localhost:8080 --phase health [--state /tmp/e2e.json]` (8787 for `npm run dev`). `--phase setup` and `--phase full` (setup, then the slices built so far) need a fresh instance, and its token in `SETUP_TOKEN` or typed at the prompt |
+| E2E | `node scripts/e2e.mjs --base http://localhost:8080 --phase health [--state /tmp/e2e.json]` (8787 for `npm run dev`). `--phase setup` and `--phase full` (setup, then the slices built so far) need a fresh instance, and its token in `SETUP_TOKEN` or typed at the prompt. `--phase recover` needs an instance `full --state <file>` ran against, restarted with a new `SETUP_TOKEN` (given the same way), and the same `--state` file |
 | E2E setup (agents) | Fresh instance, throwaway token: `export SETUP_TOKEN="$(openssl rand -base64 32)"`, then `npx wrangler dev --persist-to "$(mktemp -d)" --var "SETUP_TOKEN:$SETUP_TOKEN"` (or the same env for `docker compose -p <scratch> -f docker-compose.yml -f docker/compose.scratch.yml up -d --build`, which never retags the release image; `down -v` with the same flags afterwards). Never read a token from `.env*`; running setup against a real deployment is the user's job, at the prompt. |
 
 Prefer running a single test file over the whole suite while iterating. Toolchain:
@@ -113,4 +113,5 @@ Node 26 with its bundled npm 11. Tests run inside workerd via `@cloudflare/vites
 - Docker here is rootless, so `scripts/browser-test.sh` runs the Playwright container as
   its root (which maps to you). On rootful Docker it passes `--user` instead.
 - API tests add an `Origin` header themselves, so they can't catch what a browser sends.
-  A new plain `<form method="post">` needs a case in `test/browser/smoke.spec.ts`.
+  A new plain `<form method="post">` needs a case in `test/browser/*.spec.ts`:
+  `smoke.spec.ts`, or `recovery.spec.ts` if it needs a rotated `SETUP_TOKEN`.
