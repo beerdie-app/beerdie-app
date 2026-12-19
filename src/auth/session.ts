@@ -109,6 +109,29 @@ export async function findSession(
   };
 }
 
+// The player is active and the request's session is still live. Checked by the service
+// layer inside the transaction that writes, as isAdmin (src/admin/access.ts) is for
+// admins: the route guard read the session before the request's awaits, and since then
+// a sign-out, re-enrollment, recovery or removal may have ended it.
+export function sessionLive(
+  sql: SqlStorage,
+  actor: { id: number; sessionHash: Uint8Array },
+  now: number,
+): boolean {
+  return (
+    sql
+      .exec(
+        `SELECT 1 FROM sessions JOIN players ON players.id = sessions.player_id
+         WHERE sessions.token_hash = ? AND sessions.expires_at > ?
+           AND players.id = ? AND players.status = 'active'`,
+        actor.sessionHash,
+        now,
+        actor.id,
+      )
+      .toArray().length > 0
+  );
+}
+
 // Signs this browser out: deletes its session row, so the token is dead even if the
 // cookie survives, and the cookie. The player's other sessions stay.
 export async function endSession(c: Context, sql: SqlStorage): Promise<void> {

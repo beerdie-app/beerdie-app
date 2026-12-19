@@ -1083,7 +1083,7 @@ It does not build S1.
   - Done when: the tests pass, and the recovery flow works in the container (restarted
     with a new `SETUP_TOKEN`).
 
-- [ ] **S6: Record a game** — a player submits a game (4 players, teams, score,
+- [x] **S6: Record a game** — a player submits a game (4 players, teams, score,
   per-player points and sinks) validated against the default rules (target 7, win by
   2, tally). The other three see it under "Waiting for you" with a nav badge count.
   - Depends on: S4

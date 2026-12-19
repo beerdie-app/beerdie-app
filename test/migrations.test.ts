@@ -3,6 +3,12 @@ import { env, exports } from "cloudflare:workers";
 import { expect, it } from "vitest";
 import { migrate } from "../src/db/migrate";
 import { LATEST_VERSION, MIGRATIONS } from "../src/db/migrations";
+import {
+  OPEN_GAME_COUNT_SQL,
+  OPEN_GAME_PLAYERS_SQL,
+  OPEN_GAMES_SQL,
+  WAITING_COUNT_SQL,
+} from "../src/games/service";
 import { leagueStub, withNewerSchema } from "./helpers/schema";
 
 // Applied migration versions, in the order they were recorded.
@@ -39,6 +45,8 @@ it("applies migrations to an empty database", async () => {
     expect(appliedVersions(state.storage)).toEqual(ALL_VERSIONS);
     expect(schema(state.storage).map(({ type, name }) => `${type} ${name}`)).toEqual([
       "index challenges_expires",
+      "index games_status",
+      "index games_submitted_by",
       "index invites_created_by",
       "index invites_player",
       "index passkeys_player",
@@ -47,6 +55,9 @@ it("applies migrations to an empty database", async () => {
       "index sessions_player",
       "table audit_log",
       "table challenges",
+      "table confirmations",
+      "table game_players",
+      "table games",
       "table invites",
       "table meta",
       "table passkeys",
@@ -109,9 +120,13 @@ it("invites are found by token hash through an index", async () => {
 });
 
 // The query plan of each statement, one detail line per step.
-function plan(storage: DurableObjectStorage, statement: string): string[] {
+function plan(
+  storage: DurableObjectStorage,
+  statement: string,
+  ...bindings: SqlStorageValue[]
+): string[] {
   return storage.sql
-    .exec<{ detail: string }>(`EXPLAIN QUERY PLAN ${statement}`)
+    .exec<{ detail: string }>(`EXPLAIN QUERY PLAN ${statement}`, ...bindings)
     .toArray()
     .map(({ detail }) => detail);
 }
@@ -157,6 +172,145 @@ it("recovery and re-enrollment find their rows through indexes", async () => {
         /USING COVERING INDEX sqlite_autoindex_setup_tokens_\d \(token_hash=\?\)/,
       ),
     ]);
+  });
+});
+
+// S6: every member page counts the games waiting for the player, the home page lists
+// their open games, and every submission counts the submitter's open games. Each must
+// cost what the open games cost, not the player's whole history: closed games pile up
+// for good, and (from S8) anyone could add to another player's by submitting games that
+// name them and withdrawing them. So the player's queries start from the open games, and
+// these are the service's own statements, not copies.
+it("the waiting list, open games and open-game cap read only open games", async () => {
+  const stub = env.LEAGUE.get(env.LEAGUE.newUniqueId());
+  await runInDurableObject(stub, (_instance, state) => {
+    const { storage } = state;
+    expect(plan(storage, OPEN_GAME_COUNT_SQL, 1)).toEqual([
+      expect.stringMatching(
+        /USING COVERING INDEX games_submitted_by \(submitted_by=\? AND status=\?\)/,
+      ),
+    ]);
+    for (const [name, statement] of Object.entries({
+      WAITING_COUNT_SQL,
+      OPEN_GAMES_SQL,
+      OPEN_GAME_PLAYERS_SQL,
+    })) {
+      const steps = plan(storage, statement, 1);
+      expect(steps[0], name).toMatch(
+        /^SEARCH games USING (COVERING )?INDEX games_status \(status=\?\)/,
+      );
+      expect(
+        steps.filter((step) => /^SCAN /.test(step)),
+        name,
+      ).toEqual([]);
+    }
+  });
+});
+
+// S6: what S8 and S12 rely on is kept by the database as well as the service, since
+// changing a CHECK or a foreign key later means rebuilding the table. A game has a
+// confirmation time exactly when it was confirmed (voided ones were); a void records who,
+// when and why; a dispute records who; reasons stay within 200 characters; and a
+// confirmation belongs to one of the game's own players.
+it("the games tables refuse rows that break the game lifecycle", async () => {
+  const stub = env.LEAGUE.get(env.LEAGUE.newUniqueId());
+  await runInDurableObject(stub, (_instance, state) => {
+    const { sql } = state.storage;
+    for (const id of [1, 2, 3, 4, 5]) {
+      sql.exec(
+        `INSERT INTO players (id, display_name, display_name_key, webauthn_user_id, created_at)
+         VALUES (?, ?, ?, ?, 0)`,
+        id,
+        `P${id}`,
+        `p${id}`,
+        crypto.getRandomValues(new Uint8Array(16)),
+      );
+    }
+    sql.exec("INSERT INTO seasons (id, name, started_at, started_by) VALUES (1, 'Season 1', 0, 1)");
+    sql.exec(
+      `INSERT INTO rules (id, target, win_by, sink_rule, created_by, created_at)
+       VALUES (1, 7, 2, 'tally', 1, 0)`,
+    );
+    const insertGame = (columns: Record<string, SqlStorageValue>) => {
+      const row: Record<string, SqlStorageValue> = {
+        status: "pending",
+        revision: 1,
+        submitted_by: 1,
+        season_id: 1,
+        rules_id: 1,
+        played_at: 0,
+        updated_at: 0,
+        expires_at: 1,
+        score_a: 7,
+        score_b: 5,
+        winner: "A",
+        ...columns,
+      };
+      const names = Object.keys(row);
+      sql.exec(
+        `INSERT INTO games (${names.join(", ")}) VALUES (${names.map(() => "?").join(", ")})`,
+        ...Object.values(row),
+      );
+    };
+    const reason = (length: number) => "x".repeat(length);
+    const voided = { status: "voided", confirmed_at: 1, voided_by: 1, voided_at: 2 };
+
+    // One row for each status, as the lifecycle leaves it.
+    insertGame({ id: 1 });
+    insertGame({ status: "disputed", dispute_by: 2 });
+    insertGame({ status: "disputed", dispute_by: 2, dispute_reason: reason(200) });
+    insertGame({ status: "confirmed", confirmed_at: 1 });
+    insertGame({ ...voided, void_reason: reason(200) });
+    insertGame({ status: "expired" });
+    insertGame({ status: "withdrawn", dispute_by: 2 });
+
+    const refused: [string, Record<string, SqlStorageValue>][] = [
+      ["a pending game with a confirmation time", { confirmed_at: 1 }],
+      ["an expired game with a confirmation time", { status: "expired", confirmed_at: 1 }],
+      ["a confirmed game without a confirmation time", { status: "confirmed" }],
+      [
+        "a voided game without a confirmation time",
+        { ...voided, confirmed_at: null, void_reason: "x" },
+      ],
+      ["a voided game without a reason", voided],
+      ["a voided game with an empty reason", { ...voided, void_reason: "" }],
+      ["a void reason over 200 characters", { ...voided, void_reason: reason(201) }],
+      ["a voided game without who voided it", { ...voided, voided_by: null, void_reason: "x" }],
+      [
+        "void columns on a game that isn't voided",
+        { status: "confirmed", confirmed_at: 1, voided_by: 1, voided_at: 2, void_reason: "x" },
+      ],
+      ["a disputed game without who disputed it", { status: "disputed" }],
+      [
+        "a dispute reason over 200 characters",
+        { status: "disputed", dispute_by: 2, dispute_reason: reason(201) },
+      ],
+    ];
+    for (const [label, columns] of refused) {
+      expect(() => insertGame(columns), label).toThrow(/CHECK constraint failed/);
+    }
+
+    for (const [player, team] of [
+      [1, "A"],
+      [2, "A"],
+      [3, "B"],
+      [4, "B"],
+    ] as const) {
+      sql.exec(
+        "INSERT INTO game_players (game_id, player_id, team, points, sinks) VALUES (1, ?, ?, 0, 0)",
+        player,
+        team,
+      );
+    }
+    sql.exec(
+      "INSERT INTO confirmations (game_id, player_id, revision, confirmed_at) VALUES (1, 2, 1, 0)",
+    );
+    // Player 5 isn't in game 1.
+    expect(() =>
+      sql.exec(
+        "INSERT INTO confirmations (game_id, player_id, revision, confirmed_at) VALUES (1, 5, 1, 0)",
+      ),
+    ).toThrow(/FOREIGN KEY constraint failed/);
   });
 });
 
