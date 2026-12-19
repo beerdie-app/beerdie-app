@@ -507,7 +507,7 @@ public/{app.js,sw.js,manifest.webmanifest,styles.css,offline.html,icons/}
 scripts/{build-assets.mjs,e2e.mjs,verify.sh,browser-test.sh}
 test/helpers/soft-authenticator.ts   # WebCrypto authenticator: makes "none" attestations and assertions
 test/**/*.test.ts
-test/browser/{smoke.spec.ts,playwright.config.ts,tsconfig.json}   # Chromium smoke test (Node)
+test/browser/{smoke,recovery}.spec.ts, device.ts, playwright.config.ts, tsconfig.json   # Chromium smoke test (Node); recovery.spec.ts added in S5
 docs/self-hosting.md, docs/ci/release.yml, README.md
 ```
 

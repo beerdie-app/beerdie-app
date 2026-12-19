@@ -19,9 +19,10 @@
 ## Forms and CSRF
 - `Referrer-Policy` stays `same-origin`. Under `no-referrer` browsers send `Origin: null`
   with a plain form POST, and `originCheck` refuses every form. Changing it is a finding.
-- A new `<form method="post">` without a case in `test/browser/smoke.spec.ts` is a
-  finding: API tests set their own `Origin` and body encoding, so only a browser shows
-  what the form sends.
+- A new `<form method="post">` without a case in `test/browser/*.spec.ts` is a finding:
+  API tests set their own `Origin` and body encoding, so only a browser shows what the
+  form sends. Most cases go in `smoke.spec.ts`; `recovery.spec.ts` runs after the
+  container restarts with a new `SETUP_TOKEN`.
 
 ## Queries
 - A query that runs on every request, sign-in, setup or invite redemption and filters or
@@ -37,6 +38,17 @@
   the route guard or the UI.
 - Responses from non-public routes carry `Cache-Control: private` and `Vary: Cookie`
   (set by the guard), so no shared cache replays one member's page to someone else.
+- An open link (invite or re-enroll) has the power of the account it reaches and of the
+  admin who issued it, as they are when it is used. When either changes, revoke the
+  affected links in the same transaction (`src/admin/access.ts`):
+  - links **for** a player, when their account gains power (promote), their passkeys are
+    replaced (re-enroll, recovery), or they are removed;
+  - links **by** a player, when they stop being admin (demote, remove) or their passkeys
+    are replaced (re-enroll, recovery).
+
+  A path that skips this, or has no test that an open link stops working, is a finding.
+  Sessions are exempt: the admin check reads the player's role and the session on every
+  write.
 
 ## Authentication
 - A new or changed check in `src/auth/**` that rejects a request needs a test that fails

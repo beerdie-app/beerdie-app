@@ -113,4 +113,5 @@ Node 26 with its bundled npm 11. Tests run inside workerd via `@cloudflare/vites
 - Docker here is rootless, so `scripts/browser-test.sh` runs the Playwright container as
   its root (which maps to you). On rootful Docker it passes `--user` instead.
 - API tests add an `Origin` header themselves, so they can't catch what a browser sends.
-  A new plain `<form method="post">` needs a case in `test/browser/smoke.spec.ts`.
+  A new plain `<form method="post">` needs a case in `test/browser/*.spec.ts`:
+  `smoke.spec.ts`, or `recovery.spec.ts` if it needs a rotated `SETUP_TOKEN`.

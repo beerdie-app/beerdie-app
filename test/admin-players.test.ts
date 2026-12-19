@@ -537,6 +537,33 @@ it("demoting or removing an admin revokes the links they created", async () => {
   ]);
 });
 
+it("re-enrolling revokes the links the player created", async () => {
+  // Whoever has the lost device may have made links with it, and they would outlive the
+  // re-enrollment that shut that device out.
+  const { league, admin, players } = await leagueWithPlayers(["Bo"]);
+  await expectRedirect(await promote(league, admin.cookie, 2), "/admin");
+  const byBo = await createInvite(league, players.Bo.cookie, "Eve");
+  const byAda = await createInvite(league, admin.cookie, "Fay");
+  const reenroll = await createReenroll(league, admin.cookie, 2);
+  for (const link of [byBo, byAda, reenroll]) expect(link.response.status).toBe(200);
+
+  league.clock.now = T0 + MINUTE;
+  expect((await acceptInvite(league, reenroll.token)).response.status).toBe(200);
+
+  const response = await startInvite(league, byBo.token);
+  expect(await response.json()).toEqual(INVALID_INVITE);
+  expect(response.status).toBe(403);
+  expect((await startInvite(league, byAda.token)).status).toBe(200);
+  expect(
+    await league.query(
+      "SELECT display_name, created_by, revoked_at FROM invites WHERE kind = 'new' AND used_at IS NULL",
+    ),
+  ).toEqual([
+    { display_name: "Eve", created_by: 2, revoked_at: T0 + MINUTE },
+    { display_name: "Fay", created_by: 1, revoked_at: null },
+  ]);
+});
+
 it("promoting a player revokes their open re-enroll link", async () => {
   // The link was issued for a member's account. Kept, it would hand whoever holds it an
   // admin account it was never meant to reach.
