@@ -934,7 +934,9 @@ npm run verify        # runs scripts/verify.sh
 3. Generates a throwaway `SETUP_TOKEN` (random per run, never a real credential). It
    starts the container on a fresh volume with
    `PUBLIC_ORIGIN=http://localhost:8080`.
-4. Runs `node scripts/e2e.mjs --base http://localhost:8080 --phase full`:
+4. Runs `node scripts/e2e.mjs --base http://localhost:8080 --phase full --state <file>`
+   (the state file carries `instanceId` and Ada's credential ID to later phases; added
+   in S5, 2026-12-19):
    - setup as Ada (soft authenticator), then 3 invites; Bo, Cy and Di enroll;
    - Ada submits A(Ada, Bo) 7–5 B(Cy, Di). Bo and Cy confirm, and standings are still
      empty;
@@ -946,10 +948,15 @@ npm run verify        # runs scripts/verify.sh
    - an admin export contains no credential fields, and is saved to a temp file.
 5. Restarts the container, then runs `--phase after-restart`: the sessions still work,
    `instanceId` is unchanged, and the standings are identical.
-6. Starts a second container on a fresh volume and runs `--phase import` with the saved
+6. Recreates the container on the same volume with a new throwaway `SETUP_TOKEN`, then
+   runs `--phase recover` with the same state file: `instanceId` is unchanged, Ada
+   recovers admin access with a new passkey, Ada's old passkey is refused, and `/setup`
+   is 404 again. It runs after step 5 because recovery ends Ada's sessions (added in
+   S5, 2026-12-19).
+7. Starts a second container on a fresh volume and runs `--phase import` with the saved
    export: setup with import, pick Ada, and the standings are identical.
-7. Starts `wrangler dev` on port 8787 and runs `--phase full` against it.
-8. Stops everything it started.
+8. Starts `wrangler dev` on port 8787 and runs `--phase full` against it.
+9. Stops everything it started.
 
 **Manual (once, before archiving):**
 
@@ -1161,8 +1168,8 @@ It does not build S1.
   material.
   - Depends on: S11, S12
   - Tests: "export includes every listed table", "export contains no passkey,
-    session, invite, challenge, meta, schema_migrations or user-handle fields",
-    "members cannot export"
+    session, invite, challenge, meta, setup_tokens, schema_migrations or user-handle
+    fields" (`setup_tokens` added in S5, 2026-12-19), "members cannot export"
   - Done when: the tests pass, and `e2e.mjs` saves an export against both runtimes.
 
 - [ ] **S15: Import during setup** — on a fresh instance, `/setup` accepts an export,
@@ -1188,8 +1195,16 @@ It does not build S1.
   - `scripts/verify.sh`.
   - Depends on: S1–S15
   - Tests: "e2e full phase passes in the container", "after-restart phase passes",
-    "import phase passes in a fresh container", "full phase passes on wrangler dev",
-    "browser smoke test passes" (§6 step 1), `zizmor docs/ci` reports nothing
+    "recover phase passes after a restart with a new token" (§6 step 6; added in S5,
+    2026-12-19), "import phase passes in a fresh container", "full phase passes on
+    wrangler dev", "browser smoke test passes" (§6 step 1), `zizmor docs/ci` reports
+    nothing
+  - Decide before building `after-restart` (noted in S5, 2026-12-19): checking that
+    sessions survive a restart needs a session cookie from `full` in the state file,
+    which is a working credential on disk. The S5 `recover` phase avoided the same
+    problem for the passkey by saving only its credential ID and user handle. A session
+    has no such stand-in. Suggested: save cookies only when `--base` is `localhost`, so
+    `full` run against a real deployment never leaves a live session on disk.
   - Done when: `npm run verify` exits 0 with its output shown, the manual Cloudflare
     Deploy-button run passes, and `e2e.mjs --phase health` passes through each HTTPS
     recipe. That last check is manual, since Tunnel and Serve need accounts. A
