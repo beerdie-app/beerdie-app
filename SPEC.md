@@ -1225,6 +1225,28 @@ It does not build S1.
     `confirmations` to `game_players` are part of what the import validates (§3.9).
     Without that, a file that breaks them would still roll back, but as a 500 rather
     than a message saying what is wrong.
+  - Note from S7 (2026-12-19): the import is the first writer of `rules` rows from
+    untrusted input. Migration 2's CHECK on `rules` lets `('points', NULL)` through,
+    since SQLite passes a CHECK that evaluates to NULL. If that row became the current
+    rules, `/admin` and the game form would 500 with no fix in the app.
+    - SQLite can't change a CHECK without rebuilding the table, so add a migration
+      (version 9) with three triggers on `rules`:
+      - `BEFORE INSERT` refusing `sink_rule = 'points' AND sink_points IS NULL`;
+      - `BEFORE UPDATE` and `BEFORE DELETE` refusing any change, so rows are immutable
+        at the database level, not only because no code changes them.
+    - Test each trigger. First check that Durable Object SQLite allows
+      `CREATE TRIGGER`.
+  - Note from S7 (2026-12-19), on what the import validates beyond those triggers:
+    - Check each `rules` row with `validateRules` (`src/games/validate.ts`), the check
+      the app applies to rules it writes. A file with `('points', NULL)` is then refused
+      with a message. Otherwise the trigger rolls it back as a 500.
+    - `audit_log.target` is plain text with no foreign key, so nothing in the database
+      checks it. Accept `rules:<id>` (added in S7) along with `player:<id>` and
+      `invite:<id>`, or every export from a league that changed its rules is refused.
+      Each `rules:<id>` and `player:<id>` must name a row in the file.
+    - Invites are never exported (§3.9), so an `invite:<id>` target never resolves after
+      an import. Accept it without a matching row. The audit page already shows the raw
+      target when the invite is missing (`src/admin/audit.ts`).
   - Depends on: S14, S5
   - Tests: "export → import → export round-trips", "imported standings are
     identical", each import rejection case in §5, "a rejected import leaves the
