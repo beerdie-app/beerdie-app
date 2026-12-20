@@ -931,7 +931,11 @@ real container instead.
   - an enum value is invalid;
   - added after S6 (2026-12-19): a game's columns contradict its status (a confirmation
     time on a pending game, a void without a reason);
-  - added after S6 (2026-12-19): a confirmation is by a player who isn't in the game.
+  - added after S6 (2026-12-19): a confirmation is by a player who isn't in the game;
+  - added after S8 (2026-12-20): a confirmed game lacks a player's confirmation at its
+    revision, or a pending game has every player's;
+  - added after S8 (2026-12-20): a dispute or void reason holds a bidi control, or
+    isn't as `parseReason` would store it.
 - A rejected import leaves the database empty (transaction rollback).
 
 **Browser (Chromium smoke test, `npm run test:browser`)**
@@ -1226,6 +1230,18 @@ It does not build S1.
 
 - [ ] **S12: Void confirmed games** — admins void a confirmed game with a required
   reason. It leaves all stats, shows as voided, and is audited.
+  - Note from S8 (2026-12-20): read the void reason with `parseReason`
+    (`src/games/validate.ts`), the parser for a dispute reason.
+    - It trims the reason, collapses whitespace runs, and counts code points, as the
+      column's CHECK does (≤ 200).
+    - It refuses control characters and bidi controls. A reason carrying its own U+2069
+      would close the `<bdi>` it is shown in, and an override after it would reorder the
+      text that follows (security review of S8).
+    - A dispute reason is optional, so `parseReason` turns a blank one into null. A void
+      reason is required: migration 8's CHECK refuses a void without one. So give
+      `parseReason` a required mode, so that a blank void reason gets a message rather
+      than a 500.
+    - Show the reason inside `<bdi>` on the game page, as the dispute reason is shown.
   - Depends on: S9
   - Tests: "void requires a reason", "voided game leaves standings", "voiding a
     non-confirmed game is 409", "members cannot void", "void writes an audit row"
@@ -1251,6 +1267,25 @@ It does not build S1.
   - Tests: "export includes every listed table", "export contains no passkey,
     session, invite, challenge, meta, setup_tokens, schema_migrations or user-handle
     fields" (`setup_tokens` added in S5, 2026-12-19), "members cannot export"
+  - Note from S8 (2026-12-20): decide what happens to free-text reasons before they leave
+    the system.
+    - What exists today:
+      - `games.dispute_reason` is free text a player wrote, and it outlives the dispute.
+      - An edit clears it, but a withdrawal or expiry keeps it.
+      - Anonymizing a player (§3.13 #18) doesn't touch it, even when the player wrote it
+        or it names them.
+      - S12's `void_reason` will behave the same way.
+    - Two decisions to make:
+      - Does the export carry the reasons as they are, or leave them out?
+      - Does anonymizing a player clear the reasons they wrote (`dispute_by`, from S12
+        `voided_by`)?
+    - Suggested default:
+      - Export them as they are. The export is personal data already: admins only, and
+        the README warns about it (§4, trust boundary 5).
+      - Have anonymizing clear the reasons the player wrote, since those are their own
+        words.
+      - A name inside someone else's reason can't be found reliably. Say so under §4
+        "Privacy" rather than promise it.
   - Done when: the tests pass, and `e2e.mjs` saves an export against both runtimes.
 
 - [ ] **S15: Import during setup** — on a fresh instance, `/setup` accepts an export,
@@ -1282,6 +1317,29 @@ It does not build S1.
     - Invites are never exported (§3.9), so an `invite:<id>` target never resolves after
       an import. Accept it without a matching row. The audit page already shows the raw
       target when the invite is missing (`src/admin/audit.ts`).
+  - Note from S8 (2026-12-20), on what the import validates beyond §3.9's list:
+    - **Confirmations must agree with the status.** In the app, every player of a game
+      has confirmed its current revision exactly when the game is `confirmed` or
+      `voided`: the fourth confirmation confirms the game in the same transaction. The
+      import must check this in both directions:
+      - A `confirmed` or `voided` game without every player's confirmation at its
+        revision would count in standings. That breaks the core invariant (CLAUDE.md).
+      - A `pending` or `disputed` game that already has every confirmation could never
+        be confirmed. A repeat confirm changes nothing (`confirmGame` in
+        `src/games/service.ts`), so the game would sit pending until it expired, and a
+        game everyone agreed on would never count.
+      - `expired` and `withdrawn` games have fewer than all confirmations too: only open
+        games can expire or be withdrawn.
+    - **Reasons pass `parseReason`** (`src/games/validate.ts`), unchanged. That covers
+      `dispute_reason` and, from S12, `void_reason`.
+      - Refuse a reason that `parseReason` refuses or would change: control or bidi
+        characters, untrimmed or uncollapsed whitespace, an empty string where the app
+        stores NULL.
+      - Otherwise a file could bring in the bidi controls the app refuses (security
+        review of S8).
+      - Reasons the app wrote come back unchanged, so the round trip still holds.
+    - Tests: one import rejection case each for a confirmed game missing a confirmation,
+      a pending game with every confirmation, and a reason with a bidi control.
   - Depends on: S14, S5
   - Tests: "export → import → export round-trips", "imported standings are
     identical", each import rejection case in §5, "a rejected import leaves the
