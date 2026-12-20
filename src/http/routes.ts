@@ -6,6 +6,7 @@ import {
   adminAnonymize,
   adminAnonymizePage,
   adminAudit,
+  adminChangeRules,
   adminCreateInvite,
   adminDemote,
   adminPage,
@@ -90,6 +91,7 @@ export const ROUTES: readonly Route[] = [
     access: "admin",
     handler: adminAnonymize,
   },
+  { method: "POST", path: "/admin/rules", access: "admin", handler: adminChangeRules },
   { method: "GET", path: "/admin/audit", access: "admin", handler: adminAudit },
 ];
 

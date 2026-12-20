@@ -1,9 +1,11 @@
-// The admin pages (SPEC.md §3.8): players and invites, and the audit log. Rules, seasons
-// and export arrive with their slices. Every action is a plain form post.
+// The admin pages (SPEC.md §3.8): players and invites, league rules, and the audit log.
+// Seasons and export arrive with their slices. Every action is a plain form post.
 import type { Context, Handler } from "hono";
 import { createInvite, createReenrollInvite, listOpenInvites, revokeInvite } from "../auth/invites";
+import { currentRules } from "../games/service";
+import { validateRules } from "../games/validate";
 import { type AppEnv, signedIn } from "../http/context";
-import { formFields } from "../http/form";
+import { formFields, wholeNumber } from "../http/form";
 import { listPlayers, listRemovedPlayers } from "../players";
 import {
   AdminPage,
@@ -11,6 +13,8 @@ import {
   AuditPage,
   InviteCreatedPage,
   RemovePlayerPage,
+  type RulesForm,
+  type RulesFormValues,
 } from "../views/admin";
 import { NO_PLAYER, type Refusal } from "./access";
 import { listAudit } from "./audit";
@@ -22,6 +26,7 @@ import {
   removalTarget,
   removePlayer,
 } from "./players";
+import { changeRules } from "./rules";
 
 // A refusal from the service's own admin check reads like the route guard's.
 function adminsOnly(c: Context<AppEnv>, refusal: Refusal) {
@@ -32,8 +37,9 @@ function renderAdmin(
   c: Context<AppEnv>,
   status: 200 | Refusal["status"],
   refusal?: {
-    error: string;
+    error?: string;
     displayName?: string;
+    rulesForm?: RulesForm;
   },
 ) {
   const player = signedIn(c);
@@ -45,6 +51,8 @@ function renderAdmin(
       players={listPlayers(c.var.league.sql)}
       removed={listRemovedPlayers(c.var.league.sql)}
       invites={listed.invites}
+      rules={currentRules(c.var.league.sql).rules}
+      rulesForm={refusal?.rulesForm}
       error={refusal?.error}
       displayName={refusal?.displayName}
     />,
@@ -166,6 +174,38 @@ export const adminAnonymize: Handler<AppEnv> = (c) => {
   const id = parseId(c.req.param("id"));
   const result = id === null ? NO_PLAYER : anonymizeRemoved(c.var.league, signedIn(c), id);
   if (!result.ok) return refused(c, result);
+  return c.redirect("/admin", 303);
+};
+
+// The rules form's fields as strings, trimmed; anything else (a file, a missing field) is "".
+function rulesFormValues(fields: Record<string, unknown>): RulesFormValues {
+  const value = (name: string) => {
+    const field = fields[name];
+    return typeof field === "string" ? field.trim() : "";
+  };
+  return {
+    target: value("target"),
+    winBy: value("winBy"),
+    sinkRule: value("sinkRule"),
+    sinkPoints: value("sinkPoints"),
+  };
+}
+
+export const adminChangeRules: Handler<AppEnv> = async (c) => {
+  const values = rulesFormValues(await formFields(c));
+  const parsed = validateRules({
+    target: wholeNumber(values.target),
+    winBy: wholeNumber(values.winBy),
+    sinkRule: values.sinkRule,
+    sinkPoints: wholeNumber(values.sinkPoints),
+  });
+  if (!parsed.ok) return renderAdmin(c, 400, { rulesForm: { values, errors: parsed.errors } });
+  const result = changeRules(c.var.league, signedIn(c), parsed.rules);
+  if (!result.ok) {
+    if (result.status === 403) return adminsOnly(c, result);
+    const errors = [{ field: "rules", message: result.error }];
+    return renderAdmin(c, result.status, { rulesForm: { values, errors } });
+  }
   return c.redirect("/admin", 303);
 };
 

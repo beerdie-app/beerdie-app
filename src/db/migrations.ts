@@ -1,5 +1,11 @@
 // Forward-only schema migrations, applied in order by migrate.ts. Never edit or reorder a
 // migration that has shipped: add a new one with the next version number.
+//
+// SQLite passes a CHECK, and skips a trigger's WHEN, when it evaluates to NULL. A CHECK
+// or WHEN that combines a nullable column with AND, OR or `=` tests that column with
+// IS NULL / IS NOT NULL, as the invites and games CHECKs do (migration 2's
+// rules.sink_points CHECK doesn't, and lets ('points', NULL) through), and gets a test
+// of its NULL case.
 
 export interface Migration {
   version: number;

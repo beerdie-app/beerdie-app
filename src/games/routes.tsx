@@ -4,10 +4,10 @@
 import type { Context, Handler } from "hono";
 import type { SessionPlayer } from "../auth/session";
 import { type AppEnv, signedIn } from "../http/context";
-import { formFields } from "../http/form";
+import { formFields, wholeNumber } from "../http/form";
 import { listPlayers } from "../players";
 import { GameForm, type GameFormValues } from "../views/games";
-import { submitGame } from "./service";
+import { currentRules, submitGame } from "./service";
 import { type FieldError, type GameInput, SLOTS, type Slot, type SlotInput } from "./validate";
 
 const FIELDS = [
@@ -18,14 +18,6 @@ const FIELDS = [
 
 // A player id as the form's select sends it: a positive integer, written plainly.
 const ID = /^[1-9][0-9]{0,14}$/;
-// A count as a number input sends it. Anything else is NaN, which the validator refuses
-// with the field's own message; so is a number out of range.
-const WHOLE = /^[0-9]{1,3}$/;
-
-function whole(value: string | undefined): number {
-  return value !== undefined && WHOLE.test(value) ? Number(value) : Number.NaN;
-}
-
 // The form's fields as strings, trimmed; anything else (a file, a missing field) is "".
 function entered(fields: Record<string, unknown>): GameFormValues {
   return Object.fromEntries(
@@ -40,15 +32,15 @@ function slotInput(values: GameFormValues, slot: Slot): SlotInput {
   const id = values[slot];
   return {
     playerId: id !== undefined && ID.test(id) ? Number(id) : null,
-    points: whole(values[`${slot}Points`]),
-    sinks: whole(values[`${slot}Sinks`]),
+    points: wholeNumber(values[`${slot}Points`]),
+    sinks: wholeNumber(values[`${slot}Sinks`]),
   };
 }
 
 function gameInput(values: GameFormValues): GameInput {
   return {
-    scoreA: whole(values.scoreA),
-    scoreB: whole(values.scoreB),
+    scoreA: wholeNumber(values.scoreA),
+    scoreB: wholeNumber(values.scoreB),
     slots: {
       a1: slotInput(values, "a1"),
       a2: slotInput(values, "a2"),
@@ -76,7 +68,12 @@ function renderForm(
 ) {
   c.status(status);
   return c.render(
-    <GameForm players={listPlayers(c.var.league.sql)} values={values} errors={errors} />,
+    <GameForm
+      players={listPlayers(c.var.league.sql)}
+      rules={currentRules(c.var.league.sql).rules}
+      values={values}
+      errors={errors}
+    />,
     { title: "Record a game", player: signedIn(c) },
   );
 }

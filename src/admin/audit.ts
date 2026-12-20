@@ -1,5 +1,7 @@
 // The audit log (SPEC.md §3.3, §4 "Logged"): admin actions and recoveries, written to the
 // database in the same transaction as the change they record.
+import { RULES_COLUMNS, type RulesRow, readRules } from "../games/service";
+import { describeRules } from "../games/validate";
 import type { LeagueContext } from "../http/context";
 import { type Actor, ADMINS_ONLY, type AdminResult, isAdmin } from "./access";
 
@@ -11,9 +13,10 @@ export type AuditAction =
   | "player.remove"
   | "player.anonymize"
   | "player.reenrolled"
-  | "admin.recover";
+  | "admin.recover"
+  | "rules.change";
 
-export type AuditTarget = `player:${number}` | `invite:${number}`;
+export type AuditTarget = `player:${number}` | `invite:${number}` | `rules:${number}`;
 
 export interface AuditRecord {
   at: number;
@@ -69,12 +72,21 @@ interface InviteName {
   name: string;
 }
 
-const TARGET = /^(player|invite):([1-9][0-9]*)$/;
+const TARGET = /^(player|invite|rules):([1-9][0-9]*)$/;
+type TargetTable = "player" | "invite" | "rules";
 
-function parseTarget(target: string): { table: "player" | "invite"; id: number } | null {
+function parseTarget(target: string): { table: TargetTable; id: number } | null {
   const match = TARGET.exec(target);
   if (!match) return null;
-  return { table: match[1] === "player" ? "player" : "invite", id: Number(match[2]) };
+  return { table: match[1] as TargetTable, id: Number(match[2]) };
+}
+
+// The ids of the shown entries' targets in one table.
+function targetIds(rows: readonly AuditRow[], table: TargetTable): number[] {
+  return rows.flatMap((row) => {
+    const target = parseTarget(row.target);
+    return target?.table === table ? [target.id] : [];
+  });
 }
 
 function parseDetail(detail: string): Record<string, unknown> {
@@ -111,10 +123,7 @@ export function listAudit(
       .toArray()
       .map((row) => [row.id, row.display_name]),
   );
-  const inviteIds = shown.flatMap((row) => {
-    const target = parseTarget(row.target);
-    return target?.table === "invite" ? [target.id] : [];
-  });
+  const inviteIds = targetIds(shown, "invite");
   const invites = new Map<number, InviteName>(
     sql
       .exec<{ id: number; kind: string; name: string | null }>(
@@ -128,11 +137,28 @@ export function listAudit(
       .map((row) => [row.id, { kind: row.kind, name: row.name ?? "?" }]),
   );
 
+  // A rules change reads as the rules it set.
+  const rules = new Map<number, string>(
+    sql
+      .exec<RulesRow>(
+        `SELECT ${RULES_COLUMNS} FROM rules WHERE id IN (SELECT value FROM json_each(?))`,
+        JSON.stringify(targetIds(shown, "rules")),
+      )
+      .toArray()
+      .flatMap((row) => {
+        const read = readRules(row);
+        return read ? [[row.id, describeRules(read)] as const] : [];
+      }),
+  );
+
   const playerName = (id: number) => players.get(id) ?? `player ${id}`;
   const entries = shown.map((row): AuditEntry => {
     const target = parseTarget(row.target);
     const invite = target?.table === "invite" ? invites.get(target.id) : undefined;
-    const name = target?.table === "player" ? playerName(target.id) : (invite?.name ?? row.target);
+    let name = row.target;
+    if (target?.table === "player") name = playerName(target.id);
+    else if (target?.table === "invite") name = invite?.name ?? row.target;
+    else if (target?.table === "rules") name = rules.get(target.id) ?? row.target;
     return {
       id: row.id,
       at: row.at,
@@ -171,6 +197,8 @@ function describe(
       return "re-enrolled with a new passkey";
     case "admin.recover":
       return `recovered admin access for ${name}`;
+    case "rules.change":
+      return `changed the rules to ${name}`;
     default:
       return `${action} ${name}`;
   }

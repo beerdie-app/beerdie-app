@@ -1,5 +1,5 @@
 import type { GameSummary } from "../games/service";
-import { type FieldError, MAX_SCORE, MAX_SINKS, type Slot } from "../games/validate";
+import { type FieldError, MAX_SCORE, MAX_SINKS, type Rules, type Slot } from "../games/validate";
 import type { ListedPlayer } from "../players";
 import { formatTime } from "./time";
 
@@ -15,7 +15,7 @@ const TEAMS = [
 const FORM_FIELD = /^(?:[ab][12](?:Points|Sinks)?|score[AB])$/;
 
 // The error beside a field, which the field points to with aria-describedby.
-function FieldMessage({ field, message }: { field: string; message: string | undefined }) {
+export function FieldMessage({ field, message }: { field: string; message: string | undefined }) {
   if (message === undefined) return null;
   return (
     <>
@@ -60,15 +60,32 @@ function NumberField({
   );
 }
 
+// The rules a game is recorded under, as the form explains them.
+function rulesSentence(rules: Rules): string {
+  const play = `First to ${rules.target}, win by ${rules.winBy}.`;
+  switch (rules.sinkRule) {
+    case "tally":
+      return `${play} Sinks are a tally only: they don't change the score.`;
+    case "points": {
+      const worth = rules.sinkPoints === 1 ? "1 point" : `${rules.sinkPoints} points`;
+      return `${play} A sink is worth ${worth}: count them in the player's points.`;
+    }
+    case "ends_game":
+      return `${play} A sink ends the game: the team that makes it wins, whatever the score. Enter the score as it stood when the sink was made.`;
+  }
+}
+
 // The record-a-game form (SPEC.md §3.5). Each player gets a row with their points and
 // sinks; each team its score, which their points must add up to. Errors about the game
-// as a whole (the score, who is playing, the open-game cap) go at the top.
+// as a whole (the score, who is playing, the sinks, the open-game cap) go at the top.
 export function GameForm({
   players,
+  rules,
   values,
   errors,
 }: {
   players: readonly ListedPlayer[];
+  rules: Rules;
   values: GameFormValues;
   errors: readonly FieldError[];
 }) {
@@ -84,10 +101,8 @@ export function GameForm({
   return (
     <>
       <h1>Record a game</h1>
-      <p>
-        Everyone in the game confirms it before it counts. Sinks are a tally only: they don't change
-        the score.
-      </p>
+      <p>Everyone in the game confirms it before it counts.</p>
+      <p>{rulesSentence(rules)}</p>
       {alerts.map((message) => (
         <p role="alert">{message}</p>
       ))}
