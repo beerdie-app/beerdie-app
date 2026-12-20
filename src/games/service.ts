@@ -1,14 +1,16 @@
-// Recording games (SPEC.md §3.5 "Submitting"), and what the home page and nav bar show of
-// open ones. A game counts only once all four players have confirmed its current
-// revision; confirming, rejecting, editing, withdrawing and expiry arrive with S8.
+// The game lifecycle (SPEC.md §3.5): recording a game, then confirming, rejecting, editing
+// and withdrawing it, and expiry. A game counts only once all four players have confirmed
+// its current revision. Also what the home page, the nav bar and a game's page show.
 import type { Actor } from "../admin/access";
 import { sessionLive } from "../auth/session";
 import type { LeagueContext } from "../http/context";
 import {
   type FieldError,
   type GameInput,
+  parseReason,
   type Rules,
   SLOTS,
+  type Team,
   teamOf,
   validateGame,
   validateRules,
@@ -18,12 +20,47 @@ import {
 export const GAME_TTL_MS = 7 * 86_400_000;
 // A submitter's open (pending or disputed) games (§3.13 #2).
 export const OPEN_GAME_CAP = 10;
-export const CAP_ERROR = `You have ${OPEN_GAME_CAP} games waiting for confirmation. Record another once some are confirmed.`;
+export const CAP_ERROR = `You have ${OPEN_GAME_CAP} games waiting for confirmation. Record another once one is confirmed, withdrawn or expired.`;
+
+export type GameStatus = "pending" | "disputed" | "confirmed" | "expired" | "withdrawn" | "voided";
+
+// Refusals. The route guard (src/http/routes.ts) gives the first three in the same words.
+export const NO_GAME = "There is no such game.";
+export const PLAYERS_ONLY = "Only the game's players can do that.";
+export const SUBMITTER_ONLY = "Only the player who recorded the game can do that.";
+export const STALE = "This game changed — review it again.";
+export const SUBMITTER_REJECTS = "You recorded this game: edit it or withdraw it instead.";
+
+// Why nothing more can happen to a game in this state; for confirming and rejecting, which
+// need a pending game, disputed too.
+const NOT_PENDING: Record<Exclude<GameStatus, "pending">, string> = {
+  disputed: "This game is disputed: the player who recorded it can edit or withdraw it.",
+  confirmed: "This game is already confirmed.",
+  expired: "This game has expired.",
+  withdrawn: "This game was withdrawn.",
+  voided: "This game was voided.",
+};
+
+export function isOpen(status: GameStatus): status is "pending" | "disputed" {
+  return status === "pending" || status === "disputed";
+}
+
+// Why a game can't be edited or withdrawn, or null if it can.
+export function closedReason(status: GameStatus): string | null {
+  return isOpen(status) ? null : NOT_PENDING[status];
+}
+
+const SIGN_IN = { ok: false, status: 401, error: "sign in first" } as const;
 
 export type SubmitResult =
   | { ok: true; id: number }
   | { ok: false; status: 400; errors: FieldError[] }
   | { ok: false; status: 401 | 429; error: string };
+
+export type GameActionResult =
+  | { ok: true }
+  | { ok: false; status: 400; errors: FieldError[] }
+  | { ok: false; status: 401 | 403 | 404 | 409; error: string };
 
 export interface RulesRow extends Record<string, SqlStorageValue> {
   id: number;
@@ -70,6 +107,15 @@ function currentSeasonId(sql: SqlStorage): number {
   return row.id;
 }
 
+// Lazy expiry (§3.1): there are no alarms, so every read of games runs this first. It
+// finds the open games through games_status. Binds `now` as ?1.
+export const EXPIRE_SQL = `UPDATE games SET status = 'expired'
+  WHERE status IN ('pending', 'disputed') AND expires_at <= ?1`;
+
+export function expireGames(sql: SqlStorage, now: number): void {
+  sql.exec(EXPIRE_SQL, now);
+}
+
 // A submitter's open games, through games_submitted_by. Binds the submitter as ?1.
 export const OPEN_GAME_COUNT_SQL = `SELECT COUNT(*) AS count FROM games
   WHERE submitted_by = ?1 AND status IN ('pending', 'disputed')`;
@@ -96,11 +142,13 @@ export const WAITING_COUNT_SQL = `SELECT COUNT(*) AS count
         AND confirmations.revision = games.revision
     )`;
 
-// The player's open games, latest first.
+// The player's open games, latest first, with who disputed each disputed one.
 export const OPEN_GAMES_SQL = `SELECT games.id, games.status, games.revision, games.score_a,
-    games.score_b, games.played_at, submitter.display_name AS submitted_by
+    games.score_b, games.played_at, submitter.display_name AS submitted_by,
+    disputer.display_name AS disputed_by
   FROM ${PLAYER_IN_OPEN_GAME}
   JOIN players AS submitter ON submitter.id = games.submitted_by
+  LEFT JOIN players AS disputer ON disputer.id = games.dispute_by
   WHERE games.status IN ('pending', 'disputed')
   ORDER BY games.updated_at DESC, games.id DESC`;
 
@@ -115,6 +163,28 @@ export const OPEN_GAME_PLAYERS_SQL = `SELECT everyone.game_id, everyone.player_i
   WHERE games.status IN ('pending', 'disputed')
   ORDER BY players.display_name_key, players.id`;
 
+// How many confirmed games the home page lists.
+export const RECENT_RESULTS = 10;
+
+// The league's latest confirmed games, newest first. Ids follow the order games were
+// recorded, so walking games_status backwards from the newest needs no sort.
+const RECENT_GAME_IDS = `SELECT id FROM games WHERE status = 'confirmed'
+  ORDER BY id DESC LIMIT ${RECENT_RESULTS}`;
+
+export const RECENT_RESULTS_SQL = `SELECT games.id, games.status, games.revision, games.score_a,
+    games.score_b, games.played_at, submitter.display_name AS submitted_by,
+    NULL AS disputed_by
+  FROM games CROSS JOIN players AS submitter ON submitter.id = games.submitted_by
+  WHERE games.status = 'confirmed'
+  ORDER BY games.id DESC LIMIT ${RECENT_RESULTS}`;
+
+// Everyone in those games. Confirmed games need no confirmation column.
+export const RECENT_PLAYERS_SQL = `SELECT game_players.game_id, game_players.player_id,
+    game_players.team, players.display_name, NULL AS confirmed_revision
+  FROM game_players JOIN players ON players.id = game_players.player_id
+  WHERE game_players.game_id IN (${RECENT_GAME_IDS})
+  ORDER BY players.display_name_key, players.id`;
+
 // Which of the chosen players are active. At most four ids, so four placeholders.
 function activeAmong(sql: SqlStorage, ids: readonly number[]): Set<number> {
   if (ids.length === 0) return new Set();
@@ -127,23 +197,61 @@ function activeAmong(sql: SqlStorage, ids: readonly number[]): Set<number> {
   return new Set(rows.map(({ id }) => id));
 }
 
+function chosenPlayers(input: GameInput): number[] {
+  return SLOTS.map((slot) => input.slots[slot].playerId).filter((id): id is number => id !== null);
+}
+
+// The game's four players, their teams, points and sinks. `input` has been validated.
+function insertLineup(sql: SqlStorage, gameId: number, input: GameInput): void {
+  for (const slot of SLOTS) {
+    const { playerId, points, sinks } = input.slots[slot];
+    sql.exec(
+      "INSERT INTO game_players (game_id, player_id, team, points, sinks) VALUES (?, ?, ?, ?, ?)",
+      gameId,
+      playerId,
+      teamOf(slot),
+      points,
+      sinks,
+    );
+  }
+}
+
+// A player's confirmation of a revision. A player has one row per game: a newer revision
+// replaces an older one (an imported game can carry one, §3.9; an edit deletes them all).
+function recordConfirmation(
+  sql: SqlStorage,
+  gameId: number,
+  playerId: number,
+  revision: number,
+  now: number,
+): void {
+  sql.exec(
+    `INSERT INTO confirmations (game_id, player_id, revision, confirmed_at) VALUES (?, ?, ?, ?)
+     ON CONFLICT (game_id, player_id)
+       DO UPDATE SET revision = excluded.revision, confirmed_at = excluded.confirmed_at`,
+    gameId,
+    playerId,
+    revision,
+    now,
+  );
+}
+
 // Records a game: pending at revision 1, in the current season under the current rules,
 // with the submitter's own confirmation. The checks and the writes are one transaction.
 export function submitGame(league: LeagueContext, actor: Actor, input: GameInput): SubmitResult {
   return league.storage.transactionSync((): SubmitResult => {
     const { sql } = league;
     const now = league.now();
-    if (!sessionLive(sql, actor, now)) return { ok: false, status: 401, error: "sign in first" };
+    if (!sessionLive(sql, actor, now)) return SIGN_IN;
+    // Expired games free their places under the cap.
+    expireGames(sql, now);
     if (openGameCount(sql, actor.id) >= OPEN_GAME_CAP) {
       return { ok: false, status: 429, error: CAP_ERROR };
     }
-    const chosen = SLOTS.map((slot) => input.slots[slot].playerId).filter(
-      (id): id is number => id !== null,
-    );
     const { id: rulesId, rules } = currentRules(sql);
     const result = validateGame(input, rules, {
       submitterId: actor.id,
-      activeIds: activeAmong(sql, chosen),
+      activeIds: activeAmong(sql, chosenPlayers(input)),
     });
     if (!result.ok) return { ok: false, status: 400, errors: result.errors };
 
@@ -163,34 +271,229 @@ export function submitGame(league: LeagueContext, actor: Actor, input: GameInput
         result.winner,
       )
       .one();
-    for (const slot of SLOTS) {
-      const { playerId, points, sinks } = input.slots[slot];
-      sql.exec(
-        "INSERT INTO game_players (game_id, player_id, team, points, sinks) VALUES (?, ?, ?, ?, ?)",
-        id,
-        playerId,
-        teamOf(slot),
-        points,
-        sinks,
-      );
-    }
-    sql.exec(
-      "INSERT INTO confirmations (game_id, player_id, revision, confirmed_at) VALUES (?, ?, 1, ?)",
-      id,
-      actor.id,
-      now,
-    );
+    insertLineup(sql, id, input);
+    recordConfirmation(sql, id, actor.id, 1, now);
     return { ok: true, id };
   });
 }
 
+interface GameRow extends Record<string, SqlStorageValue> {
+  id: number;
+  status: GameStatus;
+  revision: number;
+  submitted_by: number;
+}
+
+function findGame(sql: SqlStorage, gameId: number): GameRow | null {
+  return (
+    sql
+      .exec<GameRow>("SELECT id, status, revision, submitted_by FROM games WHERE id = ?", gameId)
+      .toArray()[0] ?? null
+  );
+}
+
+function playsIn(sql: SqlStorage, gameId: number, playerId: number): boolean {
+  return (
+    sql
+      .exec("SELECT 1 FROM game_players WHERE game_id = ? AND player_id = ?", gameId, playerId)
+      .toArray().length > 0
+  );
+}
+
+export type GameRole = "participant" | "submitter";
+
+// The game, if the player may act on it in this role: as one of its players, or as the one
+// who recorded it (who is always one of them).
+function gameFor(
+  sql: SqlStorage,
+  gameId: number | null,
+  playerId: number,
+  role: GameRole,
+): { ok: true; game: GameRow } | { ok: false; status: 403 | 404; error: string } {
+  const game = gameId === null ? null : findGame(sql, gameId);
+  if (!game) return { ok: false, status: 404, error: NO_GAME };
+  if (role === "submitter" && game.submitted_by !== playerId) {
+    return { ok: false, status: 403, error: SUBMITTER_ONLY };
+  }
+  if (role === "participant" && !playsIn(sql, game.id, playerId)) {
+    return { ok: false, status: 403, error: PLAYERS_ONLY };
+  }
+  return { ok: true, game };
+}
+
+// The route guard's check for participant and submitter routes (SPEC.md §3.4): null if the
+// player may go on, else why not. Each action checks again inside its transaction, since
+// an edit can change who plays while a request's body is still arriving.
+export function gameAccess(
+  sql: SqlStorage,
+  gameId: number | null,
+  playerId: number,
+  role: GameRole,
+): { status: 403 | 404; error: string } | null {
+  const access = gameFor(sql, gameId, playerId, role);
+  return access.ok ? null : access;
+}
+
+// Each action is one transaction: the session, expiry, the checks and the writes.
+function gameAction(
+  league: LeagueContext,
+  actor: Actor,
+  gameId: number,
+  role: GameRole,
+  act: (game: GameRow, now: number) => GameActionResult,
+): GameActionResult {
+  return league.storage.transactionSync((): GameActionResult => {
+    const { sql } = league;
+    const now = league.now();
+    if (!sessionLive(sql, actor, now)) return SIGN_IN;
+    expireGames(sql, now);
+    const access = gameFor(sql, gameId, actor.id, role);
+    return access.ok ? act(access.game, now) : access;
+  });
+}
+
+function conflict(error: string): GameActionResult {
+  return { ok: false, status: 409, error };
+}
+
+// Confirms the revision the player saw (§3.5 "Confirming"). Confirming again is no
+// change. The fourth confirmation confirms the game, in the same transaction.
+export function confirmGame(
+  league: LeagueContext,
+  actor: Actor,
+  gameId: number,
+  revision: number | null,
+): GameActionResult {
+  return gameAction(league, actor, gameId, "participant", (game, now) => {
+    const { sql } = league;
+    const mine = sql
+      .exec<{ revision: number }>(
+        "SELECT revision FROM confirmations WHERE game_id = ? AND player_id = ?",
+        game.id,
+        actor.id,
+      )
+      .toArray()[0];
+    if (revision === game.revision && mine?.revision === game.revision) return { ok: true };
+    if (game.status !== "pending") return conflict(NOT_PENDING[game.status]);
+    if (revision !== game.revision) return conflict(STALE);
+
+    recordConfirmation(sql, game.id, actor.id, game.revision, now);
+    const { confirmed, players } = sql
+      .exec<{ confirmed: number; players: number }>(
+        `SELECT
+           (SELECT COUNT(*) FROM confirmations WHERE game_id = ?1 AND revision = ?2) AS confirmed,
+           (SELECT COUNT(*) FROM game_players WHERE game_id = ?1) AS players`,
+        game.id,
+        game.revision,
+      )
+      .one();
+    if (confirmed === players) {
+      sql.exec(
+        "UPDATE games SET status = 'confirmed', confirmed_at = ? WHERE id = ?",
+        now,
+        game.id,
+      );
+    }
+    return { ok: true };
+  });
+}
+
+// Disputes the revision the player saw (§3.5 "Rejecting"), with an optional reason. The
+// expiry isn't extended, and the confirmations stand until the submitter edits it.
+export function rejectGame(
+  league: LeagueContext,
+  actor: Actor,
+  gameId: number,
+  revision: number | null,
+  reason: string,
+): GameActionResult {
+  return gameAction(league, actor, gameId, "participant", (game) => {
+    if (game.submitted_by === actor.id) {
+      return { ok: false, status: 403, error: SUBMITTER_REJECTS };
+    }
+    if (game.status !== "pending") return conflict(NOT_PENDING[game.status]);
+    if (revision !== game.revision) return conflict(STALE);
+    const parsed = parseReason(reason);
+    if (!parsed.ok) return { ok: false, status: 400, errors: [parsed.error] };
+    league.sql.exec(
+      "UPDATE games SET status = 'disputed', dispute_by = ?, dispute_reason = ? WHERE id = ?",
+      actor.id,
+      parsed.reason,
+      game.id,
+    );
+    return { ok: true };
+  });
+}
+
+// Replaces the game with the submitter's correction (§3.5 "Editing"), validated against
+// the current rules: a new revision, pending again with only the submitter's
+// confirmation, and another 7 days. played_at and the season stay.
+export function editGame(
+  league: LeagueContext,
+  actor: Actor,
+  gameId: number,
+  revision: number | null,
+  input: GameInput,
+): GameActionResult {
+  return gameAction(league, actor, gameId, "submitter", (game, now) => {
+    const { sql } = league;
+    const closed = closedReason(game.status);
+    if (closed !== null) return conflict(closed);
+    if (revision !== game.revision) return conflict(STALE);
+    const { id: rulesId, rules } = currentRules(sql);
+    const result = validateGame(input, rules, {
+      submitterId: actor.id,
+      activeIds: activeAmong(sql, chosenPlayers(input)),
+    });
+    if (!result.ok) return { ok: false, status: 400, errors: result.errors };
+
+    // Confirmations first: their foreign key refers to the game_players rows.
+    sql.exec("DELETE FROM confirmations WHERE game_id = ?", game.id);
+    sql.exec("DELETE FROM game_players WHERE game_id = ?", game.id);
+    const next = game.revision + 1;
+    sql.exec(
+      `UPDATE games SET status = 'pending', revision = ?, rules_id = ?, score_a = ?,
+         score_b = ?, winner = ?, dispute_by = NULL, dispute_reason = NULL, updated_at = ?,
+         expires_at = ?
+       WHERE id = ?`,
+      next,
+      rulesId,
+      input.scoreA,
+      input.scoreB,
+      result.winner,
+      now,
+      now + GAME_TTL_MS,
+      game.id,
+    );
+    insertLineup(sql, game.id, input);
+    recordConfirmation(sql, game.id, actor.id, next, now);
+    return { ok: true };
+  });
+}
+
+// Takes back an open game (§3.5 "Withdrawing"). Its rows stay, as the record of it.
+export function withdrawGame(
+  league: LeagueContext,
+  actor: Actor,
+  gameId: number,
+): GameActionResult {
+  return gameAction(league, actor, gameId, "submitter", (game) => {
+    const closed = closedReason(game.status);
+    if (closed !== null) return conflict(closed);
+    league.sql.exec("UPDATE games SET status = 'withdrawn' WHERE id = ?", game.id);
+    return { ok: true };
+  });
+}
+
 // The count of games waiting for the player, in the nav bar on every member page.
-export function waitingCount(sql: SqlStorage, playerId: number): number {
-  return sql.exec<{ count: number }>(WAITING_COUNT_SQL, playerId).one().count;
+export function waitingCount(league: LeagueContext, playerId: number): number {
+  expireGames(league.sql, league.now());
+  return league.sql.exec<{ count: number }>(WAITING_COUNT_SQL, playerId).one().count;
 }
 
 export interface GameSummary {
   id: number;
+  status: GameStatus;
   scoreA: number;
   scoreB: number;
   // Display names, alphabetically within each team.
@@ -200,23 +503,26 @@ export interface GameSummary {
   playedAt: number;
   // Who has yet to confirm the current revision.
   unconfirmed: string[];
+  // Who disputed it, if it is disputed.
+  disputedBy: string | null;
 }
 
 export interface OpenGames {
   // Pending games waiting for the player's confirmation, latest first.
   waiting: GameSummary[];
-  // The player's other open games: confirmed by them, waiting for others.
+  // The player's other open games: confirmed by them or disputed, waiting for others.
   others: GameSummary[];
 }
 
-interface OpenGameRow extends Record<string, SqlStorageValue> {
+interface SummaryRow extends Record<string, SqlStorageValue> {
   id: number;
-  status: string;
+  status: GameStatus;
   revision: number;
   score_a: number;
   score_b: number;
   played_at: number;
   submitted_by: string;
+  disputed_by: string | null;
 }
 
 interface ParticipantRow extends Record<string, SqlStorageValue> {
@@ -227,32 +533,175 @@ interface ParticipantRow extends Record<string, SqlStorageValue> {
   confirmed_revision: number | null;
 }
 
-// The open games the player is in, for the home page: the ones waiting for them, and
-// the rest. Two queries, whatever the number of games: the games, then everyone in them.
-export function openGamesFor(sql: SqlStorage, playerId: number): OpenGames {
-  const games = sql.exec<OpenGameRow>(OPEN_GAMES_SQL, playerId).toArray();
+// Two queries, whatever the number of games: the games, then everyone in them.
+function summaries(
+  games: readonly SummaryRow[],
+  participants: Iterable<ParticipantRow>,
+): { game: SummaryRow; inGame: ParticipantRow[]; summary: GameSummary }[] {
   const byGame = new Map<number, ParticipantRow[]>();
-  for (const row of sql.exec<ParticipantRow>(OPEN_GAME_PLAYERS_SQL, playerId)) {
+  for (const row of participants) {
     byGame.set(row.game_id, [...(byGame.get(row.game_id) ?? []), row]);
   }
-
-  const open: OpenGames = { waiting: [], others: [] };
-  for (const game of games) {
+  return games.map((game) => {
     const inGame = byGame.get(game.id) ?? [];
-    const confirmed = (row: ParticipantRow) => row.confirmed_revision === game.revision;
-    const summary: GameSummary = {
-      id: game.id,
-      scoreA: game.score_a,
-      scoreB: game.score_b,
-      teamA: inGame.filter(({ team }) => team === "A").map(({ display_name }) => display_name),
-      teamB: inGame.filter(({ team }) => team === "B").map(({ display_name }) => display_name),
-      submittedBy: game.submitted_by,
-      playedAt: game.played_at,
-      unconfirmed: inGame.filter((row) => !confirmed(row)).map(({ display_name }) => display_name),
+    const names = (rows: ParticipantRow[]) => rows.map(({ display_name }) => display_name);
+    return {
+      game,
+      inGame,
+      summary: {
+        id: game.id,
+        status: game.status,
+        scoreA: game.score_a,
+        scoreB: game.score_b,
+        teamA: names(inGame.filter(({ team }) => team === "A")),
+        teamB: names(inGame.filter(({ team }) => team === "B")),
+        submittedBy: game.submitted_by,
+        playedAt: game.played_at,
+        unconfirmed: names(inGame.filter((row) => row.confirmed_revision !== game.revision)),
+        disputedBy: game.disputed_by,
+      },
     };
+  });
+}
+
+// The open games the player is in, for the home page: the ones waiting for them, and
+// the rest.
+export function openGamesFor(league: LeagueContext, playerId: number): OpenGames {
+  const { sql } = league;
+  expireGames(sql, league.now());
+  const open: OpenGames = { waiting: [], others: [] };
+  for (const { game, inGame, summary } of summaries(
+    sql.exec<SummaryRow>(OPEN_GAMES_SQL, playerId).toArray(),
+    sql.exec<ParticipantRow>(OPEN_GAME_PLAYERS_SQL, playerId),
+  )) {
     const mine = inGame.find(({ player_id }) => player_id === playerId);
-    const waiting = game.status === "pending" && mine !== undefined && !confirmed(mine);
+    const waiting =
+      game.status === "pending" && mine !== undefined && mine.confirmed_revision !== game.revision;
     (waiting ? open.waiting : open.others).push(summary);
   }
   return open;
+}
+
+// The league's latest confirmed games, newest first, for the home page.
+export function recentResults(sql: SqlStorage): GameSummary[] {
+  return summaries(
+    sql.exec<SummaryRow>(RECENT_RESULTS_SQL).toArray(),
+    sql.exec<ParticipantRow>(RECENT_PLAYERS_SQL),
+  ).map(({ summary }) => summary);
+}
+
+export interface GamePlayer {
+  id: number;
+  name: string;
+  team: Team;
+  points: number;
+  sinks: number;
+  // Whether they confirmed the current revision.
+  confirmed: boolean;
+}
+
+// A game as its page shows it (§3.8 "/games/:id").
+export interface GameDetail {
+  id: number;
+  status: GameStatus;
+  revision: number;
+  scoreA: number;
+  scoreB: number;
+  winner: Team;
+  submitter: { id: number; name: string };
+  playedAt: number;
+  expiresAt: number;
+  confirmedAt: number | null;
+  // The rules it was recorded (or last edited) under; null if this version can't read them.
+  rules: Rules | null;
+  dispute: { by: string; reason: string | null } | null;
+  // Team A, then team B, each alphabetically.
+  players: GamePlayer[];
+}
+
+interface DetailRow extends Record<string, SqlStorageValue> {
+  id: number;
+  status: GameStatus;
+  revision: number;
+  score_a: number;
+  score_b: number;
+  winner: Team;
+  submitted_by: number;
+  submitter_name: string;
+  played_at: number;
+  expires_at: number;
+  confirmed_at: number | null;
+  rules_id: number;
+  dispute_reason: string | null;
+  disputer_name: string | null;
+}
+
+interface DetailPlayerRow extends Record<string, SqlStorageValue> {
+  player_id: number;
+  display_name: string;
+  team: Team;
+  points: number;
+  sinks: number;
+  confirmed_revision: number | null;
+}
+
+// Any member may read any game. Expiry runs first, as before any read of games.
+export function gameDetail(league: LeagueContext, gameId: number): GameDetail | null {
+  const { sql } = league;
+  expireGames(sql, league.now());
+  const game = sql
+    .exec<DetailRow>(
+      `SELECT games.id, games.status, games.revision, games.score_a, games.score_b,
+         games.winner, games.submitted_by, submitter.display_name AS submitter_name,
+         games.played_at, games.expires_at, games.confirmed_at, games.rules_id,
+         games.dispute_reason, disputer.display_name AS disputer_name
+       FROM games
+       JOIN players AS submitter ON submitter.id = games.submitted_by
+       LEFT JOIN players AS disputer ON disputer.id = games.dispute_by
+       WHERE games.id = ?`,
+      gameId,
+    )
+    .toArray()[0];
+  if (!game) return null;
+  const rulesRow = sql
+    .exec<RulesRow>(`SELECT ${RULES_COLUMNS} FROM rules WHERE id = ?`, game.rules_id)
+    .toArray()[0];
+  const players = sql
+    .exec<DetailPlayerRow>(
+      `SELECT game_players.player_id, players.display_name, game_players.team,
+         game_players.points, game_players.sinks, confirmations.revision AS confirmed_revision
+       FROM game_players
+       JOIN players ON players.id = game_players.player_id
+       LEFT JOIN confirmations ON confirmations.game_id = game_players.game_id
+         AND confirmations.player_id = game_players.player_id
+       WHERE game_players.game_id = ?
+       ORDER BY game_players.team, players.display_name_key, players.id`,
+      gameId,
+    )
+    .toArray();
+  return {
+    id: game.id,
+    status: game.status,
+    revision: game.revision,
+    scoreA: game.score_a,
+    scoreB: game.score_b,
+    winner: game.winner,
+    submitter: { id: game.submitted_by, name: game.submitter_name },
+    playedAt: game.played_at,
+    expiresAt: game.expires_at,
+    confirmedAt: game.confirmed_at,
+    rules: rulesRow ? readRules(rulesRow) : null,
+    dispute:
+      game.status === "disputed" && game.disputer_name !== null
+        ? { by: game.disputer_name, reason: game.dispute_reason }
+        : null,
+    players: players.map((row) => ({
+      id: row.player_id,
+      name: row.display_name,
+      team: row.team,
+      points: row.points,
+      sinks: row.sinks,
+      confirmed: row.confirmed_revision === game.revision,
+    })),
+  };
 }

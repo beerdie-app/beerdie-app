@@ -1,13 +1,13 @@
 import type { Handler } from "hono";
-import { openGamesFor } from "../games/service";
+import { openGamesFor, recentResults } from "../games/service";
 import { type AppEnv, signedIn } from "../http/context";
 import { GameList } from "./games";
 
-// The members-only home page (SPEC.md §3.8): the games waiting for your confirmation, and
-// your other open games. Recent results arrive with confirmed games (S8).
+// The members-only home page (SPEC.md §3.8): the games waiting for your confirmation, your
+// other open games, and the league's latest results.
 export const home: Handler<AppEnv> = (c) => {
   const player = signedIn(c);
-  const { waiting, others } = openGamesFor(c.var.league.sql, player.id);
+  const { waiting, others } = openGamesFor(c.var.league, player.id);
   return c.render(
     <>
       <h1>Home</h1>
@@ -24,7 +24,11 @@ export const home: Handler<AppEnv> = (c) => {
       </section>
       <section id="open">
         <h2>Your open games</h2>
-        <GameList games={others} empty="No other open games." showUnconfirmed />
+        <GameList games={others} empty="No other open games." showProgress />
+      </section>
+      <section id="recent">
+        <h2>Recent results</h2>
+        <GameList games={recentResults(c.var.league.sql)} empty="No confirmed games yet." />
       </section>
     </>,
     { title: "Home", player },

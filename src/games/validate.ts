@@ -371,3 +371,37 @@ export function validateRules(input: RulesInput): RulesValidation {
     sinkRule === "points" ? { target, winBy, sinkRule, sinkPoints } : { target, winBy, sinkRule };
   return { ok: true, rules };
 }
+
+// A dispute's reason (SPEC.md §3.5). Optional, and at most 200 characters, counted in code
+// points as SQLite's length() counts them in the column's CHECK.
+export const MAX_REASON_LENGTH = 200;
+
+export type ReasonParse = { ok: true; reason: string | null } | { ok: false; error: FieldError };
+
+// Control characters (and lone surrogates) have no business in a line of text, and nor
+// do bidi controls. The game page shows the reason inside <bdi>, but a reason carrying its
+// own U+2069 would close that isolate early, and an override after it (U+202E) would
+// reorder whatever follows. Plain right-to-left text needs none: <bdi> sets its direction.
+const CONTROL = /[\p{Cc}\p{Cs}\p{Bidi_Control}]/u;
+
+// The reason as entered: trimmed, with runs of whitespace (a pasted newline too) collapsed
+// to one space, since it shows on one line. A blank reason is none.
+export function parseReason(value: string): ReasonParse {
+  const reason = value.trim().replace(/\s+/gu, " ");
+  if (CONTROL.test(reason)) {
+    return {
+      ok: false,
+      error: { field: "reason", message: "The reason must not contain control characters." },
+    };
+  }
+  if ([...reason].length > MAX_REASON_LENGTH) {
+    return {
+      ok: false,
+      error: {
+        field: "reason",
+        message: `The reason must be ${MAX_REASON_LENGTH} characters or fewer.`,
+      },
+    };
+  }
+  return { ok: true, reason: reason === "" ? null : reason };
+}

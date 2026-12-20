@@ -5,9 +5,16 @@ import { runInDurableObject } from "cloudflare:test";
 import { expect, it } from "vitest";
 import { submitGame } from "../src/games/service";
 import {
+  expectRedirect,
+  get,
+  IDS,
+  section,
+  selectOptions,
+  submit,
+  waitingBadge,
+} from "./helpers/games";
+import {
   DAY,
-  type FetchInit,
-  formPost,
   leagueContext,
   leagueWithPlayers,
   MINUTE,
@@ -16,69 +23,6 @@ import {
   T0,
   type TestLeague,
 } from "./helpers/league";
-
-// Ada is player 1; Bo, Cy and Di are 2, 3 and 4 (leagueWithPlayers).
-const IDS = { Ada: "1", Bo: "2", Cy: "3", Di: "4" } as const;
-
-// The record-a-game form as a browser posts it: A(Ada 4, Bo 3) 7–5 B(Cy 3, Di 2), no
-// sinks, unless `fields` says otherwise.
-function gameForm(fields: Record<string, string> = {}, cookie?: string): FetchInit {
-  return formPost(
-    {
-      a1: IDS.Ada,
-      a1Points: "4",
-      a1Sinks: "0",
-      a2: IDS.Bo,
-      a2Points: "3",
-      a2Sinks: "0",
-      scoreA: "7",
-      b1: IDS.Cy,
-      b1Points: "3",
-      b1Sinks: "0",
-      b2: IDS.Di,
-      b2Points: "2",
-      b2Sinks: "0",
-      scoreB: "5",
-      ...fields,
-    },
-    cookie,
-  );
-}
-
-function submit(league: TestLeague, cookie: string, fields: Record<string, string> = {}) {
-  return league.fetch("/games", gameForm(fields, cookie));
-}
-
-function get(league: TestLeague, path: string, cookie: string): Promise<Response> {
-  return league.fetch(path, { headers: { Cookie: cookie } });
-}
-
-async function expectRedirect(response: Response, location: string) {
-  await response.arrayBuffer();
-  expect(response.status).toBe(303);
-  expect(response.headers.get("location")).toBe(location);
-}
-
-// The inner HTML of the element with this id, up to its closing tag.
-function section(html: string, id: string): string {
-  const match = new RegExp(`<section id="${id}">(.*?)</section>`, "s").exec(html);
-  if (!match?.[1]) throw new Error(`no section #${id}`);
-  return match[1];
-}
-
-// The nav bar's count of games waiting for the signed-in player.
-function waitingBadge(html: string): string | undefined {
-  return /<a href="\/#waiting" data-waiting="(\d+)">\1 waiting<\/a>/.exec(html)?.[1];
-}
-
-// The option values in a select, and which one is selected.
-function selectOptions(html: string, name: string) {
-  const select = new RegExp(`<select name="${name}"[^>]*>(.*?)</select>`, "s").exec(html)?.[1];
-  if (select === undefined) throw new Error(`no select ${name}`);
-  return [...select.matchAll(/<option value="([^"]*)"( selected="")?>([^<]*)<\/option>/g)].map(
-    ([, value, selected, label]) => ({ value, label, selected: selected !== undefined }),
-  );
-}
 
 async function gameCount(league: TestLeague): Promise<number> {
   const [row] = await league.query<{ count: number }>("SELECT COUNT(*) AS count FROM games");
@@ -150,7 +94,7 @@ it("11th open game is 429", async () => {
   const eleventh = await submit(league, admin.cookie);
   expect(eleventh.status).toBe(429);
   expect(await eleventh.text()).toContain(
-    "You have 10 games waiting for confirmation. Record another once some are confirmed.",
+    "You have 10 games waiting for confirmation. Record another once one is confirmed, withdrawn or expired.",
   );
   expect(await gameCount(league)).toBe(10);
 
@@ -175,7 +119,7 @@ it("pending game appears in the other three's waiting list and badge", async () 
   for (const name of ["Bo", "Cy", "Di"] as const) {
     const { cookie } = players[name];
     const home = await (await get(league, "/", cookie)).text();
-    expect(section(home, "waiting"), name).toContain(`<li>${line}</li>`);
+    expect(section(home, "waiting"), name).toContain(`<li><a href="/games/1">${line}</a></li>`);
     expect(section(home, "open"), name).toContain("No other open games.");
     expect(waitingBadge(home), name).toBe("1");
     // On every member page, not only home.
@@ -184,7 +128,9 @@ it("pending game appears in the other three's waiting list and badge", async () 
 
   const home = await (await get(league, "/", admin.cookie)).text();
   expect(section(home, "waiting")).toContain("Nothing is waiting for you.");
-  expect(section(home, "open")).toContain(`<li>${line} · waiting for Bo, Cy and Di</li>`);
+  expect(section(home, "open")).toContain(
+    `<li><a href="/games/1">${line} · waiting for Bo, Cy and Di</a></li>`,
+  );
   expect(home).toContain('<a href="/games/new">Record a game</a>');
   expect(waitingBadge(home)).toBe("0");
 });

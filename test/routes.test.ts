@@ -1,5 +1,7 @@
 // SPEC.md §3.4 "Authorization": every route declares an access level, and a walk of the
 // route table checks each level against an anonymous, a member and an admin request.
+// Participant and submitter routes are resolved per game: the walk's game 1 is one the
+// admin recorded and plays in, and the member doesn't.
 import { runInDurableObject } from "cloudflare:test";
 import { Hono } from "hono";
 import { expect, it } from "vitest";
@@ -10,7 +12,13 @@ import { freshLeague, randomToken, setupAdmin, type TestLeague } from "./helpers
 
 type Caller = "anonymous" | "member" | "admin";
 // How the access guard turned a request away, or null if the route's handler ran.
-type Refusal = "redirect to sign-in" | "sign in first" | "admins only" | null;
+type Refusal =
+  | "redirect to sign-in"
+  | "sign in first"
+  | "admins only"
+  | "players only"
+  | "submitter only"
+  | null;
 
 function concretePath(path: string): string {
   return path.replaceAll(/:[A-Za-z]+/g, "1");
@@ -29,6 +37,12 @@ async function call(league: TestLeague, route: Route, cookie?: string): Promise<
   if (route.method === "GET" && redirected) return "redirect to sign-in";
   if (response.status === 401 && text === "sign in first") return "sign in first";
   if (response.status === 403 && text === "admins only") return "admins only";
+  if (response.status === 403 && text === "Only the game's players can do that.") {
+    return "players only";
+  }
+  if (response.status === 403 && text === "Only the player who recorded the game can do that.") {
+    return "submitter only";
+  }
   return null;
 }
 
@@ -37,11 +51,21 @@ function expected(route: Route, caller: Caller): Refusal {
   if (caller === "anonymous") {
     return route.method === "GET" ? "redirect to sign-in" : "sign in first";
   }
-  return route.access === "admin" ? "admins only" : null;
+  switch (route.access) {
+    case "admin":
+      return "admins only";
+    case "participant":
+      return "players only";
+    case "submitter":
+      return "submitter only";
+    default:
+      return null;
+  }
 }
 
-// A league after setup: its admin, and a member who isn't one. Each call to `cookie` makes
-// a new session, so a route that ends its session (sign-out) can't affect the next call.
+// A league after setup: its admin, a member who isn't one, and game 1, which the admin
+// recorded with three others, so the member isn't in it. Each call to `cookie` makes a new
+// session, so a route that ends its session (sign-out) can't affect the next call.
 async function leagueWithCallers(): Promise<{
   league: TestLeague;
   cookie: (caller: Caller) => Promise<string | undefined>;
@@ -61,6 +85,48 @@ async function leagueWithCallers(): Promise<{
         league.clock.now,
       )
       .one();
+    const others = ["Cy", "Di", "Eve"].map(
+      (name) =>
+        state.storage.sql
+          .exec<{ id: number }>(
+            `INSERT INTO players (display_name, webauthn_user_id, created_at)
+             VALUES (?, ?, ?) RETURNING id`,
+            name,
+            crypto.getRandomValues(new Uint8Array(16)),
+            league.clock.now,
+          )
+          .one().id,
+    );
+    const now = league.clock.now;
+    state.storage.sql.exec(
+      `INSERT INTO games (id, status, revision, submitted_by, season_id, rules_id, played_at,
+         updated_at, expires_at, score_a, score_b, winner)
+       VALUES (1, 'pending', 1, ?, (SELECT MAX(id) FROM seasons), (SELECT MAX(id) FROM rules),
+         ?, ?, ?, 7, 5, 'A')`,
+      admin.id,
+      now,
+      now,
+      now + 7 * 86_400_000,
+    );
+    const lineup = [
+      [admin.id, "A", 4],
+      [others[0], "A", 3],
+      [others[1], "B", 3],
+      [others[2], "B", 2],
+    ] as const;
+    for (const [playerId, team, points] of lineup) {
+      state.storage.sql.exec(
+        "INSERT INTO game_players (game_id, player_id, team, points, sinks) VALUES (1, ?, ?, ?, 0)",
+        playerId,
+        team,
+        points,
+      );
+    }
+    state.storage.sql.exec(
+      "INSERT INTO confirmations (game_id, player_id, revision, confirmed_at) VALUES (1, ?, 1, ?)",
+      admin.id,
+      now,
+    );
     return { admin: admin.id, member: member.id };
   });
   return {

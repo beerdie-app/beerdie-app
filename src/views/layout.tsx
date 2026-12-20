@@ -70,12 +70,13 @@ export function Layout({
 
 // Gives handlers c.render(content, { title }): the page inside Layout, with a doctype.
 // A member page's nav bar counts the games waiting for the player, so no handler has to.
+// The count expires games first (src/games/service.ts), so it never counts a dead one.
 export const renderer = jsxRenderer(
   ({ children, title, player }, c) => (
     <Layout
       title={title}
       player={player}
-      waiting={player ? waitingCount((c as Context<AppEnv>).var.league.sql, player.id) : 0}
+      waiting={player ? waitingCount((c as Context<AppEnv>).var.league, player.id) : 0}
     >
       {children}
     </Layout>

@@ -4,9 +4,12 @@ import { expect, it } from "vitest";
 import { migrate } from "../src/db/migrate";
 import { LATEST_VERSION, MIGRATIONS } from "../src/db/migrations";
 import {
+  EXPIRE_SQL,
   OPEN_GAME_COUNT_SQL,
   OPEN_GAME_PLAYERS_SQL,
   OPEN_GAMES_SQL,
+  RECENT_PLAYERS_SQL,
+  RECENT_RESULTS_SQL,
   WAITING_COUNT_SQL,
 } from "../src/games/service";
 import { leagueStub, withNewerSchema } from "./helpers/schema";
@@ -204,6 +207,33 @@ it("the waiting list, open games and open-game cap read only open games", async 
         name,
       ).toEqual([]);
     }
+  });
+});
+
+// S8: expiry runs before anything reads games, every member page included, and the home
+// page lists the latest confirmed games. Both must cost what the open games and the last
+// ten results cost, not the whole history: the expiry finds open games through
+// games_status, and the results walk it backwards from the newest, without a sort.
+it("expiry and recent results read only what they need", async () => {
+  const stub = env.LEAGUE.get(env.LEAGUE.newUniqueId());
+  await runInDurableObject(stub, (_instance, state) => {
+    const { storage } = state;
+    expect(plan(storage, EXPIRE_SQL, 0)).toEqual([
+      expect.stringMatching(/^SEARCH games USING INDEX games_status \(status=\?\)/),
+    ]);
+    const recent = plan(storage, RECENT_RESULTS_SQL);
+    expect(recent[0]).toMatch(/^SEARCH games USING (COVERING )?INDEX games_status \(status=\?\)/);
+    expect(recent.filter((step) => /^SCAN |TEMP B-TREE/.test(step))).toEqual([]);
+    // Everyone in those games: looked up by game, for the ten ids the subquery takes from
+    // games_status. Sorting at most 40 rows by name is fine.
+    const players = plan(storage, RECENT_PLAYERS_SQL);
+    expect(players[0]).toMatch(
+      /^SEARCH game_players USING (COVERING )?INDEX sqlite_autoindex_game_players_\d \(game_id=\?\)/,
+    );
+    expect(players.filter((step) => /^SCAN /.test(step))).toEqual([]);
+    expect(players).toContainEqual(
+      expect.stringMatching(/^SEARCH games USING (COVERING )?INDEX games_status \(status=\?\)/),
+    );
   });
 });
 
