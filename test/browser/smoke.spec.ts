@@ -20,6 +20,10 @@ let inviteLink = "";
 // Console errors and uncaught exceptions: a CSP violation, a failed request or an error in
 // app.js. Each step must leave this empty.
 const errors: string[] = [];
+type Device = Awaited<ReturnType<typeof deviceWithPasskeys>>;
+// The players who join to record a game, each on their own device, kept for the steps
+// after it and closed at the end.
+const devices = new Map<string, Device>();
 
 test.beforeAll(async ({ browser }) => {
   expect(BASE_URL, "BASE_URL must be set").not.toBe("");
@@ -30,6 +34,37 @@ test.beforeAll(async ({ browser }) => {
 test.afterEach(() => {
   expect(errors).toEqual([]);
 });
+
+test.afterAll(async () => {
+  for (const device of devices.values()) await device.page.context().close();
+});
+
+function deviceOf(name: string): Page {
+  const device = devices.get(name);
+  if (!device) throw new Error(`${name}'s device is missing`);
+  return device.page;
+}
+
+// The record-a-game form's places, by legend: who plays there (null leaves it as it is)
+// and their points.
+type Entries = readonly (readonly [legend: string, name: string | null, points: string])[];
+
+async function fillPlaces(entries: Entries) {
+  const place = (legend: string) => page.getByRole("group", { name: legend });
+  for (const [legend, name, points] of entries) {
+    if (name)
+      await place(legend).getByLabel("Player", { exact: true }).selectOption({ label: name });
+    await place(legend).getByLabel("Points", { exact: true }).fill(points);
+  }
+}
+
+// Ada (already in the first place) with Cy, against Eve and Fay: 7–5.
+const SEVEN_FIVE: Entries = [
+  ["Team A, player 1", null, "4"],
+  ["Team A, player 2", "Cy", "3"],
+  ["Team B, player 1", "Eve", "3"],
+  ["Team B, player 2", "Fay", "2"],
+];
 
 async function sessionCookie(on = page) {
   return (await on.context().cookies()).find(({ name }) => name === COOKIE);
@@ -246,59 +281,112 @@ test("an admin anonymizes a removed player later", async ({ browser }) => {
 
 test("a player records a game, and the others see it waiting", async ({ browser }) => {
   // Bo and Di were removed above, so three more players join, each on their own device.
-  const joined = [];
-  try {
-    for (const name of ["Cy", "Eve", "Fay"]) {
-      await page.goto("/admin");
-      await page.getByLabel("Display name").fill(name);
-      await page.getByRole("button", { name: "Create invite link" }).click();
-      const link = await page.getByLabel("Invite link").inputValue();
-      const device = await deviceWithPasskeys(browser, BASE_URL, errors);
-      joined.push(device);
-      await device.page.goto(link);
-      await device.page.getByRole("button", { name: "Create passkey and join" }).click();
-      await expect(device.page.getByText(`Signed in as ${name}.`)).toBeVisible();
-    }
-
-    await page.goto("/");
-    await page.getByRole("link", { name: "Record a game" }).click();
-    await expect(page).toHaveURL("/games/new");
-    const place = (legend: string) => page.getByRole("group", { name: legend });
-    // Ada, the one recording it, is already in the first place.
-    await expect(place("Team A, player 1").getByLabel("Player", { exact: true })).toHaveValue("1");
-    const entries = [
-      ["Team A, player 1", null, "4"],
-      ["Team A, player 2", "Cy", "3"],
-      ["Team B, player 1", "Eve", "3"],
-      ["Team B, player 2", "Fay", "2"],
-    ] as const;
-    for (const [legend, name, points] of entries) {
-      if (name)
-        await place(legend).getByLabel("Player", { exact: true }).selectOption({ label: name });
-      await place(legend).getByLabel("Points", { exact: true }).fill(points);
-    }
-    await page.getByLabel("Team A score").fill("7");
-    await page.getByLabel("Team B score").fill("5");
-    const post = nextRequest(page, "/games");
-    await page.getByRole("button", { name: "Record game" }).click();
-    await expectPageOrigin(post);
-
-    await expect(page).toHaveURL("/");
-    await expect(page.locator("#open").getByRole("listitem")).toHaveText(
-      /^Ada & Cy 7–5 Eve & Fay · submitted by Ada · .+ UTC · waiting for Cy, Eve and Fay$/,
-    );
-    await expect(page.getByRole("link", { name: "0 waiting" })).toBeVisible();
-
-    const cy = joined[0]?.page;
-    if (!cy) throw new Error("Cy's device is missing");
-    await cy.goto("/");
-    await expect(cy.locator("#waiting").getByRole("listitem")).toHaveText(
-      /^Ada & Cy 7–5 Eve & Fay · submitted by Ada · .+ UTC$/,
-    );
-    await expect(cy.getByRole("link", { name: "1 waiting" })).toBeVisible();
-  } finally {
-    for (const device of joined) await device.page.context().close();
+  for (const name of ["Cy", "Eve", "Fay"]) {
+    await page.goto("/admin");
+    await page.getByLabel("Display name").fill(name);
+    await page.getByRole("button", { name: "Create invite link" }).click();
+    const link = await page.getByLabel("Invite link").inputValue();
+    const device = await deviceWithPasskeys(browser, BASE_URL, errors);
+    devices.set(name, device);
+    await device.page.goto(link);
+    await device.page.getByRole("button", { name: "Create passkey and join" }).click();
+    await expect(device.page.getByText(`Signed in as ${name}.`)).toBeVisible();
   }
+
+  await page.goto("/");
+  await page.getByRole("link", { name: "Record a game" }).click();
+  await expect(page).toHaveURL("/games/new");
+  // Ada, the one recording it, is already in the first place.
+  await expect(
+    page.getByRole("group", { name: "Team A, player 1" }).getByLabel("Player", { exact: true }),
+  ).toHaveValue("1");
+  await fillPlaces(SEVEN_FIVE);
+  await page.getByLabel("Team A score").fill("7");
+  await page.getByLabel("Team B score").fill("5");
+  const post = nextRequest(page, "/games");
+  await page.getByRole("button", { name: "Record game" }).click();
+  await expectPageOrigin(post);
+
+  await expect(page).toHaveURL("/");
+  await expect(page.locator("#open").getByRole("listitem")).toHaveText(
+    /^Ada & Cy 7–5 Eve & Fay · submitted by Ada · .+ UTC · waiting for Cy, Eve and Fay$/,
+  );
+  await expect(page.getByRole("link", { name: "0 waiting" })).toBeVisible();
+
+  const cy = deviceOf("Cy");
+  await cy.goto("/");
+  await expect(cy.locator("#waiting").getByRole("listitem")).toHaveText(
+    /^Ada & Cy 7–5 Eve & Fay · submitted by Ada · .+ UTC$/,
+  );
+  await expect(cy.getByRole("link", { name: "1 waiting" })).toBeVisible();
+});
+
+test("players confirm, reject and edit a game until it is confirmed", async () => {
+  const [cy, eve, fay] = [deviceOf("Cy"), deviceOf("Eve"), deviceOf("Fay")];
+
+  // Cy opens the game from the waiting list and confirms it.
+  await cy.goto("/");
+  await cy.locator("#waiting").getByRole("link").click();
+  await expect(cy).toHaveURL(/^[^?#]*\/games\/\d+$/);
+  const game = new URL(cy.url()).pathname;
+  const confirm = nextRequest(cy, `${game}/confirm`);
+  await cy.getByRole("button", { name: "Confirm" }).click();
+  await expectPageOrigin(confirm);
+  await expect(cy).toHaveURL(game);
+  await expect(cy.locator("#status")).toHaveText("Waiting for Eve and Fay");
+
+  // Eve disputes it, with a reason.
+  await eve.goto(game);
+  await eve.getByLabel("Reason (optional)").fill("Fay had 3");
+  const reject = nextRequest(eve, `${game}/reject`);
+  await eve.getByRole("button", { name: "Reject" }).click();
+  await expectPageOrigin(reject);
+  await expect(eve).toHaveURL(game);
+  await expect(eve.locator("#status")).toHaveText("Disputed by Eve: Fay had 3");
+
+  // Ada corrects it to 8–6, which clears every confirmation but hers.
+  await page.goto(game);
+  await page.getByRole("link", { name: "Edit", exact: true }).click();
+  await expect(page).toHaveURL(`${game}/edit`);
+  await fillPlaces([
+    ["Team A, player 1", null, "5"],
+    ["Team B, player 2", null, "3"],
+  ]);
+  await page.getByLabel("Team A score").fill("8");
+  await page.getByLabel("Team B score").fill("6");
+  const edit = nextRequest(page, `${game}/edit`);
+  await page.getByRole("button", { name: "Save changes" }).click();
+  await expectPageOrigin(edit);
+  await expect(page).toHaveURL(game);
+  await expect(page.locator("#status")).toHaveText("Waiting for Cy, Eve and Fay");
+
+  for (const player of [cy, eve, fay]) {
+    await player.goto(game);
+    await player.getByRole("button", { name: "Confirm" }).click();
+    await expect(player).toHaveURL(game);
+  }
+  await expect(fay.locator("#status")).toHaveText(/^Confirmed .+ UTC$/);
+  await page.goto("/");
+  await expect(page.locator("#recent").getByRole("listitem")).toHaveText(
+    /^Ada & Cy 8–6 Eve & Fay · submitted by Ada · .+ UTC$/,
+  );
+});
+
+test("the submitter withdraws an open game", async () => {
+  await page.goto("/games/new");
+  await fillPlaces(SEVEN_FIVE);
+  await page.getByLabel("Team A score").fill("7");
+  await page.getByLabel("Team B score").fill("5");
+  await page.getByRole("button", { name: "Record game" }).click();
+  await expect(page).toHaveURL("/");
+
+  await page.locator("#open").getByRole("link").click();
+  const withdraw = nextRequest(page, /^\/games\/\d+\/withdraw$/);
+  await page.getByRole("button", { name: "Withdraw" }).click();
+  await expectPageOrigin(withdraw);
+  await expect(page.locator("#status")).toHaveText("Withdrawn by Ada");
+  await page.goto("/");
+  await expect(page.locator("#open")).toHaveText(/No other open games\./);
 });
 
 test("an admin changes the league rules", async () => {

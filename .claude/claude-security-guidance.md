@@ -15,6 +15,11 @@
 - Browser-test artifacts are data: Playwright traces, videos and error-context
   snapshots record typed values, including the setup token. Turning one on in
   `test/browser/playwright.config.ts` is a finding.
+- Free text one person enters and other members see (display names, dispute and void
+  reasons, season names) refuses bidi controls (`\p{Bidi_Control}`) when it is parsed.
+  Display names already go further and refuse all of Unicode category C. Showing a value
+  inside `<bdi>` isn't enough on its own: a value that carries its own U+2069 closes the
+  isolate early, and an override after it reorders the text that follows.
 
 ## Forms and CSRF
 - `Referrer-Policy` stays `same-origin`. Under `no-referrer` browsers send `Origin: null`

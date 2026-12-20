@@ -283,6 +283,10 @@ anonymous, a member, and an admin request.
   session as well as the player: a request whose session was revoked while it waited
   (a recovery, a re-enroll, sign-out) changes nothing (added after review, S5,
   2026-12-19).
+- Added in S8 (2026-12-20): the guard resolves `participant` and `submitter` from the
+  path's `:id`, answering 404 for no such game and 403 otherwise; being an admin gives no
+  rights over a game. Each game action checks again inside its transaction, since an edit
+  can change who plays while a request's body is still arriving.
 
 ### 3.5 Game lifecycle
 
@@ -308,12 +312,24 @@ pending|disputed ──(now ≥ expires_at)──▶ expired
   - Only participants who haven't confirmed yet, and only while the game is `pending`.
   - The request carries `revision`. If it doesn't match, the response is 409 "this game
     changed — review it again".
-  - Confirming twice is idempotent: 200, no change.
+  - Confirming twice is idempotent: 200, no change. (S8, 2026-12-20: the forms use
+    POST-redirect-GET, so a repeat gets the same 303 to the game's page as the first.)
   - When the fourth confirmation is recorded, in the same transaction, the game becomes
     `confirmed` and `confirmed_at` is set.
 - **Rejecting.** Any participant except the submitter can reject a `pending` game, with
   an optional reason (≤ 200 characters). The game becomes `disputed`. `expires_at` is
   not extended.
+  - Added in S8 (2026-12-20): a reject carries `revision` too, with the same 409, so a
+    reject from a page that is out of date can't dispute a corrected score that its
+    sender never saw.
+  - The reason is trimmed, with whitespace runs collapsed to one space. It is counted in
+    code points, as SQLite's `length()` counts them. Control characters are refused, and
+    so are bidi controls. The page shows it inside `<bdi>`, which gives right-to-left text
+    its direction.
+  - Changed after review (S8, 2026-12-20): bidi controls are refused because a reason
+    carrying its own U+2069 closes the `<bdi>` isolate early. An override after it would
+    then reorder the text that follows.
+  - The confirmations stand until an edit clears them.
 - **Editing.**
   - Submitter only, while `pending` or `disputed`. The edit can change players, teams,
     scores, points and sinks.
@@ -322,6 +338,9 @@ pending|disputed ──(now ≥ expires_at)──▶ expired
     auto-confirms the new revision.
   - The status becomes `pending`, the dispute fields are cleared,
     `expires_at = now + 7 days`, and `played_at` is unchanged.
+  - Added in S8 (2026-12-20): an edit carries `revision` too, with the same 409, so an
+    edit from an older tab can't undo a newer one. It also sets `updated_at`, which
+    orders the open games; a reject or withdrawal doesn't.
 - **Withdrawing.** Submitter only, while `pending` or `disputed`.
 - **Voiding.** Admin only, on `confirmed` games, with a required reason (≤ 200
   characters). Voided games are excluded from all stats and still show as voided.
@@ -427,6 +446,10 @@ and the form re-renders with the errors next to the fields.
   - members: `/` (home: "Waiting for you" list, your open games, recent results, a
     "Record a game" button), `/games/new`, `/games/:id` (detail with
     confirm/reject/edit/withdraw/void as permitted), `/games/:id/edit`,
+    - Added in S8 (2026-12-20): recent results are the league's last 10 confirmed games,
+      newest first by id. Ids follow the order games were recorded, so `games_status`
+      serves them without a sort. Every line in the home page's lists links to
+      `/games/:id`, and a disputed open game says who disputed it.
     `/standings?season=`, `/players` (the player list; added in S4), `/players/:id`;
   - admins: `/admin` (players & invites, rules, seasons, audit log, export). Added in S5:
     `/admin/audit` (the audit log, 50 entries a page, newest first) and
@@ -908,7 +931,11 @@ real container instead.
   - an enum value is invalid;
   - added after S6 (2026-12-19): a game's columns contradict its status (a confirmation
     time on a pending game, a void without a reason);
-  - added after S6 (2026-12-19): a confirmation is by a player who isn't in the game.
+  - added after S6 (2026-12-19): a confirmation is by a player who isn't in the game;
+  - added after S8 (2026-12-20): a confirmed game lacks a player's confirmation at its
+    revision, or a pending game has every player's;
+  - added after S8 (2026-12-20): a dispute or void reason holds a bidi control, or
+    isn't as `parseReason` would store it.
 - A rejected import leaves the database empty (transaction rollback).
 
 **Browser (Chromium smoke test, `npm run test:browser`)**
@@ -1134,7 +1161,7 @@ It does not build S1.
   - Done when: the tests pass, and a game invalid under the defaults is accepted once
     the matching rule is set.
 
-- [ ] **S8: Confirm, reject, edit, withdraw, expire** — the full lifecycle in §3.5: a
+- [x] **S8: Confirm, reject, edit, withdraw, expire** — the full lifecycle in §3.5: a
   game counts as confirmed only when all four confirm the current revision.
   - Depends on: S6
   - Tests: "fourth confirmation confirms the game", "three confirmations leave it
@@ -1156,6 +1183,18 @@ It does not build S1.
       the other order.
     - Until S8, nothing frees a place under the open-game cap. The cap's message
       ("once some are confirmed") should then also name withdrawing and expiry.
+  - Notes from S8 (2026-12-20):
+    - The tests are in `test/lifecycle.test.ts`. Beyond the list above, they cover:
+      - the edit form;
+      - the game page's permitted actions;
+      - a change of players by edit;
+      - the reject reason;
+      - withdrawing or expiry freeing a place under the cap;
+      - recent results;
+      - service-level refusals for an ended session.
+    - The route-table walk now checks participant and submitter routes per game.
+    - `e2e.mjs --phase full` also invites Fay, who didn't play, for §6's
+      non-participant 403.
   - Done when: the tests pass, and `e2e.mjs` runs the reject → edit → confirm sequence
     against both runtimes.
 
@@ -1191,6 +1230,18 @@ It does not build S1.
 
 - [ ] **S12: Void confirmed games** — admins void a confirmed game with a required
   reason. It leaves all stats, shows as voided, and is audited.
+  - Note from S8 (2026-12-20): read the void reason with `parseReason`
+    (`src/games/validate.ts`), the parser for a dispute reason.
+    - It trims the reason, collapses whitespace runs, and counts code points, as the
+      column's CHECK does (≤ 200).
+    - It refuses control characters and bidi controls. A reason carrying its own U+2069
+      would close the `<bdi>` it is shown in, and an override after it would reorder the
+      text that follows (security review of S8).
+    - A dispute reason is optional, so `parseReason` turns a blank one into null. A void
+      reason is required: migration 8's CHECK refuses a void without one. So give
+      `parseReason` a required mode, so that a blank void reason gets a message rather
+      than a 500.
+    - Show the reason inside `<bdi>` on the game page, as the dispute reason is shown.
   - Depends on: S9
   - Tests: "void requires a reason", "voided game leaves standings", "voiding a
     non-confirmed game is 409", "members cannot void", "void writes an audit row"
@@ -1216,6 +1267,25 @@ It does not build S1.
   - Tests: "export includes every listed table", "export contains no passkey,
     session, invite, challenge, meta, setup_tokens, schema_migrations or user-handle
     fields" (`setup_tokens` added in S5, 2026-12-19), "members cannot export"
+  - Note from S8 (2026-12-20): decide what happens to free-text reasons before they leave
+    the system.
+    - What exists today:
+      - `games.dispute_reason` is free text a player wrote, and it outlives the dispute.
+      - An edit clears it, but a withdrawal or expiry keeps it.
+      - Anonymizing a player (§3.13 #18) doesn't touch it, even when the player wrote it
+        or it names them.
+      - S12's `void_reason` will behave the same way.
+    - Two decisions to make:
+      - Does the export carry the reasons as they are, or leave them out?
+      - Does anonymizing a player clear the reasons they wrote (`dispute_by`, from S12
+        `voided_by`)?
+    - Suggested default:
+      - Export them as they are. The export is personal data already: admins only, and
+        the README warns about it (§4, trust boundary 5).
+      - Have anonymizing clear the reasons the player wrote, since those are their own
+        words.
+      - A name inside someone else's reason can't be found reliably. Say so under §4
+        "Privacy" rather than promise it.
   - Done when: the tests pass, and `e2e.mjs` saves an export against both runtimes.
 
 - [ ] **S15: Import during setup** — on a fresh instance, `/setup` accepts an export,
@@ -1247,6 +1317,29 @@ It does not build S1.
     - Invites are never exported (§3.9), so an `invite:<id>` target never resolves after
       an import. Accept it without a matching row. The audit page already shows the raw
       target when the invite is missing (`src/admin/audit.ts`).
+  - Note from S8 (2026-12-20), on what the import validates beyond §3.9's list:
+    - **Confirmations must agree with the status.** In the app, every player of a game
+      has confirmed its current revision exactly when the game is `confirmed` or
+      `voided`: the fourth confirmation confirms the game in the same transaction. The
+      import must check this in both directions:
+      - A `confirmed` or `voided` game without every player's confirmation at its
+        revision would count in standings. That breaks the core invariant (CLAUDE.md).
+      - A `pending` or `disputed` game that already has every confirmation could never
+        be confirmed. A repeat confirm changes nothing (`confirmGame` in
+        `src/games/service.ts`), so the game would sit pending until it expired, and a
+        game everyone agreed on would never count.
+      - `expired` and `withdrawn` games have fewer than all confirmations too: only open
+        games can expire or be withdrawn.
+    - **Reasons pass `parseReason`** (`src/games/validate.ts`), unchanged. That covers
+      `dispute_reason` and, from S12, `void_reason`.
+      - Refuse a reason that `parseReason` refuses or would change: control or bidi
+        characters, untrimmed or uncollapsed whitespace, an empty string where the app
+        stores NULL.
+      - Otherwise a file could bring in the bidi controls the app refuses (security
+        review of S8).
+      - Reasons the app wrote come back unchanged, so the round trip still holds.
+    - Tests: one import rejection case each for a confirmed game missing a confirmation,
+      a pending game with every confirmation, and a reason with a bidi control.
   - Depends on: S14, S5
   - Tests: "export → import → export round-trips", "imported standings are
     identical", each import rejection case in §5, "a rejected import leaves the

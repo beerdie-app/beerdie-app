@@ -5,7 +5,7 @@ import { createInvite, createReenrollInvite, listOpenInvites, revokeInvite } fro
 import { currentRules } from "../games/service";
 import { validateRules } from "../games/validate";
 import { type AppEnv, signedIn } from "../http/context";
-import { formFields, wholeNumber } from "../http/form";
+import { formFields, parseId, wholeNumber } from "../http/form";
 import { listPlayers, listRemovedPlayers } from "../players";
 import {
   AdminPage,
@@ -64,13 +64,6 @@ function renderAdmin(
 function refused(c: Context<AppEnv>, refusal: Refusal, displayName?: string) {
   if (refusal.status === 403) return adminsOnly(c, refusal);
   return renderAdmin(c, refusal.status, { error: refusal.error, displayName });
-}
-
-// Row ids in paths and the audit page's cursor: a positive integer, written plainly.
-const ID = /^[1-9][0-9]{0,14}$/;
-
-function parseId(value: string | undefined): number | null {
-  return value !== undefined && ID.test(value) ? Number(value) : null;
 }
 
 export const adminPage: Handler<AppEnv> = (c) => renderAdmin(c, 200);

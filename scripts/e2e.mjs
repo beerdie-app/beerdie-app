@@ -13,7 +13,8 @@
 // in the environment, or typed at a prompt (not echoed) when run in a terminal. After
 // setup, both sign the new admin out and back in with the same passkey; full then goes on
 // through the slices built so far (invites: Bo, Cy and Di enroll; admin management: Bo is
-// promoted and demoted, Cy re-enrolls, Eve joins and is removed and anonymized).
+// promoted and demoted, Cy re-enrolls, Eve joins and is removed and anonymized; games: Ada
+// records 7–5, Di rejects it, Ada edits it to 8–6, and the other three confirm it).
 //
 // The recover phase needs an instance that full has run against with --state, restarted
 // with a new SETUP_TOKEN (given the same way), and the same --state file: Ada recovers
@@ -702,13 +703,16 @@ async function games({ request, cookie, postForm, sessions }) {
 
   await expectRedirect(await postForm("/games", fields, cookie), "/", "Ada records 7–5");
   const line = "Ada &amp; Bo 7–5 Cy &amp; Di · submitted by Ada";
+  let gameId = "";
   for (const name of ["Bo", "Cy", "Di"]) {
     const home = await request("/", { headers: { Cookie: sessions[name] } });
     check(home.status === 200, `${name}'s home: status ${home.status}`);
     const html = await home.text();
     check(homeSection(html, "waiting").includes(line), `${name}'s home: the game isn't waiting`);
     check(waitingBadge(html) === "1", `${name}'s nav count is ${waitingBadge(html)}, expected 1`);
+    gameId = /<a href="\/games\/(\d+)">/.exec(homeSection(html, "waiting"))?.[1] ?? "";
   }
+  check(gameId, "the waiting game doesn't link to its page");
   const home = await (await request("/", { headers: { Cookie: cookie } })).text();
   check(waitingBadge(home) === "0", `Ada's nav count is ${waitingBadge(home)}, expected 0`);
   check(
@@ -717,6 +721,102 @@ async function games({ request, cookie, postForm, sessions }) {
     "Ada's home: the game isn't under her open games, waiting for Bo, Cy and Di",
   );
   console.log("ok   Ada recorded A(Ada, Bo) 7–5 B(Cy, Di); Bo, Cy and Di each see it waiting");
+  return { ids, gameId };
+}
+
+// Where a game stands, as its page says it.
+function statusLine(html) {
+  return /<p id="status">(.*?)<\/p>/s.exec(html)?.[1];
+}
+
+// The revision a game page's forms carry.
+function formRevision(html) {
+  return /<input type="hidden" name="revision" value="(\d+)"\/>/.exec(html)?.[1];
+}
+
+// SPEC.md §3.5 "Game lifecycle" and §6 step 4: Bo and Cy confirm Ada's 7–5, and Di rejects
+// it, so it is disputed. Ada edits it to 8–6, and a confirm of the 7–5 gets 409. Bo, Cy and
+// Di confirm the 8–6, so it is confirmed. Fay, who didn't play, gets 403 confirming it.
+async function lifecycle({ request, base, cookie, postForm, sessions, ids, gameId }) {
+  const path = `/games/${gameId}`;
+  const page = async (name, session) => {
+    const response = await request(path, { headers: { Cookie: session } });
+    check(response.status === 200, `${name}'s ${path}: status ${response.status}, expected 200`);
+    checkSecurityHeaders(response, path);
+    return response.text();
+  };
+  const confirm = (name, revision) =>
+    postForm(`${path}/confirm`, { revision }, sessions[name] ?? cookie);
+
+  check(formRevision(await page("Bo", sessions.Bo)) === "1", `Bo's ${path}: no revision 1 form`);
+  for (const name of ["Bo", "Cy"]) {
+    await expectRedirect(await confirm(name, "1"), path, `${name} confirms the 7–5`);
+  }
+  const waiting = statusLine(await page("Di", sessions.Di));
+  check(waiting === "Waiting for Di", `after two confirmations: "${waiting}"`);
+  console.log("ok   Bo and Cy confirm the 7–5; it still waits for Di");
+
+  const reason = "it was 8–6";
+  await expectRedirect(
+    await postForm(`${path}/reject`, { revision: "1", reason }, sessions.Di),
+    path,
+    "Di rejects the 7–5",
+  );
+  const disputed = statusLine(await page("Ada", cookie));
+  check(disputed === `Disputed by Di: <bdi>${reason}</bdi>`, `after Di's reject: "${disputed}"`);
+  console.log("ok   Di rejects it, and it is disputed");
+
+  const form = await request(`${path}/edit`, { headers: { Cookie: cookie } });
+  check(form.status === 200, `${path}/edit: status ${form.status}, expected 200`);
+  checkSecurityHeaders(form, `${path}/edit`);
+  check(formRevision(await form.text()) === "1", `${path}/edit: no revision 1 in the form`);
+  const eightSix = {
+    a1: ids.Ada,
+    a1Points: "4",
+    a1Sinks: "0",
+    a2: ids.Bo,
+    a2Points: "4",
+    a2Sinks: "0",
+    scoreA: "8",
+    b1: ids.Cy,
+    b1Points: "3",
+    b1Sinks: "0",
+    b2: ids.Di,
+    b2Points: "3",
+    b2Sinks: "0",
+    scoreB: "6",
+    revision: "1",
+  };
+  await expectRedirect(await postForm(`${path}/edit`, eightSix, cookie), path, "Ada edits");
+  const stale = await confirm("Bo", "1");
+  check(stale.status === 409, `a confirm of the 7–5: status ${stale.status}, expected 409`);
+  check(
+    (await stale.text()).includes("This game changed — review it again."),
+    "a confirm of the 7–5: no stale-revision message",
+  );
+  console.log("ok   Ada edits it to 8–6; a confirm of the 7–5 gets 409");
+
+  for (const name of ["Bo", "Cy", "Di"]) {
+    check(formRevision(await page(name, sessions[name])) === "2", `${name}'s page: not revision 2`);
+    await expectRedirect(await confirm(name, "2"), path, `${name} confirms the 8–6`);
+  }
+  const confirmed = statusLine(await page("Ada", cookie));
+  check(confirmed?.startsWith("Confirmed "), `after four confirmations: "${confirmed}"`);
+  const home = await (await request("/", { headers: { Cookie: cookie } })).text();
+  check(
+    homeSection(home, "recent").includes(`<a href="${path}">Ada &amp; Bo 8–6 Cy &amp; Di ·`),
+    "Ada's home: the 8–6 isn't under recent results",
+  );
+  check(waitingBadge(home) === "0", `Ada's nav count is ${waitingBadge(home)}, expected 0`);
+  console.log("ok   Bo, Cy and Di confirm the 8–6, and it is confirmed");
+
+  const postJson = jsonPoster(request, base.origin);
+  const fayToken = await createInvite({ base, postForm, cookie }, "Fay");
+  const fay = await enroll(postJson, base, fayToken, new SoftAuthenticator(), "Fay");
+  const outsider = await postForm(`${path}/confirm`, { revision: "2" }, fay);
+  check(outsider.status === 403, `Fay's confirm: status ${outsider.status}, expected 403`);
+  await outsider.arrayBuffer();
+  console.log("ok   Fay, who didn't play, gets 403 confirming it");
 }
 
 // SPEC.md §6 step 4, as far as the slices built so far go.
@@ -724,7 +824,8 @@ async function full(context) {
   const cookie = await setup(context);
   const enrolled = await invites({ ...context, cookie });
   const sessions = await adminManagement({ ...context, cookie, ...enrolled });
-  await games({ ...context, cookie, postForm: enrolled.postForm, sessions });
+  const game = await games({ ...context, cookie, postForm: enrolled.postForm, sessions });
+  await lifecycle({ ...context, cookie, postForm: enrolled.postForm, sessions, ...game });
 }
 
 const PHASES = { health, setup, full, recover };

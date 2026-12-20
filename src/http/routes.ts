@@ -1,6 +1,7 @@
 // The route table (SPEC.md §3.4). Every route declares an access level, and mountRoutes
-// refuses to start with one that doesn't. The guard here only knows who is signed in:
-// participant, submitter and admin checks are repeated in the service layer.
+// refuses to start with one that doesn't. The guard checks the session, admin rights, and
+// for participant and submitter routes who the player is to the game the path names. The
+// service layer checks each again inside the transaction that writes.
 import type { Handler, Hono, MiddlewareHandler } from "hono";
 import {
   adminAnonymize,
@@ -30,10 +31,21 @@ import {
 } from "../auth/routes";
 import { findSession } from "../auth/session";
 import { getMeta } from "../db/meta";
-import { createGame, newGamePage } from "../games/routes";
+import {
+  confirmGameAction,
+  createGame,
+  editGameAction,
+  editGamePage,
+  gamePage,
+  newGamePage,
+  rejectGameAction,
+  withdrawGameAction,
+} from "../games/routes";
+import { gameAccess } from "../games/service";
 import { home } from "../views/home";
 import { players } from "../views/players";
 import type { AppEnv } from "./context";
+import { parseId } from "./form";
 
 export const ACCESS_LEVELS = ["public", "member", "participant", "submitter", "admin"] as const;
 export type Access = (typeof ACCESS_LEVELS)[number];
@@ -66,6 +78,23 @@ export const ROUTES: readonly Route[] = [
   { method: "GET", path: "/players", access: "member", handler: players },
   { method: "GET", path: "/games/new", access: "member", handler: newGamePage },
   { method: "POST", path: "/games", access: "member", handler: createGame },
+  // After /games/new, which :id would otherwise match.
+  { method: "GET", path: "/games/:id", access: "member", handler: gamePage },
+  { method: "GET", path: "/games/:id/edit", access: "submitter", handler: editGamePage },
+  { method: "POST", path: "/games/:id/edit", access: "submitter", handler: editGameAction },
+  {
+    method: "POST",
+    path: "/games/:id/confirm",
+    access: "participant",
+    handler: confirmGameAction,
+  },
+  { method: "POST", path: "/games/:id/reject", access: "participant", handler: rejectGameAction },
+  {
+    method: "POST",
+    path: "/games/:id/withdraw",
+    access: "submitter",
+    handler: withdrawGameAction,
+  },
   { method: "GET", path: "/admin", access: "admin", handler: adminPage },
   { method: "POST", path: "/admin/invites", access: "admin", handler: adminCreateInvite },
   {
@@ -109,6 +138,11 @@ function guard(access: Access): MiddlewareHandler<AppEnv> {
         return navigation ? c.redirect("/signin", 303) : c.text("sign in first", 401);
       }
       if (access === "admin" && !player.isAdmin) return c.text("admins only", 403);
+      // Resolved per game: the path's :id. Being an admin gives no rights over a game.
+      if (access === "participant" || access === "submitter") {
+        const refusal = gameAccess(sql, parseId(c.req.param("id")), player.id, access);
+        if (refusal) return c.text(refusal.error, refusal.status);
+      }
       c.set("player", player);
     }
     await next();
