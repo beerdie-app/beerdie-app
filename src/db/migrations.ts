@@ -271,16 +271,18 @@ export const MIGRATIONS: readonly Migration[] = [
     // so an import pays nothing for it.
     //
     // Between those, a confirmed game never changes (CLAUDE.md), and the guards below make
-    // the database refuse it too. A confirmed or voided game keeps its id and its four
-    // players, two a side, and its row changes only by a void: status and the voided_*
-    // columns, nothing else. Durable Object SQLite runs with recursive_triggers off, so
-    // REPLACE deletes rows without firing delete triggers: inserts are guarded as well.
-    // Setting rowid, _rowid_ or oid doesn't fire UPDATE OF id, so the id guard watches
-    // every update; game_players' key isn't its rowid, so its rowid is guarded on its own
-    // (in a BEFORE INSERT without an explicit rowid, NEW.rowid is -1 and matches nothing).
-    // An import still writes a closed game's row, then its four players (the foreign key's
-    // order), and a closed game left a player short takes only the missing one. status
-    // and game_id are NOT NULL and the guards use EXISTS, IS or IS NOT, so no WHEN here can
+    // the database refuse it too. A game becomes confirmed only with two players a side. A
+    // confirmed or voided game keeps its id and its four players, and its row changes only
+    // by a void: status and the voided_* columns, nothing else. Durable Object SQLite runs
+    // with recursive_triggers off, so REPLACE deletes rows without firing delete triggers:
+    // inserts are guarded as well. Setting rowid, _rowid_ or oid doesn't fire UPDATE OF id,
+    // so the id guard watches every update; game_players' key isn't its rowid, so its
+    // rowid is guarded on its own. In a BEFORE INSERT without an explicit rowid, NEW.rowid
+    // is -1, so no row may have a rowid below 1. An import still writes a closed game's
+    // row, then its four players (the foreign key's order), and a closed game left a
+    // player short takes only the missing one; the update guard can't check those, so the
+    // import validates its lineups itself (S15). A stored row's status and game_id are NOT
+    // NULL, and the guards otherwise use EXISTS, IS or IS NOT, so no WHEN here can
     // evaluate to NULL.
     sql: `CREATE TABLE stats_cache (
       period TEXT PRIMARY KEY NOT NULL,
@@ -288,13 +290,13 @@ export const MIGRATIONS: readonly Migration[] = [
     ) STRICT;
 
     CREATE TRIGGER games_confirmed_insert AFTER INSERT ON games
-    WHEN NEW.status = 'confirmed'
+    WHEN NEW.status IS 'confirmed'
     BEGIN
       DELETE FROM stats_cache;
     END;
 
     CREATE TRIGGER games_confirmed_update AFTER UPDATE ON games
-    WHEN OLD.status = 'confirmed' OR NEW.status = 'confirmed'
+    WHEN OLD.status IS 'confirmed' OR NEW.status IS 'confirmed'
     BEGIN
       DELETE FROM stats_cache;
     END;
@@ -319,7 +321,7 @@ export const MIGRATIONS: readonly Migration[] = [
 
     CREATE TRIGGER games_closed_update BEFORE UPDATE ON games
     WHEN OLD.status IN ('confirmed', 'voided') AND NOT (
-      OLD.status = 'confirmed' AND NEW.status = 'voided'
+      OLD.status IS 'confirmed' AND NEW.status IS 'voided'
       AND NEW.id IS OLD.id AND NEW.revision IS OLD.revision
       AND NEW.submitted_by IS OLD.submitted_by AND NEW.season_id IS OLD.season_id
       AND NEW.rules_id IS OLD.rules_id AND NEW.played_at IS OLD.played_at
@@ -330,6 +332,15 @@ export const MIGRATIONS: readonly Migration[] = [
     )
     BEGIN
       SELECT RAISE(ABORT, 'a confirmed game is never edited');
+    END;
+
+    CREATE TRIGGER games_confirmed_lineup BEFORE UPDATE ON games
+    WHEN NEW.status IS 'confirmed' AND OLD.status IS NOT 'confirmed' AND (
+      (SELECT COUNT(*) FROM game_players WHERE game_id = NEW.id AND team = 'A') IS NOT 2
+      OR (SELECT COUNT(*) FROM game_players WHERE game_id = NEW.id AND team = 'B') IS NOT 2
+    )
+    BEGIN
+      SELECT RAISE(ABORT, 'a confirmed game has two players a side');
     END;
 
     CREATE TRIGGER games_closed_delete BEFORE DELETE ON games
@@ -375,6 +386,12 @@ export const MIGRATIONS: readonly Migration[] = [
     WHEN NEW.rowid IS NOT OLD.rowid
     BEGIN
       SELECT RAISE(ABORT, 'a game_players row keeps its rowid');
+    END;
+
+    CREATE TRIGGER game_players_rowid_positive AFTER INSERT ON game_players
+    WHEN NEW.rowid < 1
+    BEGIN
+      SELECT RAISE(ABORT, 'a game_players row has a positive rowid');
     END;
 
     CREATE TRIGGER game_players_rowid_replace BEFORE INSERT ON game_players

@@ -131,10 +131,8 @@ export const TALLY_VERSION = 1;
 // Seasons (S11) add a row per season.
 const ALL_TIME = "all";
 
-// Every field of PlayerTally, each a number: what keptPass checks a kept pass for.
-const TALLY_FIELDS = [
-  "playerId",
-  "rating",
+// The fields of PlayerTally that count something: whole numbers, never negative.
+const COUNT_FIELDS = [
   "played",
   "won",
   "lost",
@@ -144,21 +142,39 @@ const TALLY_FIELDS = [
   "sinks",
 ] as const satisfies readonly (keyof PlayerTally)[];
 
+const isCount = (value: unknown): value is number =>
+  Number.isSafeInteger(value) && Number(value) >= 0;
+
+// One player's entry as tally() writes it: every field there, a positive id, a finite
+// rating, whole counts, at least one game, and every game won or lost.
+function isPlayerTally(value: unknown): value is PlayerTally {
+  if (typeof value !== "object" || value === null) return false;
+  const player = value as Record<string, unknown>;
+  return (
+    Number.isSafeInteger(player.playerId) &&
+    Number(player.playerId) >= 1 &&
+    Number.isFinite(player.rating) &&
+    COUNT_FIELDS.every((field) => isCount(player[field])) &&
+    Number(player.played) >= 1 &&
+    Number(player.won) + Number(player.lost) === player.played
+  );
+}
+
 // A kept pass this code wrote, or undefined for anything else: another TALLY_VERSION
 // (older code before an upgrade, newer before a rollback) or a row that isn't what
 // cachedTally writes. Those are passed over again rather than shown as NaN or a 500.
 function keptPass(text: string): PlayerTally[] | undefined {
-  const stored: unknown = JSON.parse(text);
+  let stored: unknown;
+  try {
+    // The CHECK's json_valid stops at a NUL, where JSON.parse doesn't.
+    stored = JSON.parse(text);
+  } catch {
+    return undefined;
+  }
   if (typeof stored !== "object" || stored === null) return undefined;
   const { version, players } = stored as { version?: unknown; players?: unknown };
   if (version !== TALLY_VERSION || !Array.isArray(players)) return undefined;
-  const valid = players.every(
-    (player: unknown) =>
-      typeof player === "object" &&
-      player !== null &&
-      TALLY_FIELDS.every((field) => Number.isFinite((player as Record<string, unknown>)[field])),
-  );
-  return valid ? (players as PlayerTally[]) : undefined;
+  return players.every(isPlayerTally) ? players : undefined;
 }
 
 // The pass, from stats_cache if it is there, else made now and kept there. The database

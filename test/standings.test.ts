@@ -390,12 +390,15 @@ it("standings are recomputed only when the confirmed games change", async () => 
       counting = countingSql(state.storage.sql);
       Object.defineProperty(state.storage, "sql", { value: counting.sql, configurable: true });
     });
-    const rows = standingsRows(await standingsPage(league, players.Bo.cookie));
-    await runInDurableObject(league.stub, (_instance, state) => {
-      if (original) Object.defineProperty(state.storage, "sql", original);
-      else Reflect.deleteProperty(state.storage, "sql");
-    });
-    return { rowsRead: counting?.rowsRead() ?? 0, rows };
+    try {
+      const rows = standingsRows(await standingsPage(league, players.Bo.cookie));
+      return { rowsRead: counting?.rowsRead() ?? 0, rows };
+    } finally {
+      await runInDurableObject(league.stub, (_instance, state) => {
+        if (original) Object.defineProperty(state.storage, "sql", original);
+        else Reflect.deleteProperty(state.storage, "sql");
+      });
+    }
   };
   // The page from scratch: as if nothing had been kept.
   const fromScratch = async () => {
@@ -409,9 +412,10 @@ it("standings are recomputed only when the confirmed games change", async () => 
     expect(pageGames(rows)).toBe(games);
   };
   // The page reads the kept pass, the session, the open games and the players, and shows
-  // what a pass from scratch shows.
+  // what a pass from scratch shows. Some rows, or the page didn't run on the counting sql.
   const expectKept = async (games: number) => {
     const { rowsRead, rows } = await view();
+    expect(rowsRead).toBeGreaterThan(0);
     expect(rowsRead).toBeLessThan(KEPT_ROWS);
     expect(pageGames(rows)).toBe(games);
     expect(rows).toEqual(await fromScratch());
@@ -525,19 +529,36 @@ it("the page passes again over a pass other code kept", async () => {
 });
 
 // Nothing writes these, but a kept pass is data: one that isn't what tally() wrote is
-// passed over and replaced, not shown as NaN or a 500.
+// passed over and replaced, not shown as NaN, Infinity% or a 500.
 it("a malformed kept pass is passed over again", async () => {
   const { league, admin } = await adminLeague();
   const version = TALLY_VERSION;
+  const pass = (...players: unknown[]) => JSON.stringify({ version, players });
+  const counts = ["played", "won", "lost", "pointsFor", "pointsAgainst", "points", "sinks"];
   for (const tally of [
     "null",
     "[]",
     JSON.stringify({ version }),
-    JSON.stringify({ version, players: [null] }),
-    JSON.stringify({ version, players: [{ playerId: 1 }] }),
-    JSON.stringify({ version, players: [{ ...ADA_KEPT, rating: "1234" }] }),
+    pass(null),
+    pass({ playerId: 1 }),
+    // Each field missing in turn.
+    ...Object.keys(ADA_KEPT).map((field) =>
+      pass(Object.fromEntries(Object.entries(ADA_KEPT).filter(([key]) => key !== field))),
+    ),
+    pass({ ...ADA_KEPT, rating: "1234" }),
     // JSON has no Infinity, but parses a number too large for a double as one.
-    JSON.stringify({ version, players: [ADA_KEPT] }).replace('"rating":1234', '"rating":1e999'),
+    pass(ADA_KEPT).replace('"rating":1234', '"rating":1e999'),
+    pass({ ...ADA_KEPT, playerId: 0 }),
+    // Counts are whole and not negative, a player in the pass has played, and every game
+    // played was won or lost.
+    ...counts.flatMap((field) => [
+      pass({ ...ADA_KEPT, [field]: -1 }),
+      pass({ ...ADA_KEPT, [field]: 1.5 }),
+    ]),
+    pass({ ...ADA_KEPT, played: 0, won: 0, lost: 0 }),
+    pass({ ...ADA_KEPT, won: 2 }),
+    // json_valid stops at a NUL; JSON.parse doesn't.
+    `${pass(ADA_KEPT)}\u0000x`,
   ]) {
     await keepPass(league, tally);
     await expectPassedAgain(league, admin.cookie);
@@ -549,9 +570,10 @@ it("a malformed kept pass is passed over again", async () => {
 // (src/stats/standings.ts): if this fails, bump it, then update the version and the numbers.
 it("the kept pass is pinned to TALLY_VERSION", async () => {
   const { league, admin } = await leagueWithPlayers(["Bo", "Cy", "Di"]);
-  // Played in neither id nor confirmation order, and games 1 and 6 at the same time, so the
-  // numbers below hold only for (played_at, id). Id order, games 6 then 1, confirmation
-  // order and the reverse each move a rating by about 3 (worked out apart from src/).
+  // Played in neither id nor confirmation order, and games 1 and 6 at the same time. Id
+  // order, games 6 before 1, confirmation order and the reverse each move a rating by
+  // about 3 (worked out apart from src/). SQLite returns the tie in id order even without
+  // the tiebreak, so no test here catches games.id dropped from the ORDER BY.
   const PLAYED = [0, 3, 1, 4, 2, 0];
   await runInDurableObject(league.stub, (_instance, state) =>
     seedConfirmedGames(state.storage.sql, 6, 4, {
