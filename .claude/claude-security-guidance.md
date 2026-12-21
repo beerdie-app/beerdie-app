@@ -54,7 +54,10 @@
   WHEN NEW.id IS NOT OLD.id`, and where the key isn't the rowid (`game_players`), refuse
   rowid changes and REPLACE on a rowid too. Test all three aliases. A guard that freezes
   a row names the changes it allows (a void: `status` and `voided_*`) and refuses the
-  rest.
+  rest, and its test tries a change to each other column in turn. Freezing also locks in
+  a bad row, so check what must hold as a row enters the frozen state (a game becoming
+  confirmed has two players a side), or, where a trigger can't see it yet (an import
+  writes a game before its players), validate it in the same transaction.
 
 ## Authorization
 - Every route in `src/` is registered through the route table in `src/http/routes.ts`
