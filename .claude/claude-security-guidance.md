@@ -49,7 +49,12 @@
 - A trigger that guards rows against UPDATE or DELETE, or clears a cache on them, also
   needs a BEFORE INSERT counterpart and a test that `INSERT OR REPLACE` and
   `UPDATE OR REPLACE` are refused or caught. DO SQLite runs with `recursive_triggers`
-  off, so the delete half of a REPLACE skips delete triggers.
+  off, so the delete half of a REPLACE skips delete triggers. Setting `rowid`,
+  `_rowid_` or `oid` doesn't fire `UPDATE OF id`: guard an id with `BEFORE UPDATE ON t
+  WHEN NEW.id IS NOT OLD.id`, and where the key isn't the rowid (`game_players`), refuse
+  rowid changes and REPLACE on a rowid too. Test all three aliases. A guard that freezes
+  a row names the changes it allows (a void: `status` and `voided_*`) and refuses the
+  rest.
 
 ## Authorization
 - Every route in `src/` is registered through the route table in `src/http/routes.ts`
