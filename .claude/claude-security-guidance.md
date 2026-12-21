@@ -38,6 +38,18 @@
   `EXPLAIN QUERY PLAN` test in `test/migrations.test.ts` check the index its first step
   uses, not only that no step is a `SCAN`. Otherwise anyone who can repeat the request
   can make it cost more each time.
+- A member page whose cost grows with league history (standings; seasons, pairs and
+  player pages from S10/S11) reads a kept result from `stats_cache`, not every confirmed
+  game on each view. Keep it in SQLite, not DO memory (eviction drops memory). Triggers
+  on the source tables clear it, not app code. It carries a code version
+  (`TALLY_VERSION`) so a deploy never serves an old pass. It holds player ids, never
+  names: anonymizing must not leave the old name behind. Its test counts `rowsRead` on a
+  repeat view through the HTTP route and again after `evictDurableObject`, not only
+  wall time.
+- A trigger that guards rows against UPDATE or DELETE, or clears a cache on them, also
+  needs a BEFORE INSERT counterpart and a test that `INSERT OR REPLACE` and
+  `UPDATE OR REPLACE` are refused or caught. DO SQLite runs with `recursive_triggers`
+  off, so the delete half of a REPLACE skips delete triggers.
 
 ## Authorization
 - Every route in `src/` is registered through the route table in `src/http/routes.ts`
