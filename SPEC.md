@@ -521,7 +521,8 @@ and the form re-renders with the errors next to the fields.
   game_players, confirmations, audit_log }`.
   - Players are exported without `webauthn_user_id`.
   - Passkeys, sessions, invites, challenges, rate limits, `meta`, `setup_tokens` (added
-    in S5, 2026-12-19) and `schema_migrations` are never exported.
+    in S5, 2026-12-19), `stats_cache` (added in S9, 2026-12-21: derived from the games)
+    and `schema_migrations` are never exported.
 - **Import.** Allowed only during `/setup` on an instance with no players, after the
   `SETUP_TOKEN` check.
   - The upload must be ≤ 5 MB with `format` and `version` exactly as expected (a newer
@@ -970,7 +971,8 @@ real container instead.
 **Export and import**
 
 - The export contains every listed table, and no passkey, session, invite, challenge,
-  `meta`, `setup_tokens` or `schema_migrations` fields, and no `webauthn_user_id`.
+  `meta`, `setup_tokens`, `stats_cache` (added in S9, 2026-12-21) or `schema_migrations`
+  fields, and no `webauthn_user_id`.
 - An export → fresh import → export round trip is equal apart from `exported_at`.
 - Imported standings are identical.
 - Import is rejected when:
@@ -1275,8 +1277,8 @@ It does not build S1.
         `test/migrations.test.ts`, "a confirmed or voided game keeps its players and is
         never deleted".
       - Durable Object SQLite allows `CREATE TRIGGER` and `RAISE(ABORT)`, which S15's
-        note on `rules` triggers asks about. S15's note numbers that migration 9; S9 took
-        9.
+        note on `rules` triggers asks about. S9 took migration 9, so S15's note now
+        numbers that one 10.
     - The tests are in `test/standings.test.ts`. The confirm, reject and withdraw form
       posts moved from `test/lifecycle.test.ts` to `test/helpers/games.ts`, for both.
     - "Only confirmed games count" sets a game `voided` with SQL, since voiding is S12's.
@@ -1294,6 +1296,23 @@ It does not build S1.
   history table, partners, opponents, recent games) and a pairs table for pairs with 3
   or more games.
   - Depends on: S9
+  - Note from S9 (2026-12-21): the player page and the pairs table read the whole
+    history too, so they must come from the kept pass (§3.7), not from a pass of their
+    own on every view. Otherwise `/players/:id` reopens what S9's review closed.
+    - Collect what they need in the same pass, `tally()` in `src/stats/standings.ts`:
+      pair, partner and opponent records, and each game's rating change for the Elo
+      history (`applyGame` returns it).
+    - Keep the kept pass small enough to parse on every view. Every player's full Elo
+      history in the `all` row would be four entries per game. Suggested: keep each
+      game's Δ by game id, and read the player's own games on their page; that grows
+      with their games, not the league's.
+    - The last 20 games (all statuses) are a bounded query, not part of the pass.
+    - The pass's output changes, so bump `TALLY_VERSION` and update the pinned output in
+      "the kept pass is pinned to TALLY_VERSION".
+    - Extend the rows-read test ("standings are recomputed only when the confirmed games
+      change") to `/players/:id` and the pairs table: a repeat view reads a bounded
+      number of rows. Better, walk every member GET route that reads history, as
+      `test/routes.test.ts` walks access levels.
   - Tests: "pairs appear only at 3 games", "pair order is irrelevant", "partner and
     opponent tables match the fixture", "elo history lists rating after each game"
   - Done when: the tests pass, and the pages render for the e2e league.
@@ -1305,6 +1324,20 @@ It does not build S1.
     S2, and since S6 a game takes the current season (the latest `seasons` row) when it
     is submitted. So every game already has its season, and the migration and its test
     were dropped.
+  - Note from S9 (2026-12-21): seasons multiply the kept pass (§3.7, `stats_cache`).
+    - Make one pass over the confirmed games tally every season and all time together,
+      kept as one `stats_cache` row per period (`all`, and one per season). If a view
+      passed over only the period it asked for, a member switching between `?season=`
+      values would force a pass on every view.
+    - Write a row for every season, empty ones included. A missing row means "pass
+      again", so a new season with no games and no row would cost a pass on every view
+      until its first game. Starting a season clears `stats_cache` in its transaction,
+      so the next view writes the new season's row.
+    - Refuse an unknown or malformed `season` before touching the cache, with a 404 or
+      the default season. There is no index on `games.season_id`, and an unknown id must
+      not cost a pass or write a row.
+    - The pass's output changes, so bump `TALLY_VERSION` and update its pinned output.
+    - The rows-read test covers each period, and switching between them.
   - Depends on: S10
   - Tests: "new season resets elo to 1000", "game submitted in season 1 and confirmed
     in season 2 counts in season 1", "all time spans seasons", "members cannot start
@@ -1349,8 +1382,13 @@ It does not build S1.
   material.
   - Depends on: S11, S12
   - Tests: "export includes every listed table", "export contains no passkey,
-    session, invite, challenge, meta, setup_tokens, schema_migrations or user-handle
-    fields" (`setup_tokens` added in S5, 2026-12-19), "members cannot export"
+    session, invite, challenge, meta, setup_tokens, stats_cache, schema_migrations or
+    user-handle fields" (`setup_tokens` added in S5, 2026-12-19; `stats_cache` in S9,
+    2026-12-21), "members cannot export"
+  - Note from S9 (2026-12-21): `stats_cache` (migration 9) is the standings' last pass,
+    derived from the games, so it is never exported (§3.9). It would be useless anyway:
+    the import's first confirmed game clears it, and the first view after the import
+    passes over the games again. It holds only player ids and numbers, no names.
   - Note from S8 (2026-12-20): decide what happens to free-text reasons before they leave
     the system.
     - What exists today:
@@ -1384,12 +1422,13 @@ It does not build S1.
     since SQLite passes a CHECK that evaluates to NULL. If that row became the current
     rules, `/admin` and the game form would 500 with no fix in the app.
     - SQLite can't change a CHECK without rebuilding the table, so add a migration
-      (version 9) with three triggers on `rules`:
+      (version 10; S9 took 9, changed 2026-12-21) with three triggers on `rules`:
       - `BEFORE INSERT` refusing `sink_rule = 'points' AND sink_points IS NULL`;
       - `BEFORE UPDATE` and `BEFORE DELETE` refusing any change, so rows are immutable
         at the database level, not only because no code changes them.
     - Test each trigger. First check that Durable Object SQLite allows
-      `CREATE TRIGGER`.
+      `CREATE TRIGGER`. (S9, 2026-12-21: it does, and `RAISE(ABORT)` too; migration 9
+      uses both.)
   - Note from S7 (2026-12-19), on what the import validates beyond those triggers:
     - Check each `rules` row with `validateRules` (`src/games/validate.ts`), the check
       the app applies to rules it writes. A file with `('points', NULL)` is then refused
@@ -1424,6 +1463,18 @@ It does not build S1.
       - Reasons the app wrote come back unchanged, so the round trip still holds.
     - Tests: one import rejection case each for a confirmed game missing a confirmation,
       a pending game with every confirmation, and a reason with a bidi control.
+  - Note from S9 (2026-12-21): migration 9's triggers on `games` and `game_players`
+    (§3.7) shape how the import writes games.
+    - Insert each confirmed or voided game's row before its players, give it at most
+      four players, each once, and never `INSERT OR REPLACE` into `games` or
+      `game_players`. The triggers refuse anything else.
+    - Validation should refuse a file that would break them, with a message. As with
+      migration 8's CHECKs (S6's note), a trigger would roll it back as a 500.
+    - Don't import or write `stats_cache`. Inserting confirmed games clears it, and on a
+      fresh instance clearing an empty table writes nothing, so the import pays no rows
+      written for it. The guards cost a few rows read per `game_players` row.
+    - "Imported standings are identical" can compute standings inside the import's
+      transaction: the kept row rolls back with a failed import.
   - Depends on: S14, S5
   - Tests: "export → import → export round-trips", "imported standings are
     identical", each import rejection case in §5, "a rejected import leaves the
