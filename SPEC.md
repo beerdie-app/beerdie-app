@@ -153,6 +153,7 @@ browser ──HTTPS──▶ Worker entry (src/index.ts)
 | `confirmations` | (`game_id`, `player_id`) PK, `revision`, `confirmed_at` |
 | `audit_log` | `id` PK, `at`, `actor_id`, `action`, `target`, `detail` (JSON, no secrets) — added in S5: `actor_id` is NULL for a recovery (the setup-token holder, not a player); `target` is `player:<id>` or `invite:<id>` (or `rules:<id>` for a rules change, added in S7, 2026-12-19); `detail` holds no names, which are looked up when the log is shown, so an anonymized player's never returns |
 | `rate_limits` | `bucket` PK, `window_start`, `count` |
+| `stats_cache` | `period` PK (`all`; seasons from S11), `tally` (JSON) — added in S9 (2026-12-21): the standings' last pass over the confirmed games, by player id, with no names, tagged with the version of the code that made it. Triggers clear the table whenever the confirmed games change (§3.7). Derived data: not exported |
 | `setup_tokens` | `token_hash` BLOB PK — added in S5 (2026-12-19): the hash of every `SETUP_TOKEN` that setup or a recovery has used, so a used token never reopens `/setup` (§3.4). Migration 7 copies in an existing league's `meta.setup_token_hash` |
 
 `season_id` and `rules_id` are fixed when a game is submitted. Edits update `rules_id`
@@ -421,9 +422,50 @@ and the form re-renders with the errors next to the fields.
   - Ratings are computed from scratch on every read, so the order in which games were
     confirmed never matters. This is computed on read, with no cache; a test bounds
     5,000 games.
+  - Changed after S9's security review (2026-12-21), at the user's request: computed from
+    scratch whenever the confirmed games have changed, not on every read.
+    - The pass reads about 10 rows per confirmed game (50,000 at 5,000 games). The free
+      plan caps a Durable Object's rows read per day (5 million when S9 was built), so
+      about 100 views a day, or one member reloading in a loop, would stop every query in
+      the league until midnight UTC.
+    - So the last pass's ratings and records are kept in `stats_cache` (§3.3), by player
+      id. A view reads the kept pass, and passes over the games again only if there is
+      none.
+    - Triggers clear `stats_cache` in the same transaction as any change to the confirmed
+      games, so no write path (confirm, S12's void, S15's import) has to remember to. That
+      means a confirmed game or a confirmed game's player inserted, or a game becoming or
+      ceasing to be confirmed. Clearing an empty table writes nothing, so an import pays
+      nothing for it.
+    - Other triggers refuse to change a confirmed or voided game's id, players or row, or
+      to delete it, so the database keeps the invariant the cache relies on: a counted
+      game never changes. Durable Object SQLite runs with `recursive_triggers` off, so
+      REPLACE deletes rows without firing delete triggers. Inserts are guarded too: a
+      closed game takes at most its four players, once each.
+    - Open games never clear it: submitting, confirming short of four, rejecting,
+      withdrawing and expiry leave the kept pass as it is.
+    - Names are not kept. They are read on every view, so an anonymized name is gone from
+      the next one.
+    - In the database, not the DO's memory: a DO evicted between views (a quiet league,
+      or a member viewing once every few minutes) doesn't pass over the games again, and
+      a rolled-back transaction takes back what it kept or cleared.
+    - A kept pass carries `TALLY_VERSION` (`src/stats/standings.ts`). Code that computes
+      the pass differently bumps it, so an upgrade doesn't serve numbers the old code
+      kept. A test pins the pass's exact output for a fixed history next to it.
+    - Still possible: members who confirm games force one pass per game they confirm.
+      That needs all four players of each game and leaves the games in the record, so it
+      is accepted.
 - **Standings row:** rank (by Elo), player, Elo (rounded), GP, W, L, win %, PF, PA, +/-,
   individual points per game, sinks. Players with no games in the period are left out.
   Removed players appear as "(removed)"; anonymized ones as "Former player N".
+  - Settled in S9 (2026-12-21):
+    - A removed player keeps their name with the mark, as in "Bo (removed)". An anonymized
+      one shows the name anonymizing gave them, without it.
+    - The rank is on the Elo as shown (rounded). Players level on it share a rank
+      (1, 1, 3), and are listed by name within it. Teammates move together, so ties are
+      common.
+    - PF and PA are the team's score and the other team's. Win % is a whole percent,
+      points per game has one decimal, and +/- is signed, with a minus sign (`+2`, `0`,
+      `−2`).
 - **Pairs table:** unordered pairs with at least 3 confirmed games together in the
   period, showing GP, W, L, win % and +/-.
 - **Player page:** the standings row, Elo after each game (a table), partners (GP/W/L
@@ -720,7 +762,7 @@ device), plaintext tokens.
 | Other headers | `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`, and a `Permissions-Policy` that disables camera, mic and geolocation. `same-origin`, not `no-referrer`: under `no-referrer` browsers send `Origin: null` with a plain form POST, so the CSRF check refused every form (sign-out first); changed in S3, 2026-12-18. |
 | Authorization | Each route declares its access level, enforced and tested by walking the route table (§3.4). Participant, submitter and admin checks happen in the service layer, not only in the UI. |
 | Host confusion | Requests to other hosts get a 308 redirect (GET) or a 403. |
-| Abuse by a member | Open-game cap, body limits, rate limits on setup and invites. |
+| Abuse by a member | Open-game cap, body limits, rate limits on setup and invites. Standings read the game history only after the confirmed games change, not on every view, so reloading them doesn't use up the daily rows-read quota; confirming games still costs one pass each (added in S9, §3.7). |
 | Shared device | The service-worker cache holds member pages; sign-out clears every cache. |
 | Downgrade | A database newer than the code gets 503, never a write. |
 
@@ -895,6 +937,17 @@ real container instead.
 - "All time" covers every season.
 - Standings for 5,000 confirmed games render within a fixed CPU budget (asserted
   timing, run with the injected clock).
+- Added after S9's review (2026-12-21): a repeat view reads a bounded number of rows
+  (counted with `rowsRead`), however long the history, and gives what a pass from scratch
+  gives; so does a view after the DO is evicted. A confirmation, a void or a confirmed
+  game written by an import makes the next page pass over the games again. Open-game
+  changes don't.
+- Added after S9's review (2026-12-21): the page shows the kept pass, and passes over the
+  games again when the kept one carries another `TALLY_VERSION`. The pass's exact output
+  for a fixed history is pinned to `TALLY_VERSION`.
+- Added after S9's review (2026-12-21): the database refuses to change a confirmed or
+  voided game's id, players or row, or to delete it, `INSERT OR REPLACE` and
+  `UPDATE OR REPLACE` included.
 
 **PWA**
 
@@ -1198,12 +1251,43 @@ It does not build S1.
   - Done when: the tests pass, and `e2e.mjs` runs the reject → edit → confirm sequence
     against both runtimes.
 
-- [ ] **S9: Standings** — `/standings` shows all-time Elo standings with W–L, win %,
+- [x] **S9: Standings** — `/standings` shows all-time Elo standings with W–L, win %,
   PF/PA, +/-, points per game and sinks, from confirmed games only.
   - Depends on: S8
   - Tests: "elo is zero-sum", "equal teams move by exactly 16", "confirmation order
     does not change ratings", "only confirmed games count", "5,000 games render within
-    budget", "removed and anonymized players are labelled"
+    budget", "removed and anonymized players are labelled", "standings are recomputed
+    only when the confirmed games change" (added after S9's security review, 2026-12-21)
+  - Notes from S9 (2026-12-21):
+    - The security review found that every view read the whole history (§3.7). Migration
+      9 adds `stats_cache` and its triggers; the pass is kept by `cachedTally` in
+      `src/stats/standings.ts`. It took three reviews:
+      - First, a version counter bumped by triggers, with the pass in the DO's memory. An
+        evicted DO lost it, so a member viewing once every few minutes still forced a
+        pass every time. The pass moved to `stats_cache`.
+      - Then a third review found that `INSERT OR REPLACE` got past the guards, and that
+        a code change to the pass would keep serving what the old code kept. Hence the
+        insert and REPLACE guards, `TALLY_VERSION` with its pinned output, and clearing
+        the table in place of the counter (nothing to keep in `meta`).
+      - The 5,000-game budget test times a first view, so it still covers the full pass.
+      - Also tested: "the page shows the kept pass, and passes again over one older code
+        kept", "the kept pass is pinned to TALLY_VERSION", and in
+        `test/migrations.test.ts`, "a confirmed or voided game keeps its players and is
+        never deleted".
+      - Durable Object SQLite allows `CREATE TRIGGER` and `RAISE(ABORT)`, which S15's
+        note on `rules` triggers asks about. S15's note numbers that migration 9; S9 took
+        9.
+    - The tests are in `test/standings.test.ts`. The confirm, reject and withdraw form
+      posts moved from `test/lifecycle.test.ts` to `test/helpers/games.ts`, for both.
+    - "Only confirmed games count" sets a game `voided` with SQL, since voiding is S12's.
+      S12's "voided game leaves standings" does it through the admin's form.
+    - The 5,000-game budget is 500 ms, timed from the test around the request: workerd's
+      clock moves only at I/O, so the DO can't time itself. It took about 60 ms here, and
+      four times the games took four times as long.
+    - The ratings live in `src/stats/elo.ts` (pure) and the pass over the games in
+      `src/stats/standings.ts`. S10's Elo history can take each game's rating change
+      from `applyGame`.
+    - The nav bar links to `/standings`.
   - Done when: the tests pass, and `e2e.mjs` sees 1016/984 against both runtimes.
 
 - [ ] **S10: Player pages and pair standings** — the player page (stats row, Elo

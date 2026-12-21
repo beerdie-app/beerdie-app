@@ -8,13 +8,16 @@ import { expect, it } from "vitest";
 import { confirmGame, editGame, rejectGame, withdrawGame } from "../src/games/service";
 import type { GameInput } from "../src/games/validate";
 import {
+  confirm,
   expectRedirect,
   gameForm,
   get,
+  reject,
   section,
   selectOptions,
   submit,
   waitingBadge,
+  withdraw,
 } from "./helpers/games";
 import {
   DAY,
@@ -54,19 +57,8 @@ const EIGHT_SIX_INPUT: GameInput = {
   },
 };
 
-// The game page's forms, as a browser posts them. The confirm, reject and edit forms
-// carry the revision the page showed.
-function confirm(league: TestLeague, cookie: string, gameId: number, revision: number) {
-  return league.fetch(`/games/${gameId}/confirm`, formPost({ revision: String(revision) }, cookie));
-}
-
-function reject(league: TestLeague, cookie: string, gameId: number, revision: number, reason = "") {
-  return league.fetch(
-    `/games/${gameId}/reject`,
-    formPost({ revision: String(revision), reason }, cookie),
-  );
-}
-
+// The edit form, as a browser posts it, with the revision it showed. The confirm, reject
+// and withdraw forms are in ./helpers/games.
 function edit(
   league: TestLeague,
   cookie: string,
@@ -78,10 +70,6 @@ function edit(
     `/games/${gameId}/edit`,
     gameForm({ revision: String(revision), ...fields }, cookie),
   );
-}
-
-function withdraw(league: TestLeague, cookie: string, gameId: number) {
-  return league.fetch(`/games/${gameId}/withdraw`, formPost({}, cookie));
 }
 
 async function gamePage(league: TestLeague, gameId: number, cookie: string): Promise<string> {

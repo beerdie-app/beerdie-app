@@ -257,6 +257,97 @@ export const MIGRATIONS: readonly Migration[] = [
       FOREIGN KEY (game_id, player_id) REFERENCES game_players (game_id, player_id)
     ) STRICT;`,
   },
+  {
+    version: 9,
+    // S9: the standings read every confirmed game, so the last pass is kept in stats_cache
+    // (one row per period: 'all' until S11 adds seasons) and reused while it stands
+    // (src/stats/standings.ts). In the database rather than the DO's memory, so an evicted
+    // DO doesn't pass over the games again, and a rolled-back transaction takes back what
+    // it kept or cleared.
+    //
+    // The database clears it, so no write path (S8's confirm, S12's void, S15's import)
+    // can forget to: when a confirmed game or a confirmed game's player is inserted, and
+    // when a game becomes or stops being confirmed. Clearing an empty table writes nothing,
+    // so an import pays nothing for it.
+    //
+    // Between those, a confirmed game never changes (CLAUDE.md), and the guards below make
+    // the database refuse it too. A confirmed or voided game keeps its id, its row and its
+    // four players. Durable Object SQLite runs with recursive_triggers off, so REPLACE
+    // deletes rows without firing delete triggers: inserts are guarded as well. An import
+    // still writes a closed game's row, then its four players (the foreign key's order).
+    // status and game_id are NOT NULL and the guards use EXISTS or IS NOT, so no WHEN here
+    // can evaluate to NULL.
+    sql: `CREATE TABLE stats_cache (
+      period TEXT PRIMARY KEY NOT NULL,
+      tally TEXT NOT NULL CHECK (json_valid(tally))
+    ) STRICT;
+
+    CREATE TRIGGER games_confirmed_insert AFTER INSERT ON games
+    WHEN NEW.status = 'confirmed'
+    BEGIN
+      DELETE FROM stats_cache;
+    END;
+
+    CREATE TRIGGER games_confirmed_update AFTER UPDATE ON games
+    WHEN OLD.status = 'confirmed' OR NEW.status = 'confirmed'
+    BEGIN
+      DELETE FROM stats_cache;
+    END;
+
+    CREATE TRIGGER game_players_confirmed_insert AFTER INSERT ON game_players
+    WHEN EXISTS (SELECT 1 FROM games WHERE id = NEW.game_id AND status = 'confirmed')
+    BEGIN
+      DELETE FROM stats_cache;
+    END;
+
+    CREATE TRIGGER games_closed_replace BEFORE INSERT ON games
+    WHEN EXISTS (SELECT 1 FROM games WHERE id = NEW.id AND status IN ('confirmed', 'voided'))
+    BEGIN
+      SELECT RAISE(ABORT, 'a confirmed game is never replaced');
+    END;
+
+    CREATE TRIGGER games_id_fixed BEFORE UPDATE OF id ON games
+    WHEN NEW.id IS NOT OLD.id
+    BEGIN
+      SELECT RAISE(ABORT, 'a game keeps its id');
+    END;
+
+    CREATE TRIGGER games_closed_delete BEFORE DELETE ON games
+    WHEN OLD.status IN ('confirmed', 'voided')
+    BEGIN
+      SELECT RAISE(ABORT, 'a confirmed game is never deleted');
+    END;
+
+    CREATE TRIGGER game_players_closed_insert BEFORE INSERT ON game_players
+    WHEN EXISTS (
+      SELECT 1 FROM games WHERE id = NEW.game_id AND status IN ('confirmed', 'voided')
+    ) AND (
+      (SELECT COUNT(*) FROM game_players WHERE game_id = NEW.game_id) >= 4
+      OR EXISTS (
+        SELECT 1 FROM game_players WHERE game_id = NEW.game_id AND player_id = NEW.player_id
+      )
+    )
+    BEGIN
+      SELECT RAISE(ABORT, 'a confirmed game is never edited');
+    END;
+
+    CREATE TRIGGER game_players_closed_update BEFORE UPDATE ON game_players
+    WHEN EXISTS (
+      SELECT 1 FROM games
+      WHERE id IN (OLD.game_id, NEW.game_id) AND status IN ('confirmed', 'voided')
+    )
+    BEGIN
+      SELECT RAISE(ABORT, 'a confirmed game is never edited');
+    END;
+
+    CREATE TRIGGER game_players_closed_delete BEFORE DELETE ON game_players
+    WHEN EXISTS (
+      SELECT 1 FROM games WHERE id = OLD.game_id AND status IN ('confirmed', 'voided')
+    )
+    BEGIN
+      SELECT RAISE(ABORT, 'a confirmed game is never edited');
+    END;`,
+  },
 ];
 
 export const LATEST_VERSION = MIGRATIONS.at(-1)?.version ?? 0;

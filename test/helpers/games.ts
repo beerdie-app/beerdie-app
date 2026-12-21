@@ -35,6 +35,29 @@ export function submit(league: TestLeague, cookie: string, fields: Record<string
   return league.fetch("/games", gameForm(fields, cookie));
 }
 
+// The game page's forms, as a browser posts them. The confirm and reject forms carry the
+// revision the page showed.
+export function confirm(league: TestLeague, cookie: string, gameId: number, revision: number) {
+  return league.fetch(`/games/${gameId}/confirm`, formPost({ revision: String(revision) }, cookie));
+}
+
+export function reject(
+  league: TestLeague,
+  cookie: string,
+  gameId: number,
+  revision: number,
+  reason = "",
+) {
+  return league.fetch(
+    `/games/${gameId}/reject`,
+    formPost({ revision: String(revision), reason }, cookie),
+  );
+}
+
+export function withdraw(league: TestLeague, cookie: string, gameId: number) {
+  return league.fetch(`/games/${gameId}/withdraw`, formPost({}, cookie));
+}
+
 export function get(league: TestLeague, path: string, cookie: string): Promise<Response> {
   return league.fetch(path, { headers: { Cookie: cookie } });
 }

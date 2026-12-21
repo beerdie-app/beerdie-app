@@ -71,6 +71,16 @@ it("applies migrations to an empty database", async () => {
       "table seasons",
       "table sessions",
       "table setup_tokens",
+      "table stats_cache",
+      "trigger game_players_closed_delete",
+      "trigger game_players_closed_insert",
+      "trigger game_players_closed_update",
+      "trigger game_players_confirmed_insert",
+      "trigger games_closed_delete",
+      "trigger games_closed_replace",
+      "trigger games_confirmed_insert",
+      "trigger games_confirmed_update",
+      "trigger games_id_fixed",
     ]);
     expect(metaRows(state.storage).map(({ key }) => key)).toEqual(["created_at", "instance_id"]);
   });
@@ -341,6 +351,130 @@ it("the games tables refuse rows that break the game lifecycle", async () => {
         "INSERT INTO confirmations (game_id, player_id, revision, confirmed_at) VALUES (1, 5, 1, 0)",
       ),
     ).toThrow(/FOREIGN KEY constraint failed/);
+  });
+});
+
+// S9: the standings' last pass is kept until the confirmed games change (migration 9), and
+// triggers clear it when they do. Between those changes a confirmed game never changes
+// (CLAUDE.md), and the database refuses it too: a confirmed or voided game keeps its id, its
+// row and its four players, REPLACE included. An open game's players are still replaced by
+// an edit, and an import still writes a closed game's row and then its players.
+it("a confirmed or voided game keeps its players and is never deleted", async () => {
+  const stub = env.LEAGUE.get(env.LEAGUE.newUniqueId());
+  await runInDurableObject(stub, (_instance, state) => {
+    const { sql } = state.storage;
+    for (const id of [1, 2, 3, 4, 5, 6]) {
+      sql.exec(
+        `INSERT INTO players (id, display_name, display_name_key, webauthn_user_id, created_at)
+         VALUES (?, ?, ?, randomblob(16), 0)`,
+        id,
+        `P${id}`,
+        `p${id}`,
+      );
+    }
+    sql.exec("INSERT INTO seasons (id, name, started_at, started_by) VALUES (1, 'Season 1', 0, 1)");
+    sql.exec(
+      `INSERT INTO rules (id, target, win_by, sink_rule, created_by, created_at)
+       VALUES (1, 7, 2, 'tally', 1, 0)`,
+    );
+    // A kept pass, and whether it is still there.
+    const keep = () =>
+      sql.exec(
+        "INSERT INTO stats_cache (period, tally) VALUES ('all', '{}') ON CONFLICT DO NOTHING",
+      );
+    const kept = () => sql.exec("SELECT 1 FROM stats_cache").toArray().length > 0;
+    const insertGame = (id: number, status: string, verb = "INSERT") =>
+      sql.exec(
+        `${verb} INTO games (id, status, revision, submitted_by, season_id, rules_id,
+           played_at, updated_at, expires_at, score_a, score_b, winner, confirmed_at,
+           voided_by, voided_at, void_reason)
+         VALUES (?, ?, 1, 1, 1, 1, 0, 0, 1, 7, 5, 'A', ?, ?, ?, ?)`,
+        id,
+        status,
+        status === "confirmed" || status === "voided" ? 0 : null,
+        ...(status === "voided" ? [1, 0, "twice"] : [null, null, null]),
+      );
+    const insertPlayer = (gameId: number, playerId: number, team: string, verb = "INSERT") =>
+      sql.exec(
+        `${verb} INTO game_players (game_id, player_id, team, points, sinks) VALUES (?, ?, ?, 0, 0)`,
+        gameId,
+        playerId,
+        team,
+      );
+    // Game 1 is pending, 2 confirmed, 3 voided, written as an import writes them: the row,
+    // then the players. Game 1 has player 4 where the others have 5.
+    for (const [id, status, last] of [
+      [1, "pending", 4],
+      [2, "confirmed", 5],
+      [3, "voided", 5],
+    ] as const) {
+      keep();
+      insertGame(id, status);
+      // A confirmed game's row clears the kept pass; a pending or voided one doesn't.
+      expect(kept(), `${status} game row`).toBe(status !== "confirmed");
+      keep();
+      for (const [player, team] of [
+        [1, "A"],
+        [2, "A"],
+        [3, "B"],
+      ] as const) {
+        insertPlayer(id, player, team);
+      }
+      // So do its players: a view between the row and them would have kept a partial pass.
+      expect(kept(), `${status} game's players`).toBe(status !== "confirmed");
+      insertPlayer(id, last, "B");
+      sql.exec("DELETE FROM stats_cache");
+    }
+
+    for (const id of [2, 3]) {
+      const edited = /a confirmed game is never edited/;
+      expect(() => sql.exec("UPDATE game_players SET points = 1 WHERE game_id = ?", id)).toThrow(
+        edited,
+      );
+      expect(() => sql.exec("DELETE FROM game_players WHERE game_id = ?", id)).toThrow(edited);
+      // REPLACE deletes without firing delete triggers, so inserts are refused too.
+      expect(() => insertPlayer(id, 1, "B", "INSERT OR REPLACE")).toThrow(edited);
+      expect(() => insertPlayer(id, 6, "B")).toThrow(edited);
+      // Nor can a player be moved from an open game into it.
+      expect(() =>
+        sql.exec("UPDATE game_players SET game_id = ? WHERE game_id = 1 AND player_id = 4", id),
+      ).toThrow(edited);
+      expect(() => sql.exec("DELETE FROM games WHERE id = ?", id)).toThrow(
+        /a confirmed game is never deleted/,
+      );
+      expect(() => insertGame(id, "pending", "INSERT OR REPLACE")).toThrow(
+        /a confirmed game is never replaced/,
+      );
+      expect(() => sql.exec("UPDATE OR REPLACE games SET id = ? WHERE id = 1", id)).toThrow(
+        /a game keeps its id/,
+      );
+    }
+    expect(
+      sql
+        .exec(
+          `SELECT games.id, games.status, SUM(points) AS points, COUNT(*) AS players
+           FROM games JOIN game_players ON game_players.game_id = games.id
+           GROUP BY games.id ORDER BY games.id`,
+        )
+        .toArray(),
+    ).toEqual([
+      { id: 1, status: "pending", points: 0, players: 4 },
+      { id: 2, status: "confirmed", points: 0, players: 4 },
+      { id: 3, status: "voided", points: 0, players: 4 },
+    ]);
+
+    // An open game's players can still change, as an edit replaces them, and the kept
+    // pass stands.
+    keep();
+    sql.exec("UPDATE game_players SET points = 1 WHERE game_id = 1");
+    sql.exec("DELETE FROM game_players WHERE game_id = 1");
+    expect(kept()).toBe(true);
+    // A void clears it: the game stops counting.
+    sql.exec(
+      `UPDATE games SET status = 'voided', voided_by = 1, voided_at = 0, void_reason = 'x'
+       WHERE id = 2`,
+    );
+    expect(kept()).toBe(false);
   });
 });
 
