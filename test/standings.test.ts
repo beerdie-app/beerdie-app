@@ -6,12 +6,11 @@ import { evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { expect, it } from "vitest";
 import type { League } from "../src/league";
 import { applyGame, type EloGame, eloChange } from "../src/stats/elo";
-import { standings, TALLY_VERSION } from "../src/stats/standings";
+import { TALLY_VERSION } from "../src/stats/standings";
 import { confirm, expectRedirect, get, reject, submit, withdraw } from "./helpers/games";
 import {
   adminLeague,
   DAY,
-  leagueContext,
   leagueWithPlayers,
   MINUTE,
   removePlayer,
@@ -237,9 +236,17 @@ it("only confirmed games count", async () => {
 });
 
 // Confirmed games written straight into the database, as an import (S15) writes them:
-// each among four of players 1..`players`, played a minute apart, all before T0. Returns
-// their ids.
-function seedConfirmedGames(sql: SqlStorage, games: number, players: number): number[] {
+// each among four of players 1..`players`, played (and confirmed) a minute apart, all
+// before T0, unless `times` says otherwise for the game at each index. Returns their ids.
+function seedConfirmedGames(
+  sql: SqlStorage,
+  games: number,
+  players: number,
+  times: {
+    playedAt?: (index: number) => number;
+    confirmedAt?: (index: number) => number;
+  } = {},
+): number[] {
   const { season, rules } = sql
     .exec<{ season: number; rules: number }>(
       "SELECT (SELECT MAX(id) FROM seasons) AS season, (SELECT MAX(id) FROM rules) AS rules",
@@ -258,7 +265,7 @@ function seedConfirmedGames(sql: SqlStorage, games: number, players: number): nu
       ][index % 3] ?? [];
     const winner = index % 5 === 0 ? "B" : "A";
     const [scoreA, scoreB] = winner === "A" ? [7, 5] : [5, 7];
-    const at = T0 - (games - index) * MINUTE;
+    const at = times.playedAt?.(index) ?? T0 - (games - index) * MINUTE;
     const { id } = sql
       .exec<{ id: number }>(
         `INSERT INTO games (status, revision, submitted_by, season_id, rules_id, played_at,
@@ -273,7 +280,7 @@ function seedConfirmedGames(sql: SqlStorage, games: number, players: number): nu
         scoreA,
         scoreB,
         winner,
-        at,
+        times.confirmedAt?.(index) ?? at,
       )
       .one();
     lineup.forEach((playerId, slot) => {
@@ -333,7 +340,7 @@ it("5,000 games render within budget", async () => {
   expect(elapsed).toBeLessThan(BUDGET_MS);
 });
 
-// The SqlStorage a computation runs against, counting the rows each statement reads
+// The SqlStorage the DO's requests run against, counting the rows each statement reads
 // (cursor.rowsRead): what Cloudflare meters, and what the free plan caps per day.
 function countingSql(sql: SqlStorage): { sql: SqlStorage; rowsRead: () => number } {
   const cursors: SqlStorageCursor<Record<string, SqlStorageValue>>[] = [];
@@ -356,10 +363,15 @@ function countingSql(sql: SqlStorage): { sql: SqlStorage; rowsRead: () => number
   };
 }
 
-// The sum of games played over the rows: four per game.
-function gamesPlayed(rows: readonly { played: number }[]): number {
-  return rows.reduce((sum, { played }) => sum + played, 0);
+// The games a standings page counts: its GP column adds up to four per game.
+function pageGames(rows: readonly string[][]): number {
+  return rows.reduce((sum, row) => sum + Number(row[3]), 0) / 4;
 }
+
+// What a repeat view of /standings may read, whatever the history: the session, the open
+// games, the kept pass and the players. It read 14 to 19 rows when S9 was built
+// (2026-12-21), where a pass over 1,000 games reads over 4,000.
+const KEPT_ROWS = 50;
 
 it("standings are recomputed only when the confirmed games change", async () => {
   // Without the cache every view reads the whole history: about ten rows per game.
@@ -368,37 +380,44 @@ it("standings are recomputed only when the confirmed games change", async () => 
   await runInDurableObject(league.stub, (_instance, state) =>
     state.storage.transactionSync(() => seedConfirmedGames(state.storage.sql, HISTORY, 4)),
   );
-  // What a view computes, counting the rows it reads.
-  const view = () =>
-    runInDurableObject(league.stub, (instance: League, state) => {
-      const counting = countingSql(state.storage.sql);
-      const rows = standings({ ...leagueContext(instance, state), sql: counting.sql });
-      return { rowsRead: counting.rowsRead(), rows };
+  // A member's page, counting the rows the whole request reads: League reads
+  // ctx.storage.sql on every request (src/league.ts), so it gets the counting one.
+  const view = async () => {
+    let counting: ReturnType<typeof countingSql> | undefined;
+    let original: PropertyDescriptor | undefined;
+    await runInDurableObject(league.stub, (_instance, state) => {
+      original = Object.getOwnPropertyDescriptor(state.storage, "sql");
+      counting = countingSql(state.storage.sql);
+      Object.defineProperty(state.storage, "sql", { value: counting.sql, configurable: true });
     });
-  // The same, from scratch: as if nothing had been kept.
-  const fromScratch = () =>
-    runInDurableObject(league.stub, (instance: League, state) => {
-      state.storage.sql.exec("DELETE FROM stats_cache");
-      return standings(leagueContext(instance, state));
+    const rows = standingsRows(await standingsPage(league, players.Bo.cookie));
+    await runInDurableObject(league.stub, (_instance, state) => {
+      if (original) Object.defineProperty(state.storage, "sql", original);
+      else Reflect.deleteProperty(state.storage, "sql");
     });
-  // A member's page, whose GP column adds up to four per counted game.
-  const pageGames = async () =>
-    standingsRows(await standingsPage(league, players.Bo.cookie)).reduce(
-      (sum, row) => sum + Number(row[3]),
-      0,
-    ) / 4;
-  // After the page: a view reads the kept pass, the open games expiry looks at and the
-  // four players, and gives what a pass from scratch gives.
+    return { rowsRead: counting?.rowsRead() ?? 0, rows };
+  };
+  // The page from scratch: as if nothing had been kept.
+  const fromScratch = async () => {
+    await league.query("DELETE FROM stats_cache");
+    return standingsRows(await standingsPage(league, players.Bo.cookie));
+  };
+  // The page passes over the whole history: about ten rows per game.
+  const expectPassed = async (games: number) => {
+    const { rowsRead, rows } = await view();
+    expect(rowsRead).toBeGreaterThan(4 * HISTORY);
+    expect(pageGames(rows)).toBe(games);
+  };
+  // The page reads the kept pass, the session, the open games and the players, and shows
+  // what a pass from scratch shows.
   const expectKept = async (games: number) => {
     const { rowsRead, rows } = await view();
-    expect(rowsRead).toBeLessThan(20);
-    expect(gamesPlayed(rows)).toBe(4 * games);
+    expect(rowsRead).toBeLessThan(KEPT_ROWS);
+    expect(pageGames(rows)).toBe(games);
     expect(rows).toEqual(await fromScratch());
   };
 
-  const first = await view();
-  expect(first.rowsRead).toBeGreaterThan(4 * HISTORY);
-  expect(gamesPlayed(first.rows)).toBe(4 * HISTORY);
+  await expectPassed(HISTORY);
   await expectKept(HISTORY);
 
   // Open games don't count, so recording, confirming short of four, disputing,
@@ -425,7 +444,7 @@ it("standings are recomputed only when the confirmed games change", async () => 
       `/games/${next + 2}`,
     );
   }
-  expect(await pageGames()).toBe(HISTORY + 1);
+  await expectPassed(HISTORY + 1);
   await expectKept(HISTORY + 1);
 
   // So does a void (S12's form; set here, as its tests will).
@@ -435,14 +454,14 @@ it("standings are recomputed only when the confirmed games change", async () => 
     league.clock.now,
     next + 2,
   );
-  expect(await pageGames()).toBe(HISTORY);
+  await expectPassed(HISTORY);
   await expectKept(HISTORY);
 
   // And a confirmed game written straight in, as an import (S15) writes them.
   await runInDurableObject(league.stub, (_instance, state) =>
     seedConfirmedGames(state.storage.sql, 1, 4),
   );
-  expect(await pageGames()).toBe(HISTORY + 1);
+  await expectPassed(HISTORY + 1);
   await expectKept(HISTORY + 1);
 
   // It is kept in the database, not the DO's memory: a DO that was evicted (idle) or
@@ -458,37 +477,71 @@ it("standings are recomputed only when the confirmed games change", async () => 
   await expectKept(HISTORY + 1);
 });
 
-it("the page shows the kept pass, and passes again over one older code kept", async () => {
-  const { league, admin } = await adminLeague();
-  // No confirmed games, but a kept pass that says Ada has played three.
-  const ada = {
-    playerId: 1,
-    rating: 1234,
-    played: 3,
-    won: 3,
-    lost: 0,
-    pointsFor: 21,
-    pointsAgainst: 9,
-    points: 12,
-    sinks: 1,
-  };
-  const keep = (version: number) =>
-    league.query(
-      "INSERT INTO stats_cache (period, tally) VALUES ('all', ?) ON CONFLICT DO UPDATE SET tally = excluded.tally",
-      JSON.stringify({ version, players: [ada] }),
-    );
+// A kept pass, as stats_cache holds it.
+function keepPass(league: TestLeague, tally: string) {
+  return league.query(
+    `INSERT INTO stats_cache (period, tally) VALUES ('all', ?)
+     ON CONFLICT DO UPDATE SET tally = excluded.tally`,
+    tally,
+  );
+}
 
-  await keep(TALLY_VERSION);
+// A kept pass's entry saying Ada has played three, in a league with no confirmed games.
+const ADA_KEPT = {
+  playerId: 1,
+  rating: 1234,
+  played: 3,
+  won: 3,
+  lost: 0,
+  pointsFor: 21,
+  pointsAgainst: 9,
+  points: 12,
+  sinks: 1,
+};
+
+it("the page shows the kept pass", async () => {
+  const { league, admin } = await adminLeague();
+  await keepPass(league, JSON.stringify({ version: TALLY_VERSION, players: [ADA_KEPT] }));
   expect(standingsRows(await standingsPage(league, admin.cookie))).toEqual([
     ["1", "Ada", "1234", "3", "3", "0", "100%", "21", "9", "+12", "4.0", "1"],
   ]);
+});
 
-  // Kept by code that computed it differently: passed over again, and replaced.
-  await keep(TALLY_VERSION - 1);
-  expect(await standingsPage(league, admin.cookie)).toContain("No confirmed games yet.");
+// What the page shows and keeps when it passes over a league with no confirmed games.
+async function expectPassedAgain(league: TestLeague, cookie: string) {
+  expect(await standingsPage(league, cookie)).toContain("No confirmed games yet.");
   expect(await league.query("SELECT period, tally FROM stats_cache")).toEqual([
     { period: "all", tally: JSON.stringify({ version: TALLY_VERSION, players: [] }) },
   ]);
+}
+
+// Older code after an upgrade, newer code after a rollback: either computed it differently.
+it("the page passes again over a pass other code kept", async () => {
+  const { league, admin } = await adminLeague();
+  for (const version of [TALLY_VERSION - 1, TALLY_VERSION + 1]) {
+    await keepPass(league, JSON.stringify({ version, players: [ADA_KEPT] }));
+    await expectPassedAgain(league, admin.cookie);
+  }
+});
+
+// Nothing writes these, but a kept pass is data: one that isn't what tally() wrote is
+// passed over and replaced, not shown as NaN or a 500.
+it("a malformed kept pass is passed over again", async () => {
+  const { league, admin } = await adminLeague();
+  const version = TALLY_VERSION;
+  for (const tally of [
+    "null",
+    "[]",
+    JSON.stringify({ version }),
+    JSON.stringify({ version, players: [null] }),
+    JSON.stringify({ version, players: [{ playerId: 1 }] }),
+    JSON.stringify({ version, players: [{ ...ADA_KEPT, rating: "1234" }] }),
+    // JSON has no Infinity, but parses a number too large for a double as one.
+    JSON.stringify({ version, players: [ADA_KEPT] }).replace('"rating":1234', '"rating":1e999'),
+  ]) {
+    await keepPass(league, tally);
+    await expectPassedAgain(league, admin.cookie);
+  }
 });
 
 // The pass's exact output for a fixed history, as stats_cache keeps it. Nothing clears a kept
@@ -496,8 +549,15 @@ it("the page shows the kept pass, and passes again over one older code kept", as
 // (src/stats/standings.ts): if this fails, bump it, then update the version and the numbers.
 it("the kept pass is pinned to TALLY_VERSION", async () => {
   const { league, admin } = await leagueWithPlayers(["Bo", "Cy", "Di"]);
+  // Played in neither id nor confirmation order, and games 1 and 6 at the same time, so the
+  // numbers below hold only for (played_at, id). Id order, games 6 then 1, confirmation
+  // order and the reverse each move a rating by about 3 (worked out apart from src/).
+  const PLAYED = [0, 3, 1, 4, 2, 0];
   await runInDurableObject(league.stub, (_instance, state) =>
-    seedConfirmedGames(state.storage.sql, 6, 4),
+    seedConfirmedGames(state.storage.sql, 6, 4, {
+      playedAt: (index) => T0 - (10 - (PLAYED[index] ?? 0)) * MINUTE,
+      confirmedAt: (index) => T0 - (index + 1) * MINUTE,
+    }),
   );
   await standingsPage(league, admin.cookie);
   const [kept] = await league.query<{ tally: string }>("SELECT tally FROM stats_cache");
@@ -507,7 +567,7 @@ it("the kept pass is pinned to TALLY_VERSION", async () => {
     players: [
       {
         playerId: 1,
-        rating: 972.4085045869264,
+        rating: 969.4695015289755,
         played: 6,
         won: 2,
         lost: 4,
@@ -518,7 +578,7 @@ it("the kept pass is pinned to TALLY_VERSION", async () => {
       },
       {
         playerId: 2,
-        rating: 1030.5304984710244,
+        rating: 1033.4695015289753,
         played: 6,
         won: 4,
         lost: 2,
@@ -529,7 +589,7 @@ it("the kept pass is pinned to TALLY_VERSION", async () => {
       },
       {
         playerId: 3,
-        rating: 1030.5304984710244,
+        rating: 1027.5914954130737,
         played: 6,
         won: 4,
         lost: 2,
@@ -540,7 +600,7 @@ it("the kept pass is pinned to TALLY_VERSION", async () => {
       },
       {
         playerId: 4,
-        rating: 966.5304984710245,
+        rating: 969.4695015289755,
         played: 6,
         won: 2,
         lost: 4,

@@ -1,6 +1,6 @@
-// Elo for 2v2 games (SPEC.md §3.7, §3.13 #7). Pure: the standings feed it the confirmed
-// games in (played_at, id) order, from scratch on every read, so the order in which games
-// were confirmed never matters.
+// Elo for 2v2 games (SPEC.md §3.7, §3.13 #7). Pure: the standings feed it every confirmed
+// game in (played_at, id) order whenever they pass over the games again
+// (src/stats/standings.ts), so the order in which games were confirmed never matters.
 import type { Team } from "../games/validate";
 
 export const START_RATING = 1000;

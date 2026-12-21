@@ -76,8 +76,11 @@ it("applies migrations to an empty database", async () => {
       "trigger game_players_closed_insert",
       "trigger game_players_closed_update",
       "trigger game_players_confirmed_insert",
+      "trigger game_players_rowid_fixed",
+      "trigger game_players_rowid_replace",
       "trigger games_closed_delete",
       "trigger games_closed_replace",
+      "trigger games_closed_update",
       "trigger games_confirmed_insert",
       "trigger games_confirmed_update",
       "trigger games_id_fixed",
@@ -357,8 +360,9 @@ it("the games tables refuse rows that break the game lifecycle", async () => {
 // S9: the standings' last pass is kept until the confirmed games change (migration 9), and
 // triggers clear it when they do. Between those changes a confirmed game never changes
 // (CLAUDE.md), and the database refuses it too: a confirmed or voided game keeps its id, its
-// row and its four players, REPLACE included. An open game's players are still replaced by
-// an edit, and an import still writes a closed game's row and then its players.
+// row and its four players, two a side, REPLACE and the rowid aliases included. Its row
+// changes only by a void. An open game's players are still replaced by an edit, and an
+// import still writes a closed game's row and then its players.
 it("a confirmed or voided game keeps its players and is never deleted", async () => {
   const stub = env.LEAGUE.get(env.LEAGUE.newUniqueId());
   await runInDurableObject(stub, (_instance, state) => {
@@ -372,7 +376,10 @@ it("a confirmed or voided game keeps its players and is never deleted", async ()
         `p${id}`,
       );
     }
-    sql.exec("INSERT INTO seasons (id, name, started_at, started_by) VALUES (1, 'Season 1', 0, 1)");
+    sql.exec(
+      `INSERT INTO seasons (id, name, started_at, started_by)
+       VALUES (1, 'Season 1', 0, 1), (2, 'Season 2', 1, 1)`,
+    );
     sql.exec(
       `INSERT INTO rules (id, target, win_by, sink_rule, created_by, created_at)
        VALUES (1, 7, 2, 'tally', 1, 0)`,
@@ -425,6 +432,9 @@ it("a confirmed or voided game keeps its players and is never deleted", async ()
       insertPlayer(id, last, "B");
       sql.exec("DELETE FROM stats_cache");
     }
+    // Game 4 is pending with no players yet, so no foreign key stands in for a guard.
+    insertGame(4, "pending");
+    const rowidAliases = ["rowid", "_rowid_", "oid"];
 
     for (const id of [2, 3]) {
       const edited = /a confirmed game is never edited/;
@@ -448,7 +458,64 @@ it("a confirmed or voided game keeps its players and is never deleted", async ()
       expect(() => sql.exec("UPDATE OR REPLACE games SET id = ? WHERE id = 1", id)).toThrow(
         /a game keeps its id/,
       );
+
+      // Setting a rowid alias changes the id without naming it.
+      for (const alias of rowidAliases) {
+        expect(() => sql.exec(`UPDATE OR REPLACE games SET ${alias} = ? WHERE id = 4`, id)).toThrow(
+          /a game keeps its id/,
+        );
+      }
+      // game_players' key isn't its rowid, so a REPLACE on the rowid of one of a closed
+      // game's players would delete it, by an update or an insert.
+      const { rowid } = sql
+        .exec<{ rowid: number }>(
+          "SELECT rowid FROM game_players WHERE game_id = ? AND player_id = 1",
+          id,
+        )
+        .one();
+      for (const alias of rowidAliases) {
+        expect(() =>
+          sql.exec(
+            `UPDATE OR REPLACE game_players SET ${alias} = ? WHERE game_id = 1 AND player_id = 4`,
+            rowid,
+          ),
+        ).toThrow(/a game_players row keeps its rowid/);
+        expect(() =>
+          sql.exec(
+            `INSERT OR REPLACE INTO game_players (${alias}, game_id, player_id, team, points, sinks)
+             VALUES (?, 1, 6, 'B', 0, 0)`,
+            rowid,
+          ),
+        ).toThrow(edited);
+      }
+
+      // The row itself: no new score, date or season, and no way back to open, which would
+      // let its players be edited.
+      for (const change of [
+        "score_a = 0, score_b = 7, winner = 'B'",
+        "played_at = 1",
+        "season_id = 2",
+        `status = 'pending', confirmed_at = NULL, voided_by = NULL, voided_at = NULL,
+         void_reason = NULL`,
+      ]) {
+        expect(() => sql.exec(`UPDATE games SET ${change} WHERE id = ?`, id)).toThrow(edited);
+      }
     }
+    // A void undone, and a void that changes anything else.
+    expect(() =>
+      sql.exec(
+        `UPDATE games SET status = 'confirmed', voided_by = NULL, voided_at = NULL,
+           void_reason = NULL
+         WHERE id = 3`,
+      ),
+    ).toThrow(/a confirmed game is never edited/);
+    expect(() =>
+      sql.exec(
+        `UPDATE games SET status = 'voided', voided_by = 1, voided_at = 0, void_reason = 'x',
+           played_at = 1
+         WHERE id = 2`,
+      ),
+    ).toThrow(/a confirmed game is never edited/);
     expect(
       sql
         .exec(
@@ -462,6 +529,21 @@ it("a confirmed or voided game keeps its players and is never deleted", async ()
       { id: 2, status: "confirmed", points: 0, players: 4 },
       { id: 3, status: "voided", points: 0, players: 4 },
     ]);
+    expect(sql.exec("SELECT id FROM games ORDER BY id").toArray()).toEqual(
+      [1, 2, 3, 4].map((id) => ({ id })),
+    );
+
+    // Two a side: a closed game left one player short takes only the missing one.
+    insertGame(5, "confirmed");
+    for (const [player, team] of [
+      [1, "A"],
+      [2, "A"],
+      [3, "B"],
+    ] as const) {
+      insertPlayer(5, player, team);
+    }
+    expect(() => insertPlayer(5, 6, "A")).toThrow(/a confirmed game is never edited/);
+    insertPlayer(5, 6, "B");
 
     // An open game's players can still change, as an edit replaces them, and the kept
     // pass stands.

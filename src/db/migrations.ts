@@ -271,12 +271,17 @@ export const MIGRATIONS: readonly Migration[] = [
     // so an import pays nothing for it.
     //
     // Between those, a confirmed game never changes (CLAUDE.md), and the guards below make
-    // the database refuse it too. A confirmed or voided game keeps its id, its row and its
-    // four players. Durable Object SQLite runs with recursive_triggers off, so REPLACE
-    // deletes rows without firing delete triggers: inserts are guarded as well. An import
-    // still writes a closed game's row, then its four players (the foreign key's order).
-    // status and game_id are NOT NULL and the guards use EXISTS or IS NOT, so no WHEN here
-    // can evaluate to NULL.
+    // the database refuse it too. A confirmed or voided game keeps its id and its four
+    // players, two a side, and its row changes only by a void: status and the voided_*
+    // columns, nothing else. Durable Object SQLite runs with recursive_triggers off, so
+    // REPLACE deletes rows without firing delete triggers: inserts are guarded as well.
+    // Setting rowid, _rowid_ or oid doesn't fire UPDATE OF id, so the id guard watches
+    // every update; game_players' key isn't its rowid, so its rowid is guarded on its own
+    // (in a BEFORE INSERT without an explicit rowid, NEW.rowid is -1 and matches nothing).
+    // An import still writes a closed game's row, then its four players (the foreign key's
+    // order), and a closed game left a player short takes only the missing one. status
+    // and game_id are NOT NULL and the guards use EXISTS, IS or IS NOT, so no WHEN here can
+    // evaluate to NULL.
     sql: `CREATE TABLE stats_cache (
       period TEXT PRIMARY KEY NOT NULL,
       tally TEXT NOT NULL CHECK (json_valid(tally))
@@ -306,10 +311,25 @@ export const MIGRATIONS: readonly Migration[] = [
       SELECT RAISE(ABORT, 'a confirmed game is never replaced');
     END;
 
-    CREATE TRIGGER games_id_fixed BEFORE UPDATE OF id ON games
+    CREATE TRIGGER games_id_fixed BEFORE UPDATE ON games
     WHEN NEW.id IS NOT OLD.id
     BEGIN
       SELECT RAISE(ABORT, 'a game keeps its id');
+    END;
+
+    CREATE TRIGGER games_closed_update BEFORE UPDATE ON games
+    WHEN OLD.status IN ('confirmed', 'voided') AND NOT (
+      OLD.status = 'confirmed' AND NEW.status = 'voided'
+      AND NEW.id IS OLD.id AND NEW.revision IS OLD.revision
+      AND NEW.submitted_by IS OLD.submitted_by AND NEW.season_id IS OLD.season_id
+      AND NEW.rules_id IS OLD.rules_id AND NEW.played_at IS OLD.played_at
+      AND NEW.updated_at IS OLD.updated_at AND NEW.expires_at IS OLD.expires_at
+      AND NEW.score_a IS OLD.score_a AND NEW.score_b IS OLD.score_b
+      AND NEW.winner IS OLD.winner AND NEW.dispute_by IS OLD.dispute_by
+      AND NEW.dispute_reason IS OLD.dispute_reason AND NEW.confirmed_at IS OLD.confirmed_at
+    )
+    BEGIN
+      SELECT RAISE(ABORT, 'a confirmed game is never edited');
     END;
 
     CREATE TRIGGER games_closed_delete BEFORE DELETE ON games
@@ -323,6 +343,9 @@ export const MIGRATIONS: readonly Migration[] = [
       SELECT 1 FROM games WHERE id = NEW.game_id AND status IN ('confirmed', 'voided')
     ) AND (
       (SELECT COUNT(*) FROM game_players WHERE game_id = NEW.game_id) >= 4
+      OR (
+        SELECT COUNT(*) FROM game_players WHERE game_id = NEW.game_id AND team = NEW.team
+      ) >= 2
       OR EXISTS (
         SELECT 1 FROM game_players WHERE game_id = NEW.game_id AND player_id = NEW.player_id
       )
@@ -343,6 +366,21 @@ export const MIGRATIONS: readonly Migration[] = [
     CREATE TRIGGER game_players_closed_delete BEFORE DELETE ON game_players
     WHEN EXISTS (
       SELECT 1 FROM games WHERE id = OLD.game_id AND status IN ('confirmed', 'voided')
+    )
+    BEGIN
+      SELECT RAISE(ABORT, 'a confirmed game is never edited');
+    END;
+
+    CREATE TRIGGER game_players_rowid_fixed BEFORE UPDATE ON game_players
+    WHEN NEW.rowid IS NOT OLD.rowid
+    BEGIN
+      SELECT RAISE(ABORT, 'a game_players row keeps its rowid');
+    END;
+
+    CREATE TRIGGER game_players_rowid_replace BEFORE INSERT ON game_players
+    WHEN EXISTS (
+      SELECT 1 FROM game_players AS kept JOIN games ON games.id = kept.game_id
+      WHERE kept.rowid = NEW.rowid AND games.status IN ('confirmed', 'voided')
     )
     BEGIN
       SELECT RAISE(ABORT, 'a confirmed game is never edited');

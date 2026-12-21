@@ -131,6 +131,36 @@ export const TALLY_VERSION = 1;
 // Seasons (S11) add a row per season.
 const ALL_TIME = "all";
 
+// Every field of PlayerTally, each a number: what keptPass checks a kept pass for.
+const TALLY_FIELDS = [
+  "playerId",
+  "rating",
+  "played",
+  "won",
+  "lost",
+  "pointsFor",
+  "pointsAgainst",
+  "points",
+  "sinks",
+] as const satisfies readonly (keyof PlayerTally)[];
+
+// A kept pass this code wrote, or undefined for anything else: another TALLY_VERSION
+// (older code before an upgrade, newer before a rollback) or a row that isn't what
+// cachedTally writes. Those are passed over again rather than shown as NaN or a 500.
+function keptPass(text: string): PlayerTally[] | undefined {
+  const stored: unknown = JSON.parse(text);
+  if (typeof stored !== "object" || stored === null) return undefined;
+  const { version, players } = stored as { version?: unknown; players?: unknown };
+  if (version !== TALLY_VERSION || !Array.isArray(players)) return undefined;
+  const valid = players.every(
+    (player: unknown) =>
+      typeof player === "object" &&
+      player !== null &&
+      TALLY_FIELDS.every((field) => Number.isFinite((player as Record<string, unknown>)[field])),
+  );
+  return valid ? (players as PlayerTally[]) : undefined;
+}
+
 // The pass, from stats_cache if it is there, else made now and kept there. The database
 // clears stats_cache in the same transaction as any change to the confirmed games
 // (migration 9), and the row commits or rolls back with the view's other writes, so a kept
@@ -139,20 +169,16 @@ function cachedTally(sql: SqlStorage): PlayerTally[] {
   const kept = sql
     .exec<{ tally: string }>("SELECT tally FROM stats_cache WHERE period = ?", ALL_TIME)
     .toArray()[0];
-  if (kept) {
-    const stored: { version?: unknown; players?: unknown } = JSON.parse(kept.tally);
-    if (stored.version === TALLY_VERSION && Array.isArray(stored.players)) {
-      return stored.players as PlayerTally[];
-    }
-  }
-  const players = tally(sql);
+  const players = kept && keptPass(kept.tally);
+  if (players) return players;
+  const fresh = tally(sql);
   sql.exec(
     `INSERT INTO stats_cache (period, tally) VALUES (?, ?)
      ON CONFLICT (period) DO UPDATE SET tally = excluded.tally`,
     ALL_TIME,
-    JSON.stringify({ version: TALLY_VERSION, players }),
+    JSON.stringify({ version: TALLY_VERSION, players: fresh }),
   );
-  return players;
+  return fresh;
 }
 
 export function standings(league: LeagueContext): StandingsRow[] {
