@@ -7,7 +7,7 @@
 
   "permissions": {
     "disableBypassPermissionsMode": "disable",
-    "blockReadsOutsideWorkingDirectories": true,
+    "blockReadsOutsideWorkingDirectories": false,
     "blockWritesOutsideWorkingDirectories": true,
 
     "deny": [
