@@ -1480,7 +1480,9 @@ It does not build S1.
     - Not covered, and both predate S10: `POST /signin/options` is public and writes a
       challenge row on every call, with no limit, so an anonymous script could use up the
       same quota. `POST /invite/options` does the same for anyone holding a valid invite
-      link. Neither is fixed here.
+      link. Neither is fixed here: tracked in
+      [#18](https://github.com/beerdie-app/beerdie-app/issues/18), which measured about 4
+      rows written per sign-in call.
   - Done when: the tests pass, and the pages render for the e2e league.
     - Both pass (2026-12-21). `e2e.mjs --phase full` checked the empty pairs table and
       each player's page against `wrangler dev` and the scratch container.
