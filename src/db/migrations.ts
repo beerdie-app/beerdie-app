@@ -275,15 +275,16 @@ export const MIGRATIONS: readonly Migration[] = [
     // confirmed or voided game keeps its id and its four players, and its row changes only
     // by a void: status and the voided_* columns, nothing else. Durable Object SQLite runs
     // with recursive_triggers off, so REPLACE deletes rows without firing delete triggers:
-    // inserts are guarded as well. Setting rowid, _rowid_ or oid doesn't fire UPDATE OF id,
-    // so the id guard watches every update; game_players' key isn't its rowid, so its
-    // rowid is guarded on its own. In a BEFORE INSERT without an explicit rowid, NEW.rowid
-    // is -1, so no row may have a rowid below 1. An import still writes a closed game's
-    // row, then its four players (the foreign key's order), and a closed game left a
-    // player short takes only the missing one; the update guard can't check those, so the
-    // import validates its lineups itself (S15). A stored row's status and game_id are NOT
-    // NULL, and the guards otherwise use EXISTS, IS or IS NOT, so no WHEN here can
-    // evaluate to NULL.
+    // inserts are guarded as well, and no insert replaces a game, open or closed (nothing
+    // writes over a game's id, and a REPLACE could confirm one the lineup check never
+    // sees). Setting rowid, _rowid_ or oid doesn't fire UPDATE OF id, so the id guard
+    // watches every update; game_players' key isn't its rowid, so its rowid is guarded on
+    // its own. In a BEFORE INSERT without an explicit rowid, NEW.rowid is -1, so no row may
+    // have a rowid below 1. An import still writes a closed game's row, then its four
+    // players (the foreign key's order), and a closed game left a player short takes only
+    // the missing one; the update guard can't check those, so the import validates its
+    // lineups itself (S15). A stored row's status and game_id are NOT NULL, and the guards
+    // otherwise use EXISTS, IS or IS NOT, so no WHEN here can evaluate to NULL.
     sql: `CREATE TABLE stats_cache (
       period TEXT PRIMARY KEY NOT NULL,
       tally TEXT NOT NULL CHECK (json_valid(tally))
@@ -307,10 +308,10 @@ export const MIGRATIONS: readonly Migration[] = [
       DELETE FROM stats_cache;
     END;
 
-    CREATE TRIGGER games_closed_replace BEFORE INSERT ON games
-    WHEN EXISTS (SELECT 1 FROM games WHERE id = NEW.id AND status IN ('confirmed', 'voided'))
+    CREATE TRIGGER games_never_replaced BEFORE INSERT ON games
+    WHEN EXISTS (SELECT 1 FROM games WHERE id = NEW.id)
     BEGIN
-      SELECT RAISE(ABORT, 'a confirmed game is never replaced');
+      SELECT RAISE(ABORT, 'a game is never replaced');
     END;
 
     CREATE TRIGGER games_id_fixed BEFORE UPDATE ON games

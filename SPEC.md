@@ -445,6 +445,8 @@ and the form re-renders with the errors next to the fields.
       `rowid`, `_rowid_` or `oid` is guarded as setting `id` is (widened after S9's
       fourth review, 2026-12-21). A game becomes confirmed only with two players a
       side, and no `game_players` row has a rowid below 1 (fifth review, 2026-12-21).
+      No insert replaces a game, open or closed: a REPLACE could write a confirmed row
+      the lineup check never sees (sixth review, 2026-12-21).
     - Open games never clear it: submitting, confirming short of four, rejecting,
       withdrawing and expiry leave the kept pass as it is.
     - Names are not kept. They are read on every view, so an anonymized name is gone from
@@ -956,8 +958,9 @@ real container instead.
 - Added after S9's review (2026-12-21): the database refuses to change a confirmed or
   voided game's id or players, to change its row other than by a void, or to delete it,
   `INSERT OR REPLACE`, `UPDATE OR REPLACE` and the rowid aliases included. A closed game
-  takes two players a side, a game becomes confirmed only with two a side, and a void
-  that changes any other column is refused, each column tried in turn.
+  takes two players a side, a game becomes confirmed only with two a side (each side
+  counted), no insert replaces a game, and a void that changes any other column is
+  refused, each column tried in turn, as is any change to a voided game's void.
 
 **PWA**
 
@@ -1272,7 +1275,7 @@ It does not build S1.
   - Notes from S9 (2026-12-21):
     - The security review found that every view read the whole history (§3.7). Migration
       9 adds `stats_cache` and its triggers; the pass is kept by `cachedTally` in
-      `src/stats/standings.ts`. It took five reviews:
+      `src/stats/standings.ts`. It took six reviews:
       - First, a version counter bumped by triggers, with the pass in the DO's memory. An
         evicted DO lost it, so a member viewing once every few minutes still forced a
         pass every time. The pass moved to `stats_cache`.
@@ -1297,6 +1300,14 @@ It does not build S1.
         also found that the S10 note's per-game table would use up the daily rows
         written, and that S14's anonymization default conflicted with frozen voided
         rows; both notes changed.
+      - A sixth review found that `INSERT OR REPLACE` could still confirm a pending
+        3-v-1 game, since the lineup check runs only on updates; that requiring player
+        ids of 1 or more made a pass over imported ids 0 or below never reused; and
+        that the team-A count and the status half of the void allowlist were untested.
+        Hence `games_never_replaced` (no insert over any existing game), any whole id
+        in `keptPass`, "a kept pass is reused whatever ids the players have", and the
+        missing fixtures. What remains is SQL that S12, S14 and S15 will write
+        themselves, under the guidance rules.
       - The 5,000-game budget test times a first view, so it still covers the full pass.
       - Also tested: "the page shows the kept pass", "the page passes again over a pass
         other code kept", "a malformed kept pass is passed over again", "the kept pass
@@ -1332,8 +1343,13 @@ It does not build S1.
       history in the `all` row would be four entries per game, parsed on every view.
     - Keep each player's Elo history, every period's, in one row per player: a table
       keyed by `player_id`, written by the pass and cleared by the same triggers as
-      `stats_cache`. A rebuild then writes about as many rows as there are players, and
-      `/players/:id` reads one row (changed after S9's fifth review, 2026-12-21).
+      `stats_cache`. A rebuild then writes about twice as many rows as there are
+      players (the clear deletes them, the pass writes them), and `/players/:id` reads
+      one row (changed after S9's fifth and sixth reviews, 2026-12-21).
+    - Each row grows with its player's games: with seasons, a player in every one of
+      5,000 games has about 10,000 entries, a few hundred KB, under the 2 MB row limit
+      Cloudflare documents (local workerd doesn't enforce it, so no test would catch a
+      row over it).
     - Not a row per game: each rebuild would delete and rewrite the whole history, and
       a DELETE counts every row it removes as written. That is about 10,000 rows written
       per confirmation at 5,000 games, against the free plan's 100,000 a day
@@ -1455,7 +1471,9 @@ It does not build S1.
     placeholder.
     - Their dispute reasons (`dispute_by`) become NULL. Only open, withdrawn or expired
       games carry one: confirming needs a pending game and an edit clears the reason,
-      so a confirmed or voided game never has one.
+      so a confirmed or voided game the app wrote never has one. An imported one has
+      none only because S15's validation refuses it; otherwise clearing it would hit
+      `games_closed_update` and roll anonymizing back as a 500.
     - A void reason they wrote (`voided_by`) can't be NULL (migration 8's CHECK), and
       migration 9's `games_closed_update` freezes voided rows. So S14 adds a migration
       that recreates `games_closed_update` to allow one more change: on a voided row,
@@ -1530,6 +1548,11 @@ It does not build S1.
       2026-12-21). Validation refuses a lineup that isn't two a side, with a message:
       `games_confirmed_lineup` checks a game becoming confirmed, not a confirmed row
       inserted before its players.
+    - Also refuse, with rejection tests (added after S9's sixth review, 2026-12-21):
+      - `dispute_by` or `dispute_reason` on a game that isn't disputed, withdrawn or
+        expired, which the app never writes. S14's anonymization relies on it.
+      - player or game ids that aren't positive safe integers. JS reads larger ones
+        imprecisely, and S9's standings accept any whole id they are given.
     - Validation should refuse a file that would break them, with a message. As with
       migration 8's CHECKs (S6's note), a trigger would roll it back as a 500.
     - Don't import or write `stats_cache`. Inserting confirmed games clears it, and on a

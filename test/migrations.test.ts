@@ -80,12 +80,12 @@ it("applies migrations to an empty database", async () => {
       "trigger game_players_rowid_positive",
       "trigger game_players_rowid_replace",
       "trigger games_closed_delete",
-      "trigger games_closed_replace",
       "trigger games_closed_update",
       "trigger games_confirmed_insert",
       "trigger games_confirmed_lineup",
       "trigger games_confirmed_update",
       "trigger games_id_fixed",
+      "trigger games_never_replaced",
     ]);
     expect(metaRows(state.storage).map(({ key }) => key)).toEqual(["created_at", "instance_id"]);
   });
@@ -456,7 +456,7 @@ it("a confirmed or voided game keeps its players and is never deleted", async ()
         /a confirmed game is never deleted/,
       );
       expect(() => insertGame(id, "pending", "INSERT OR REPLACE")).toThrow(
-        /a confirmed game is never replaced/,
+        /a game is never replaced/,
       );
       expect(() => sql.exec("UPDATE OR REPLACE games SET id = ? WHERE id = 1", id)).toThrow(
         /a game keeps its id/,
@@ -538,6 +538,16 @@ it("a confirmed or voided game keeps its players and is never deleted", async ()
         change,
       ).toThrow(/a confirmed game is never edited/);
     }
+    // Only a confirmed game becomes voided: a voided game's void stays as it is, and a
+    // confirmed game takes no voided_* column without becoming voided.
+    for (const change of ["voided_by = 2", "voided_at = 1", "void_reason = 'y'"]) {
+      expect(() => sql.exec(`UPDATE games SET ${change} WHERE id = 3`), change).toThrow(
+        /a confirmed game is never edited/,
+      );
+    }
+    expect(() => sql.exec("UPDATE games SET void_reason = 'x' WHERE id = 2")).toThrow(
+      /a confirmed game is never edited/,
+    );
     expect(
       sql
         .exec(
@@ -594,6 +604,37 @@ it("a confirmed or voided game keeps its players and is never deleted", async ()
     keep();
     confirmGame(7);
     expect(kept()).toBe(false);
+    // Each side is counted: one short on A, one over on B.
+    for (const [id, lineup] of [
+      [
+        8,
+        [
+          [1, "A"],
+          [2, "B"],
+          [3, "B"],
+        ],
+      ],
+      [
+        9,
+        [
+          [1, "A"],
+          [2, "A"],
+          [3, "B"],
+          [4, "B"],
+          [5, "B"],
+        ],
+      ],
+    ] as const) {
+      insertGame(id, "pending");
+      for (const [player, team] of lineup) insertPlayer(id, player, team);
+      expect(() => confirmGame(id), `game ${id}`).toThrow(twoASide);
+    }
+    // Nor is a game's row ever replaced: REPLACE would write a confirmed row the lineup
+    // check never sees, or an open one over its players.
+    expect(() => insertGame(6, "confirmed", "INSERT OR REPLACE")).toThrow(
+      /a game is never replaced/,
+    );
+    expect(() => insertGame(1, "pending", "INSERT OR REPLACE")).toThrow(/a game is never replaced/);
 
     // No player row takes a rowid below 1: a BEFORE INSERT sees -1 for a row given none,
     // and the REPLACE guard relies on no row having it.

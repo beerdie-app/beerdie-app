@@ -145,14 +145,14 @@ const COUNT_FIELDS = [
 const isCount = (value: unknown): value is number =>
   Number.isSafeInteger(value) && Number(value) >= 0;
 
-// One player's entry as tally() writes it: every field there, a positive id, a finite
-// rating, whole counts, at least one game, and every game won or lost.
+// One player's entry as tally() writes it: every field there, a whole-number id (any:
+// players.id has no bound, and an import keeps its ids), a finite rating, whole counts, at
+// least one game, and every game won or lost.
 function isPlayerTally(value: unknown): value is PlayerTally {
   if (typeof value !== "object" || value === null) return false;
   const player = value as Record<string, unknown>;
   return (
     Number.isSafeInteger(player.playerId) &&
-    Number(player.playerId) >= 1 &&
     Number.isFinite(player.rating) &&
     COUNT_FIELDS.every((field) => isCount(player[field])) &&
     Number(player.played) >= 1 &&

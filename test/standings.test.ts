@@ -548,7 +548,7 @@ it("a malformed kept pass is passed over again", async () => {
     pass({ ...ADA_KEPT, rating: "1234" }),
     // JSON has no Infinity, but parses a number too large for a double as one.
     pass(ADA_KEPT).replace('"rating":1234', '"rating":1e999'),
-    pass({ ...ADA_KEPT, playerId: 0 }),
+    pass({ ...ADA_KEPT, playerId: 1.5 }),
     // Counts are whole and not negative, a player in the pass has played, and every game
     // played was won or lost.
     ...counts.flatMap((field) => [
@@ -563,6 +563,72 @@ it("a malformed kept pass is passed over again", async () => {
     await keepPass(league, tally);
     await expectPassedAgain(league, admin.cookie);
   }
+});
+
+// players.id has no bound, and an import (S15) keeps the ids it is given, so a pass over a
+// player with id 0 or below is what the pass writes, and is reused like any other.
+it("a kept pass is reused whatever ids the players have", async () => {
+  const { league, admin } = await adminLeague();
+  await runInDurableObject(league.stub, (_instance, state) => {
+    const { sql } = state.storage;
+    for (const [id, name] of [
+      [0, "Zero"],
+      [-3, "Minus"],
+      [7, "Seven"],
+    ] as const) {
+      sql.exec(
+        `INSERT INTO players (id, display_name, display_name_key, webauthn_user_id, created_at)
+         VALUES (?, ?, ?, randomblob(16), 0)`,
+        id,
+        name,
+        name.toLowerCase(),
+      );
+    }
+    const { season, rules } = sql
+      .exec<{ season: number; rules: number }>(
+        "SELECT (SELECT MAX(id) FROM seasons) AS season, (SELECT MAX(id) FROM rules) AS rules",
+      )
+      .one();
+    const { id } = sql
+      .exec<{ id: number }>(
+        `INSERT INTO games (status, revision, submitted_by, season_id, rules_id, played_at,
+           updated_at, expires_at, score_a, score_b, winner, confirmed_at)
+         VALUES ('confirmed', 1, 1, ?, ?, ?, ?, ?, 7, 5, 'A', ?) RETURNING id`,
+        season,
+        rules,
+        T0 - MINUTE,
+        T0 - MINUTE,
+        T0 + 7 * DAY,
+        T0 - MINUTE,
+      )
+      .one();
+    for (const [player, team] of [
+      [0, "A"],
+      [-3, "A"],
+      [1, "B"],
+      [7, "B"],
+    ] as const) {
+      sql.exec(
+        "INSERT INTO game_players (game_id, player_id, team, points, sinks) VALUES (?, ?, ?, 0, 0)",
+        id,
+        player,
+        team,
+      );
+    }
+  });
+  const first = standingsRows(await standingsPage(league, admin.cookie));
+  expect(first.map(([rank, name, elo]) => `${rank} ${name} ${elo}`)).toEqual([
+    "1 Minus 1016",
+    "1 Zero 1016",
+    "3 Ada 984",
+    "3 Seven 984",
+  ]);
+  // Marked, so a view that passed over the games again would have written it away.
+  await league.query("UPDATE stats_cache SET tally = json_set(tally, '$.marker', 1)");
+  expect(standingsRows(await standingsPage(league, admin.cookie))).toEqual(first);
+  expect(
+    await league.query("SELECT json_extract(tally, '$.marker') AS marker FROM stats_cache"),
+  ).toEqual([{ marker: 1 }]);
 });
 
 // The pass's exact output for a fixed history, as stats_cache keeps it. Nothing clears a kept
