@@ -62,6 +62,15 @@
   confirmed has two players a side), or, where a trigger can't see it yet (an import
   writes a game before its players), validate it in the same transaction.
 
+## Write quotas
+- The free plan stops every write in the league for the rest of the UTC day once 100,000
+  rows are written. So a write any caller can repeat, signed in or not, needs a bound
+  that holds per UTC day: a per-player daily count (`games:<id>` in `rate_limits`,
+  counted only when the write succeeds, and failing closed if the clock goes back), a
+  global limit (`setup`, `invite`), or state that allows it once (a withdraw). Its test
+  reaches the bound through real requests and shows the next one refused. A new write
+  path without one is a finding.
+
 ## Authorization
 - Every route in `src/` is registered through the route table in `src/http/routes.ts`
   with an access level (`public`, `member`, `participant`, `submitter`, `admin`);
