@@ -16,7 +16,8 @@
 // promoted and demoted, Cy re-enrolls, Eve joins and is removed and anonymized; games: Ada
 // records 7–5, Di rejects it, Ada edits it to 8–6, and the other three confirm it;
 // standings: empty until then, and Ada and Bo on 1016, Cy and Di on 984 after; the pairs
-// table empty, and each player's page with their Elo and the game).
+// table empty, and each player's page with their Elo and the game; seasons: Ada starts
+// Season 2, whose table is empty, while All time is unchanged).
 //
 // The recover phase needs an instance that full has run against with --state, restarted
 // with a new SETUP_TOKEN (given the same way), and the same --state file: Ada recovers
@@ -745,18 +746,32 @@ function listedPlayers(html) {
 }
 
 // SPEC.md §3.7: /standings as rank, player and Elo per row; [] when no game has counted
-// yet.
-async function standings(request, cookie) {
-  const response = await request("/standings", { headers: { Cookie: cookie } });
-  check(response.status === 200, `/standings: status ${response.status}, expected 200`);
-  checkSecurityHeaders(response, "/standings");
+// in the period yet. The current season, or `season` ("all", or a season's id), which the
+// picker must show selected. Each name links to the player's page in that period (S11).
+async function standings(request, cookie, season) {
+  const path = season === undefined ? "/standings" : `/standings?season=${season}`;
+  const response = await request(path, { headers: { Cookie: cookie } });
+  check(response.status === 200, `${path}: status ${response.status}, expected 200`);
+  checkSecurityHeaders(response, path);
   const html = await response.text();
+  const shown = /<option value="(\d+|all)" selected="">/.exec(html)?.[1];
+  check(
+    shown !== undefined && (season === undefined || shown === season),
+    `${path}: the season picker shows ${shown}, expected ${season ?? "the current season"}`,
+  );
   if (html.includes("<p>No confirmed games yet.</p>")) return [];
   const body = /<table id="standings">.*?<tbody>(.*?)<\/tbody>/s.exec(html)?.[1];
-  check(body !== undefined, "/standings: neither a table nor “No confirmed games yet.”");
-  return [...body.matchAll(/<tr><td>(\d+)<\/td><th scope="row">([^<]*)<\/th><td>(\d+)<\/td>/g)].map(
-    ([, rank, name, elo]) => `${rank} ${name} ${elo}`,
+  check(body !== undefined, `${path}: neither a table nor “No confirmed games yet.”`);
+  const row = new RegExp(
+    `<tr><td>(\\d+)</td><th scope="row"><a href="/players/\\d+\\?season=${shown}">([^<]*)</a></th><td>(\\d+)</td>`,
+    "g",
   );
+  const rows = [...body.matchAll(row)].map(([, rank, name, elo]) => `${rank} ${name} ${elo}`);
+  check(
+    rows.length === (body.match(/<tr>/g) ?? []).length,
+    `${path}: a row whose name isn't linked to the player's page in the season shown`,
+  );
+  return rows;
 }
 
 // SPEC.md §3.5 "Game lifecycle" and §6 step 4: Bo and Cy confirm Ada's 7–5, and Di rejects
@@ -895,6 +910,26 @@ async function playerPages({ request, sessions, ids, gameId }) {
   console.log("ok   the pairs table is empty; each player's page shows their Elo and the 8–6");
 }
 
+// SPEC.md §3.7 "Seasons", and S11's Done-when: Ada starts Season 2. Its table, now the one
+// shown by default, is empty, while All time and Season 1 still hold the 8–6.
+async function seasons({ request, cookie, postForm, sessions }) {
+  const expected = "1 Ada 1016, 1 Bo 1016, 3 Cy 984, 3 Di 984";
+  const allTime = (await standings(request, sessions.Di, "all")).join(", ");
+  check(allTime === expected, `All time before Season 2: ${allTime}, expected ${expected}`);
+  await expectRedirect(
+    await postForm("/admin/seasons", { name: "Season 2" }, cookie),
+    "/admin",
+    "Ada starts Season 2",
+  );
+  const current = await standings(request, sessions.Di);
+  check(current.length === 0, `Season 2's standings: ${current.join(", ")}, expected none`);
+  const after = (await standings(request, sessions.Di, "all")).join(", ");
+  check(after === expected, `All time after Season 2 started: ${after}, expected ${expected}`);
+  const first = (await standings(request, sessions.Di, "1")).join(", ");
+  check(first === expected, `Season 1 after Season 2 started: ${first}, expected ${expected}`);
+  console.log("ok   Ada starts Season 2: its table is empty, and All time is unchanged");
+}
+
 // SPEC.md §6 step 4, as far as the slices built so far go.
 async function full(context) {
   const cookie = await setup(context);
@@ -902,6 +937,7 @@ async function full(context) {
   const sessions = await adminManagement({ ...context, cookie, ...enrolled });
   const game = await games({ ...context, cookie, postForm: enrolled.postForm, sessions });
   await lifecycle({ ...context, cookie, postForm: enrolled.postForm, sessions, ...game });
+  await seasons({ ...context, cookie, postForm: enrolled.postForm, sessions });
 }
 
 const PHASES = { health, setup, full, recover };

@@ -90,6 +90,7 @@ it("applies migrations to an empty database", async () => {
       "trigger games_confirmed_update",
       "trigger games_id_fixed",
       "trigger games_never_replaced",
+      "trigger seasons_insert",
     ]);
     expect(metaRows(state.storage).map(({ key }) => key)).toEqual(["created_at", "instance_id"]);
   });
@@ -388,6 +389,33 @@ it("the games tables refuse rows that break the game lifecycle", async () => {
         "INSERT INTO confirmations (game_id, player_id, revision, confirmed_at) VALUES (1, 5, 1, 0)",
       ),
     ).toThrow(/FOREIGN KEY constraint failed/);
+  });
+});
+
+// S11: one pass keeps a row for every season, empty ones included, since a missing row means
+// "pass again" (SPEC.md §3.7). So starting a season clears the kept pass, and the Elo
+// histories with it, as the triggers on games do: the next view writes every period's row.
+it("starting a season clears the kept pass and the Elo histories", async () => {
+  const stub = env.LEAGUE.get(env.LEAGUE.newUniqueId());
+  await runInDurableObject(stub, (_instance, state) => {
+    const { sql } = state.storage;
+    sql.exec(
+      `INSERT INTO players (id, display_name, display_name_key, webauthn_user_id, created_at)
+       VALUES (1, 'P1', 'p1', randomblob(16), 0)`,
+    );
+    sql.exec("INSERT INTO stats_cache (period, tally) VALUES ('all', '{}'), ('1', '{}')");
+    sql.exec("INSERT INTO history_cache (player_id, history) VALUES (1, '{}')");
+    sql.exec("INSERT INTO seasons (name, started_at, started_by) VALUES ('Season 1', 0, 1)");
+    expect(sql.exec("SELECT period FROM stats_cache").toArray()).toEqual([]);
+    expect(sql.exec("SELECT player_id FROM history_cache").toArray()).toEqual([]);
+    // A REPLACE inserts too, so it fires the same trigger.
+    sql.exec("INSERT INTO stats_cache (period, tally) VALUES ('all', '{}'), ('1', '{}')");
+    sql.exec("INSERT INTO history_cache (player_id, history) VALUES (1, '{}')");
+    sql.exec(
+      "INSERT OR REPLACE INTO seasons (id, name, started_at, started_by) VALUES (1, 'S1', 0, 1)",
+    );
+    expect(sql.exec("SELECT period FROM stats_cache").toArray()).toEqual([]);
+    expect(sql.exec("SELECT player_id FROM history_cache").toArray()).toEqual([]);
   });
 });
 

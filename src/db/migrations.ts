@@ -449,6 +449,21 @@ export const MIGRATIONS: readonly Migration[] = [
       DELETE FROM history_cache;
     END;`,
   },
+  {
+    version: 11,
+    // S11: seasons. One pass over the confirmed games keeps a stats_cache row for every
+    // period, all time and each season, empty seasons included: a missing row means "pass
+    // again", so a season with no row would cost a pass on every view until its first game.
+    // Starting a season therefore clears what the last pass kept, as the triggers on games
+    // do, and the next view writes the new season's row. Its Elo histories go with it, so no
+    // trigger leaves one cache cleared and the other standing; the next pass would delete
+    // them anyway. Clearing an empty table writes nothing.
+    sql: `CREATE TRIGGER seasons_insert AFTER INSERT ON seasons
+    BEGIN
+      DELETE FROM stats_cache;
+      DELETE FROM history_cache;
+    END;`,
+  },
 ];
 
 export const LATEST_VERSION = MIGRATIONS.at(-1)?.version ?? 0;

@@ -151,10 +151,10 @@ browser ──HTTPS──▶ Worker entry (src/index.ts)
 | `games` | `id` PK, `status` (`pending`/`disputed`/`confirmed`/`expired`/`withdrawn`/`voided`), `revision`, `submitted_by`, `season_id`, `rules_id`, `played_at`, `updated_at`, `expires_at`, `score_a`, `score_b`, `winner` (`A`/`B`), `dispute_by`, `dispute_reason`, `confirmed_at`, `voided_by`, `voided_at`, `void_reason` |
 | `game_players` | (`game_id`, `player_id`) PK, `team` (`A`/`B`), `points`, `sinks` |
 | `confirmations` | (`game_id`, `player_id`) PK, `revision`, `confirmed_at` |
-| `audit_log` | `id` PK, `at`, `actor_id`, `action`, `target`, `detail` (JSON, no secrets) — added in S5: `actor_id` is NULL for a recovery (the setup-token holder, not a player); `target` is `player:<id>` or `invite:<id>` (or `rules:<id>` for a rules change, added in S7, 2026-12-19); `detail` holds no names, which are looked up when the log is shown, so an anonymized player's never returns |
+| `audit_log` | `id` PK, `at`, `actor_id`, `action`, `target`, `detail` (JSON, no secrets) — added in S5: `actor_id` is NULL for a recovery (the setup-token holder, not a player); `target` is `player:<id>` or `invite:<id>` (or `rules:<id>` for a rules change, added in S7, 2026-12-19; `season:<id>` for a season started, added in S11, 2026-12-22); `detail` holds no names, which are looked up when the log is shown, so an anonymized player's never returns |
 | `rate_limits` | `bucket` PK, `window_start`, `count` — the global failure limits (`setup`, `invite`) and, added after S10 (2026-12-22), each player's games recorded or edited today (`games:<id>`, `window_start` at midnight UTC; §3.5 "Daily cap") |
-| `stats_cache` | `period` PK (`all`; seasons from S11), `tally` (JSON) — added in S9 (2026-12-21): the standings' last pass over the confirmed games, by player id, with no names, tagged with the version of the code that made it. Triggers clear the table whenever the confirmed games change (§3.7). Derived data: not exported |
-| `history_cache` | `player_id` PK, `history` (JSON) — added in S10 (2026-12-21): each player's Elo after each confirmed game, from the same pass as `stats_cache` and tagged with the same version, one row per player. The same triggers clear it with `stats_cache` (migration 10). Derived data: not exported or imported |
+| `stats_cache` | `period` PK (`all`, or a season's id in decimal: one row per season, empty ones included, from S11), `tally` (JSON) — added in S9 (2026-12-21): the standings' last pass over the confirmed games, by player id, with no names, tagged with the version of the code that made it. Triggers clear the table whenever the confirmed games change, and when a season starts (migration 11, S11) (§3.7). Derived data: not exported |
+| `history_cache` | `player_id` PK, `history` (JSON) — added in S10 (2026-12-21): each player's Elo after each confirmed game, from the same pass as `stats_cache` and tagged with the same version, one row per player. From S11 (2026-12-22) the row holds every period, by `stats_cache` key: two entries a game, one for all time and one for its season. The same triggers clear it with `stats_cache` (migrations 10 and 11). Derived data: not exported or imported |
 | `setup_tokens` | `token_hash` BLOB PK — added in S5 (2026-12-19): the hash of every `SETUP_TOKEN` that setup or a recovery has used, so a used token never reopens `/setup` (§3.4). Migration 7 copies in an existing league's `meta.setup_token_hash` |
 
 `season_id` and `rules_id` are fixed when a game is submitted. Edits update `rules_id`
@@ -189,6 +189,9 @@ in `meta.origin` (Cloudflare). The RP ID is that origin's hostname.
 - On success: the user enters a display name (or picks an imported player, see §3.9)
   and registers a passkey. That player becomes admin, "Season 1" and the default rules
   are created, and the token's hash is stored in `meta.setup_token_hash`.
+  - With an import, setup creates neither Season 1 nor the default rules. The file's
+    seasons and rules are used, keeping their ids (§3.9), so the current season is the
+    file's latest (clarified after S11, 2026-12-22).
 - After that, `/setup` returns 404 while `hash(SETUP_TOKEN)` equals the stored hash.
 
 **Recovery.** If the hosting-account holder changes `SETUP_TOKEN`, `/setup` opens once
@@ -457,7 +460,8 @@ and the form re-renders with the errors next to the fields.
       games, so no write path (confirm, S12's void, S15's import) has to remember to. That
       means a confirmed game or a confirmed game's player inserted, or a game becoming or
       ceasing to be confirmed. Clearing an empty table writes nothing, so an import pays
-      nothing for it.
+      nothing for it. Starting a season clears it too (added in S11, 2026-12-22), so the
+      next view writes the new season's row.
     - Other triggers refuse to change a confirmed or voided game's id or players, or to
       delete it, and let its row change only by a void (`status` and the `voided_*`
       columns), so the database keeps the invariant the cache relies on: a counted game
@@ -526,6 +530,35 @@ and the form re-renders with the errors next to the fields.
   new submissions take its id. Pending games keep the season they were submitted in.
   The season picker lists every season plus "All time"; the current season is the
   default.
+  - Settled in S11 (2026-12-22):
+    - `?season=` takes a season's id or `all`; none is the current season. Anything else,
+      an unknown id, `01` or an empty value included, is a 404, "There is no such
+      season.", on `/standings` and `/players/:id` alike, decided before the kept pass is
+      read.
+    - The picker is a plain GET form (a select and a "Show" button), on `/standings` and
+      on each player page: seasons newest first, then "All time". The standings page says
+      which period it shows.
+    - One pass keeps every period: a `stats_cache` row for all time and for each season,
+      empty ones included, and each player's history row holds every period. A view
+      reads its period's row, and its player's row, whichever period it shows.
+    - A name is normalized as a display name is (trimmed, NFC, inner spaces collapsed),
+      and refused if it holds a control, zero-width or bidi character (§3.13 #11's
+      rule), or if its key is empty: names show in the picker's options, where nothing
+      isolates them. 1–40 characters, counted in code points. "All time", in any case or
+      width, is refused: it is the picker's own option (added after S11's review).
+    - A name a season already has is refused with 409, compared as display names are
+      (case, width and composed form folded): each season in the picker needs its own,
+      and a form posted twice must not start two seasons, the first left empty.
+    - Starting a season is audited (`season.start`, target `season:<id>`); the log shows
+      the season's name.
+    - One season can start per UTC day, league-wide (`seasons` in `rate_limits`, counted
+      only when a start succeeds, failing closed if the clock goes back, as the daily
+      game cap does). The next start that day gets 429, "A season has started today
+      already. Start the next after midnight UTC." Added after S11's security review: a
+      season can't be undone, and each one adds a row to every pass and an option to
+      every picker for good.
+    - The admin page lists the seasons, newest first, with when each started, and the
+      form. A season can't be renamed or undone.
 
 ### 3.8 UI and PWA
 
@@ -543,7 +576,12 @@ and the form re-renders with the errors next to the fields.
       newest first by id. Ids follow the order games were recorded, so `games_status`
       serves them without a sort. Every line in the home page's lists links to
       `/games/:id`, and a disputed open game says who disputed it.
-    `/standings?season=`, `/players` (the player list; added in S4), `/players/:id`;
+    `/standings?season=`, `/players` (the player list; added in S4),
+    `/players/:id?season=`;
+    - Added in S11 (2026-12-22): every player name in the standings and pairs tables, and
+      in a player page's partners and opponents, links to that player's page in the
+      period shown (`/players/:id?season=<id or all>`). The current season is linked by
+      its id, so a link keeps its season once a newer one starts.
   - admins: `/admin` (players & invites, rules, seasons, audit log, export). Added in S5:
     `/admin/audit` (the audit log, 50 entries a page, newest first) and
     `/admin/players/:id/remove` (a confirmation page with the anonymize box, since
@@ -590,6 +628,11 @@ and the form re-renders with the errors next to the fields.
       the import time, except a game's `expires_at`, which is its `updated_at` + 7 days
       as the app writes it. A JS `Date` holds no time past 8.64e15 ms, and a page that
       formats one gets a 500 (S15's note).
+    - Added after S11 (2026-12-22): seasons as `startSeason` writes them. Each name is
+      as `parseSeasonName` would store it, so never "All time", and no two names share
+      a `displayNameKey`. The file has at least one season: the latest is the current
+      one, and with none every stats page is a 500. Each `season:<id>` audit target
+      names a season in the file (S15's note).
   - Everything is inserted in one transaction, keeping the original ids.
   - The importer then picks which imported active player they are. That player is made
     admin and registers a passkey. Every other player has no passkey until an admin
@@ -819,7 +862,7 @@ device), plaintext tokens.
 | Other headers | `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`, and a `Permissions-Policy` that disables camera, mic and geolocation. `same-origin`, not `no-referrer`: under `no-referrer` browsers send `Origin: null` with a plain form POST, so the CSRF check refused every form (sign-out first); changed in S3, 2026-12-18. |
 | Authorization | Each route declares its access level, enforced and tested by walking the route table (§3.4). Participant, submitter and admin checks happen in the service layer, not only in the UI. |
 | Host confusion | Requests to other hosts get a 308 redirect (GET) or a 403. |
-| Abuse by a member | Open-game cap, a daily cap of 50 games recorded or edited per player (added after S10, 2026-12-22; §3.5), body limits, rate limits on setup and invites. Standings read the game history only after the confirmed games change, not on every view, so reloading them doesn't use up the daily rows-read quota; confirming games still costs one pass each (added in S9, §3.7). |
+| Abuse by a member | Open-game cap, a daily cap of 50 games recorded or edited per player (added after S10, 2026-12-22; §3.5), one season started per UTC day, league-wide (added in S11, 2026-12-22; §3.7), body limits, rate limits on setup and invites. Standings read the game history only after the confirmed games change, not on every view, so reloading them doesn't use up the daily rows-read quota; confirming games still costs one pass each (added in S9, §3.7). |
 | Shared device | The service-worker cache holds member pages; sign-out clears every cache. |
 | Downgrade | A database newer than the code gets 503, never a write. |
 
@@ -996,6 +1039,25 @@ real container instead.
 - A season reset starts everyone at 1000 again.
 - A game submitted in Season 1 and confirmed after Season 2 starts counts in Season 1.
 - "All time" covers every season.
+- Added in S11 (2026-12-22):
+  - an edit after a new season starts keeps the game's season;
+  - members can't start a season (the route and the service), and starting one inserts
+    a row and an audit entry;
+  - a name that is blank, over 40 characters, holds a control, zero-width or bidi
+    character, or has an empty key gets 400, as does "All time", and one a season
+    already has gets 409, the form keeping what was typed;
+  - a second season in one UTC day gets 429 and writes nothing; a refused start doesn't
+    count, the bound lifts at midnight UTC and not a millisecond before, and a clock
+    turned back across midnight doesn't restart it;
+  - the picker lists every season and "All time", the current season by default;
+  - every player name links to the player's page in the period shown;
+  - an unknown or malformed `?season=` is a 404 that reads no kept pass and writes
+    nothing;
+  - starting a season clears both caches (migration 11), by `INSERT OR REPLACE` too. The
+    rows-read test switches
+    between periods with no pass, and a new season costs one pass, which writes its
+    empty row, then its views are kept;
+  - the pinned pass spreads its games over two seasons.
 - Standings for 5,000 confirmed games render within a fixed CPU budget (asserted
   timing, run with the injected clock).
 - Added after S9's review (2026-12-21): a repeat view reads a bounded number of rows
@@ -1044,7 +1106,8 @@ real container instead.
   `meta`, `setup_tokens`, `stats_cache` (added in S9, 2026-12-21), `history_cache`
   (added after S10, 2026-12-22) or `schema_migrations` fields, and no `webauthn_user_id`.
 - An export → fresh import → export round trip is equal apart from `exported_at`.
-- Imported standings are identical.
+- Imported standings are identical, for All time and each season (added after S11,
+  2026-12-22).
 - Import is rejected when:
   - the instance already has players;
   - the file is over 5 MB;
@@ -1062,7 +1125,10 @@ real container instead.
   - added after S8 (2026-12-20): a dispute or void reason holds a bidi control, or
     isn't as `parseReason` would store it;
   - added after S10 (2026-12-22): a timestamp is past the import time, such as a game's
-    `played_at`.
+    `played_at`;
+  - added after S11 (2026-12-22): a season name holds a bidi control or is "All time",
+    two season names share a key, the file has no season, or a `season:<id>` audit
+    target names no season in the file.
 - A rejected import leaves the database empty (transaction rollback).
 
 **Browser (Chromium smoke test, `npm run test:browser`)**
@@ -1097,6 +1163,9 @@ What the API tests can't see, because they choose the headers themselves.
   - the recovery pass (S5, 2026-12-19): a new device recovers admin through the
     recovery form, both of its requests carrying the page's `Origin`; the audit log
     shows it, and `/setup` is 404 again;
+  - added in S11 (2026-12-22): starting a season, a plain form post carrying the page's
+    `Origin`; the admin page and the audit log show it, and the season picker, a plain
+    GET form, switches `/standings` to "All time";
   - from S13, the PWA cases listed under "PWA" above.
 
 ## 6. Verification
@@ -1128,16 +1197,22 @@ npm run verify        # runs scripts/verify.sh
    - standings: Ada and Bo are 1016, Cy and Di are 984, and the pairs table is empty;
    - a stale-revision confirm gets 409; a non-participant confirm gets 403; an
      anonymous `/standings` redirects to `/signin`;
-   - an admin export contains no credential fields, and is saved to a temp file.
+   - Ada starts Season 2: the default table is Season 2's, and empty, while All time
+     and Season 1 are unchanged (added in S11, 2026-12-22);
+   - an admin export contains no credential fields, and is saved to a temp file. It is
+     taken after Season 2 starts, so it carries both seasons.
 5. Restarts the container, then runs `--phase after-restart`: the sessions still work,
-   `instanceId` is unchanged, and the standings are identical.
+   `instanceId` is unchanged, and the standings are identical. That means All time and
+   Season 1 as `full` left them, and the default still Season 2's empty table (added
+   after S11, 2026-12-22).
 6. Recreates the container on the same volume with a new throwaway `SETUP_TOKEN`, then
    runs `--phase recover` with the same state file: `instanceId` is unchanged, Ada
    recovers admin access with a new passkey, Ada's old passkey is refused, and `/setup`
    is 404 again. It runs after step 5 because recovery ends Ada's sessions (added in
    S5, 2026-12-19).
 7. Starts a second container on a fresh volume and runs `--phase import` with the saved
-   export: setup with import, pick Ada, and the standings are identical.
+   export: setup with import, pick Ada, and the standings are identical, compared as in
+   step 5.
 8. Starts `wrangler dev` on port 8787 and runs `--phase full` against it.
 9. Stops everything it started.
 
@@ -1487,7 +1562,7 @@ It does not build S1.
     - Both pass (2026-12-21). `e2e.mjs --phase full` checked the empty pairs table and
       each player's page against `wrangler dev` and the scratch container.
 
-- [ ] **S11: Seasons** — admins start a named season. Games are tied to the season they
+- [x] **S11: Seasons** — admins start a named season. Games are tied to the season they
   were submitted in, and standings, pairs and player pages take a season picker with
   "All time".
   - Note from S6 (2026-12-19): there is no backfill. Setup has created Season 1 since
@@ -1537,8 +1612,66 @@ It does not build S1.
   - Tests: "new season resets elo to 1000", "game submitted in season 1 and confirmed
     in season 2 counts in season 1", "all time spans seasons", "members cannot start
     seasons"
+  - Notes from S11 (2026-12-22):
+    - Migration 11 adds one trigger, `seasons_insert`, which clears `stats_cache` and
+      `history_cache`. No index on `games.season_id`: a `?season=` is checked by the
+      season's primary key (`resolvePeriod`, `src/seasons.ts`), and the pass reads every
+      confirmed game anyway. `currentSeasonId` moved there from `src/games/service.ts`.
+    - `TALLY_VERSION` is 3. A `stats_cache` row per period is S10's `{version, players,
+      pairs, opponents}`. A history row is `{version, periods: {all: [...], "<id>":
+      [...]}}`, each list S10's entries in the order played. A kept history is checked
+      only for the period asked for, against that period's kept pass; `periods` must be
+      an object, not an array.
+    - The pinned pass now spreads its six games over two seasons. The all-time numbers
+      are S10's, unchanged; the seasons' were worked out with a standalone script, apart
+      from `src/`.
+    - Season names are compared with `displayNameKey`, so "Ｓｐｒｉｎｇ" and "spring" are
+      both "Spring". The name box has no `maxlength`: browsers count UTF-16 units, so
+      it would refuse 40 emoji the server accepts.
+    - Measured with 5,000 games, 20 players and two seasons of 2,500: the first
+      `/standings`, a pass over every period, took 128 ms (77 ms with one period in
+      S10). Repeat views took 3 to 7 ms, and `/players/1` for all time 13 ms. The largest
+      history row was 160 KB: 2,000 entries of 80 bytes, for a player in 1,000 games,
+      as S10's note on 13,000 games a player foresaw.
+    - Tests are in `test/seasons.test.ts`, with `startSeason` (`test/helpers/league.ts`)
+      and `playerLink` (`test/helpers/games.ts`). `seedConfirmedGames` takes a season per
+      game. The standings, pairs, partners and opponents matchers in
+      `test/standings.test.ts`, `test/players.test.ts` and `e2e.mjs` read the exact link
+      markup, and `e2e.mjs`'s `standings()` checks the picker shows the period asked for.
+    - `e2e.mjs --phase full` now ends by starting Season 2. S16's `after-restart` and
+      `import` phases compare standings after it, so they should compare `?season=all`
+      and `?season=1`: the default table is Season 2's, and empty.
+    - An import (S15) inserts seasons rows: each fires `seasons_insert`, which deletes
+      from empty tables and writes nothing. It writes them directly, not through
+      `startSeason`, so it must check names with `parseSeasonName` itself, and its
+      seasons don't count toward the day's bound.
+    - Found by S11's security review (2026-12-22), and fixed here:
+      - Nothing limited how many seasons an admin session could start. Each one, never
+        undone, adds a row read to every view's picker and a row written to every pass,
+        so a scripted run could make every view and confirmation dearer until the daily
+        quotas ran out. One season can now start per UTC day (§3.7), tested through real
+        requests as `.claude/claude-security-guidance.md` asks for every write path.
+      - A name whose key is empty (U+FE0F alone) showed as a blank option, and a season
+        called "All time" would label one season's table as all time's. Both are refused.
+        `startSeason` parses the name itself, so no caller can skip the check.
+      - The trigger's test covers `INSERT OR REPLACE`, which fires it too.
+    - Found by the review, and not fixed here:
+      - No total cap on seasons. The daily bound limits growth to one a day; a cap (say
+        100) would be a product limit, for the user to decide.
+      - Two history entries a game halve S10's headroom under the 2 MB row cap: about
+        13,000 games for one player, which four members playing only each other at the
+        daily cap reach in about 65 days. Over it, `keep()` fails and every view passes
+        over the games and answers 500. S10 accepted this. Compact entries, or keeping the
+        pass when a history row can't be written, would push it back; worth a slice.
+      - Names in running text ("Showing …", "Current season: …") aren't wrapped in
+        `<bdi>`. Control and bidi characters are refused, so only a right-to-left name's
+        own direction affects the punctuation beside it; display names aren't wrapped
+        either.
   - Done when: the tests pass, and starting a season in the e2e league empties the
     current table while "All time" is unchanged.
+    - Both pass (2026-12-22). `e2e.mjs --phase full` started Season 2 and saw its table
+      empty, and All time and Season 1 unchanged, against `wrangler dev` and the scratch
+      container.
 
 - [ ] **S12: Void confirmed games** — admins void a confirmed game with a required
   reason. It leaves all stats, shows as voided, and is audited.
@@ -1625,6 +1758,12 @@ It does not build S1.
     - Voided games don't count, so nothing clears `stats_cache` for it.
     - Tests: anonymizing puts the placeholder in place of the reason, and any other
       change to a voided row is still refused.
+  - Note from S11 (2026-12-22): `e2e.mjs --phase full` ends by starting Season 2. Add
+    the export step after it, so the saved file carries both seasons. S15's
+    `--phase import` can then compare All time and Season 1 (S15's note).
+    - The export's `seasons` and `audit_log` then include Season 2 and its
+      `season.start` row, with target `season:<id>`. As elsewhere in the log, `detail`
+      holds no name: the season's name is in `seasons`.
   - Done when: the tests pass, and `e2e.mjs` saves an export against both runtimes.
 
 - [ ] **S15: Import during setup** — on a fresh instance, `/setup` accepts an export,
@@ -1639,8 +1778,8 @@ It does not build S1.
     since SQLite passes a CHECK that evaluates to NULL. If that row became the current
     rules, `/admin` and the game form would 500 with no fix in the app.
     - SQLite can't change a CHECK without rebuilding the table, so add a migration
-      (the next free version: S9 took 9 and S10 took 10, and S11 and S14 may add their
-      own first; changed after S10, 2026-12-22) with three triggers on `rules`:
+      (the next free version: S9 took 9, S10 took 10 and S11 took 11, and S14 may add
+      its own first; changed after S11, 2026-12-22) with three triggers on `rules`:
       - `BEFORE INSERT` refusing `sink_rule = 'points' AND sink_points IS NULL`;
       - `BEFORE UPDATE` and `BEFORE DELETE` refusing any change, so rows are immutable
         at the database level, not only because no code changes them.
@@ -1715,6 +1854,40 @@ It does not build S1.
       exception is `expires_at`, which must be `updated_at` + 7 days, as the app writes
       it.
     - Test: one rejection case for a `played_at` past the import time.
+  - Note from S11 (2026-12-22): besides `startSeason` (`src/admin/seasons.ts`), the
+    import is the only writer of `seasons` rows, so it checks what `startSeason` checks
+    (§3.7 "Seasons"). It writes the rows directly, so nothing else does.
+    - **Names pass `parseSeasonName`** (`src/seasons.ts`), unchanged, as reasons pass
+      `parseReason` (S8's note). Refuse a name it refuses or would change: blank, over
+      40 characters, a control, zero-width or bidi character, an empty key, untrimmed or
+      uncollapsed whitespace, or "All time" in any case or width. Names the app wrote
+      come back unchanged, so the round trip still holds.
+    - **Names are distinct.** Refuse two seasons whose names have the same
+      `displayNameKey`. `startSeason` refuses that with 409, and the picker would show
+      two options alike.
+    - **At least one season.** `currentSeasonId` and `resolvePeriod` throw on a league
+      with no season. Recording a game, `/standings` and every player page would then
+      500, with no fix in the app. Setup without an import creates Season 1; an import
+      brings its own.
+    - **Season ids are positive safe integers,** as player and game ids are (S9's note).
+      A season's id is its `stats_cache` period and its `?season=` value, as a decimal
+      string.
+    - **The audit log.** Accept action `season.start` and target `season:<id>`, which
+      must name a season in the file. Otherwise every export from a league that started
+      a season is refused, as S7's note says of `rules:<id>`.
+    - **No extra writes.** Each seasons row fires migration 11's `seasons_insert`. On a
+      fresh instance it clears empty tables and writes nothing. Imported seasons don't
+      count toward the day's bound (`seasons` in `rate_limits`, never exported), so an
+      admin can start a season the day they import.
+    - **`--phase import`** compares the imported standings at `?season=all` and
+      `?season=1`, and checks the default is Season 2's empty table, as S16's note says
+      of `after-restart`. That needs the export that `full` saves to be taken after its
+      season step (the export is added to `full` in S14), so the file carries both
+      seasons.
+    - **Tests:** one rejection case each for a season name with a bidi control, a season
+      called "All time", two seasons whose names share a key, a file with no seasons,
+      and a `season:<id>` target that names no season in the file. The round-trip test
+      covers a league with two seasons.
   - Depends on: S14, S5
   - Tests: "export → import → export round-trips", "imported standings are
     identical", each import rejection case in §5, "a rejected import leaves the
@@ -1745,6 +1918,17 @@ It does not build S1.
     problem for the passkey by saving only its credential ID and user handle. A session
     has no such stand-in. Suggested: save cookies only when `--base` is `localhost`, so
     `full` run against a real deployment never leaves a live session on disk.
+  - Note from S11 (2026-12-22): `e2e.mjs --phase full` ends by starting Season 2. After
+    it, the default `/standings` is Season 2's table, and it is empty.
+    - Every later phase that checks "the standings are identical" (§6 step 5's
+      `after-restart`, step 7's `import`) compares `?season=all` and `?season=1`. Ada
+      and Bo are 1016 and Cy and Di 984 in both. The phase also checks that the default
+      is Season 2's "No confirmed games yet." Comparing only the default would pass on
+      an empty table and prove nothing.
+    - Reuse `standings(request, cookie, season)` in `e2e.mjs`, as its `seasons` step
+      does: it checks that the picker shows the period asked for.
+    - §6 steps 4, 5 and 7 say the same (updated after S11, 2026-12-22): step 4 lists the
+      season step before the export, and steps 5 and 7 say which periods they compare.
   - Done when: `npm run verify` exits 0 with its output shown, the manual Cloudflare
     Deploy-button run passes, and `e2e.mjs --phase health` passes through each HTTPS
     recipe. That last check is manual, since Tunnel and Serve need accounts. A

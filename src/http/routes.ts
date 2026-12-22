@@ -16,6 +16,7 @@ import {
   adminRemove,
   adminRemovePage,
   adminRevokeInvite,
+  adminStartSeason,
 } from "../admin/routes";
 import {
   inviteOptions,
@@ -124,6 +125,7 @@ export const ROUTES: readonly Route[] = [
     handler: adminAnonymize,
   },
   { method: "POST", path: "/admin/rules", access: "admin", handler: adminChangeRules },
+  { method: "POST", path: "/admin/seasons", access: "admin", handler: adminStartSeason },
   { method: "GET", path: "/admin/audit", access: "admin", handler: adminAudit },
 ];
 

@@ -5,6 +5,7 @@ import type { Actor } from "../admin/access";
 import { countToday, usedToday } from "../auth/rate-limit";
 import { sessionLive } from "../auth/session";
 import type { LeagueContext } from "../http/context";
+import { currentSeasonId } from "../seasons";
 import {
   type FieldError,
   type GameInput,
@@ -116,15 +117,6 @@ export function currentRules(sql: SqlStorage): { id: number; rules: Rules } {
   const rules = readRules(row);
   if (!rules) throw new Error(`rules ${row.id} can't be applied by this version`);
   return { id: row.id, rules };
-}
-
-// The season new games belong to: the latest started. Setup creates Season 1.
-function currentSeasonId(sql: SqlStorage): number {
-  const row = sql
-    .exec<{ id: number }>("SELECT id FROM seasons ORDER BY id DESC LIMIT 1")
-    .toArray()[0];
-  if (!row) throw new Error("the league has no season");
-  return row.id;
 }
 
 // Lazy expiry (§3.1): there are no alarms, so every read of games runs this first. It

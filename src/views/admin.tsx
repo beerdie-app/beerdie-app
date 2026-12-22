@@ -8,6 +8,7 @@ import {
   type Rules,
 } from "../games/validate";
 import type { ListedPlayer, RemovedPlayer } from "../players";
+import type { Season } from "../seasons";
 import { FieldMessage } from "./games";
 import { formatTime } from "./time";
 
@@ -139,12 +140,74 @@ function RulesSection({ rules, form }: { rules: Rules; form: RulesForm | undefin
   );
 }
 
+// The season form as it was posted, when it is refused: what was typed, and why.
+export interface SeasonForm {
+  name: string;
+  error: string;
+}
+
+// The seasons (SPEC.md §3.7 "Seasons"): the current one, every one before it, and the form
+// that starts the next.
+function SeasonsSection({
+  seasons,
+  form,
+}: {
+  seasons: readonly Season[];
+  form: SeasonForm | undefined;
+}) {
+  const current = seasons[0];
+  return (
+    <>
+      <h2>Seasons</h2>
+      {current && (
+        <p>
+          Current season: {current.name}, since {formatTime(current.startedAt)}.
+        </p>
+      )}
+      <table id="seasons">
+        <thead>
+          <tr>
+            <th scope="col">Season</th>
+            <th scope="col">Started</th>
+          </tr>
+        </thead>
+        <tbody>
+          {seasons.map((season) => (
+            <tr>
+              <th scope="row">{season.name}</th>
+              <td>{formatTime(season.startedAt)}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      <p>
+        A new season begins now: games recorded from then on count in it, and its standings start
+        everyone at 1000. Games recorded before it, confirmed or not, stay in the season they were
+        recorded in, and All time keeps every season's games. A season can't be undone, and only one
+        can start in a day (UTC).
+      </p>
+      {form && <p role="alert">{form.error}</p>}
+      <form method="post" action="/admin/seasons">
+        <p>
+          <label for="season-name">Season name</label>{" "}
+          <input name="name" id="season-name" required autocomplete="off" value={form?.name} />
+        </p>
+        <p>
+          <button type="submit">Start season</button>
+        </p>
+      </form>
+    </>
+  );
+}
+
 export function AdminPage({
   players,
   removed,
   invites,
   rules,
   rulesForm,
+  seasons,
+  seasonForm,
   error,
   displayName,
 }: {
@@ -155,6 +218,10 @@ export function AdminPage({
   rules: Rules;
   // The rules form as posted, when it was refused.
   rulesForm?: RulesForm;
+  // Every season, newest first.
+  seasons: readonly Season[];
+  // The season form as posted, when it was refused.
+  seasonForm?: SeasonForm;
   error?: string;
   // What the admin typed, kept when the form is refused.
   displayName?: string;
@@ -261,6 +328,7 @@ export function AdminPage({
         </>
       )}
       <RulesSection rules={rules} form={rulesForm} />
+      <SeasonsSection seasons={seasons} form={seasonForm} />
       <p>
         <a href="/admin/audit">Audit log</a>
       </p>

@@ -265,6 +265,11 @@ export function anonymize(league: TestLeague, cookie: string, playerId: number |
   return league.fetch(`/admin/players/${playerId}/anonymize`, formPost({}, cookie));
 }
 
+// The admin page's start-a-season form (S11), as a browser posts it.
+export function startSeason(league: TestLeague, cookie: string, name: string) {
+  return league.fetch("/admin/seasons", formPost({ name }, cookie));
+}
+
 // What the hosting-account holder does to recover admin: set a new SETUP_TOKEN (or
 // unset it with null). The rest of the configuration stays.
 export async function rotateSetupToken(league: TestLeague, token: string | null): Promise<void> {
