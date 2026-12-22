@@ -372,11 +372,13 @@ export function validateRules(input: RulesInput): RulesValidation {
   return { ok: true, rules };
 }
 
-// A dispute's reason (SPEC.md §3.5). Optional, and at most 200 characters, counted in code
-// points as SQLite's length() counts them in the column's CHECK.
+// A dispute's or a void's reason (SPEC.md §3.5). At most 200 characters, counted in code
+// points as SQLite's length() counts them in the column's CHECK. A dispute's is optional; a
+// void's is required, since migration 8's CHECK refuses a void without one.
 export const MAX_REASON_LENGTH = 200;
 
 export type ReasonParse = { ok: true; reason: string | null } | { ok: false; error: FieldError };
+export type RequiredReasonParse = { ok: true; reason: string } | { ok: false; error: FieldError };
 
 // Control characters (and lone surrogates) have no business in a line of text, and nor
 // do bidi controls. The game page shows the reason inside <bdi>, but a reason carrying its
@@ -384,15 +386,28 @@ export type ReasonParse = { ok: true; reason: string | null } | { ok: false; err
 // reorder whatever follows. Plain right-to-left text needs none: <bdi> sets its direction.
 const CONTROL = /[\p{Cc}\p{Cs}\p{Bidi_Control}]/u;
 
+// What shows nothing on its own: format characters (a zero-width space, a soft hyphen, a tag
+// character), the other default-ignorable ones (a Hangul filler), and the blank braille
+// pattern. A required reason of only these would read as none (security review of S12).
+// They aren't refused within a reason: emoji sequences join with U+200D, which is one.
+const INVISIBLE = /[\p{Cf}\p{Default_Ignorable_Code_Point}\u{2800}]/gu;
+
 // The reason as entered: trimmed, with runs of whitespace (a pasted newline too) collapsed
-// to one space, since it shows on one line. A blank reason is none.
-export function parseReason(value: string): ReasonParse {
+// to one space, since it shows on one line. A blank reason is none: refused when
+// `required` (a void, S12), so the form says so rather than the CHECK answering 500, as is
+// one that shows nothing.
+export function parseReason(value: string, options: { required: true }): RequiredReasonParse;
+export function parseReason(value: string, options?: { required: boolean }): ReasonParse;
+export function parseReason(value: string, { required = false } = {}): ReasonParse {
   const reason = value.trim().replace(/\s+/gu, " ");
   if (CONTROL.test(reason)) {
     return {
       ok: false,
       error: { field: "reason", message: "The reason must not contain control characters." },
     };
+  }
+  if (required && reason.replace(INVISIBLE, "").trim() === "") {
+    return { ok: false, error: { field: "reason", message: "Enter a reason." } };
   }
   if ([...reason].length > MAX_REASON_LENGTH) {
     return {

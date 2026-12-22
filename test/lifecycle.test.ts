@@ -558,7 +558,8 @@ it("a game that doesn't exist is 404", async () => {
     expect(response.status, path).toBe(404);
     expect(await response.text(), path).toBe("There is no such game.");
   }
-  for (const action of ["confirm", "reject", "edit", "withdraw"]) {
+  // Ada is an admin, so the void (S12) reaches its handler too.
+  for (const action of ["confirm", "reject", "edit", "withdraw", "void"]) {
     const response = await league.fetch(`/games/2/${action}`, formPost({}, admin.cookie));
     expect(response.status, action).toBe(404);
     expect(await response.text(), action).toBe("There is no such game.");

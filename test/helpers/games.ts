@@ -58,6 +58,11 @@ export function withdraw(league: TestLeague, cookie: string, gameId: number) {
   return league.fetch(`/games/${gameId}/withdraw`, formPost({}, cookie));
 }
 
+// The void form an admin sees on a confirmed game's page (S12), with its required reason.
+export function voidGame(league: TestLeague, cookie: string, gameId: number, reason: string) {
+  return league.fetch(`/games/${gameId}/void`, formPost({ reason }, cookie));
+}
+
 // The edit form, as a browser posts it, with the revision it showed.
 export function edit(
   league: TestLeague,

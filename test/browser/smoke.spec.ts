@@ -442,3 +442,29 @@ test("an admin starts a season, and the picker shows each period", async () => {
     /^\/players\/\d+\?season=all$/,
   );
 });
+
+// S12: voiding is a plain form post on a confirmed game's page, for admins. The 8–6 is the
+// league's only confirmed game, so voiding it empties All time.
+test("an admin voids a confirmed game, and it leaves the standings", async () => {
+  await page.goto("/");
+  await page.locator("#recent").getByRole("link").click();
+  await expect(page).toHaveURL(/^[^?#]*\/games\/\d+$/);
+  const game = new URL(page.url()).pathname;
+
+  // A refused reason (400) isn't tried here: Chromium logs the status as a console error,
+  // which every step must leave empty. test/void.test.ts covers it.
+  await page.getByLabel("Reason for voiding").fill("Entered twice");
+  const post = nextRequest(page, `${game}/void`);
+  await page.getByRole("button", { name: "Void game" }).click();
+  await expectPageOrigin(post);
+  await expect(page).toHaveURL(game);
+  await expect(page.locator("#status")).toHaveText(/^Voided .+ UTC by Ada: Entered twice$/);
+  await expect(page.getByRole("button", { name: "Void game" })).toHaveCount(0);
+
+  await page.goto("/standings?season=all");
+  await expect(page.getByText("No confirmed games yet.")).toBeVisible();
+  await page.goto("/admin/audit");
+  await expect(
+    page.getByRole("cell", { name: `voided game ${game.split("/").at(-1)}`, exact: true }),
+  ).toBeVisible();
+});

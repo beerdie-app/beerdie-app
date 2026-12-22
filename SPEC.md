@@ -371,6 +371,23 @@ pending|disputed ──(now ≥ expires_at)──▶ expired
 - **Voiding.** Admin only, on `confirmed` games, with a required reason (≤ 200
   characters). Voided games are excluded from all stats and still show as voided.
   Audited.
+  - Added in S12 (2026-12-22): the void form is on a confirmed game's page, shown to
+    admins only, and posts to `/games/:id/void` (access `admin`: any active admin, not
+    only one who played). The reason is read as a dispute reason is, but a blank one is
+    refused ("Enter a reason."), as is one of only characters that show nothing (a
+    zero-width space, say). Voiding any other status gets 409, an already voided game
+    included, so a game is voided once. The page then reads "Voided <time> by <admin>:
+    <reason>", the reason inside `<bdi>`, and the audit log "voided game <id>".
+  - **Daily bound** (added after S12's security review, 2026-12-22). The league can void
+    at most 10 games in a UTC day. The 11th gets 429, and the page shows "10 games have
+    been voided today, the most allowed in a day. Void this one after midnight UTC."
+    with the reason kept.
+    - Why: each void clears the kept pass and every player's history, and the next view
+      passes over every confirmed game again. A game is voided once, but that bounds
+      voids by the league's whole history, not by the day.
+    - League-wide, as season starts are, since an admin can promote others. Counted in
+      `rate_limits` (`voids`) only when a void succeeds, from midnight UTC, failing
+      closed if the clock goes back, as the daily game cap does.
 - **Removed players.** A removed player can't confirm, so their open games expire. No
   special case.
 
@@ -823,6 +840,9 @@ A file marked with a slice doesn't exist yet (map brought up to date after S11,
       effect (audited as `player.anonymize`). An active player can't: removing them is
       how they are anonymized (S5, 2026-12-19).
 19. The last admin can't be demoted or removed.
+20. At most 10 games voided per UTC day, league-wide (S12, 2026-12-22; §3.5). Enough to
+    clear a batch of duplicates in a day; each void costs about one pass over the
+    games.
 
 ## 4. Security & privacy
 
@@ -876,7 +896,7 @@ device), plaintext tokens.
 | Other headers | `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`, and a `Permissions-Policy` that disables camera, mic and geolocation. `same-origin`, not `no-referrer`: under `no-referrer` browsers send `Origin: null` with a plain form POST, so the CSRF check refused every form (sign-out first); changed in S3, 2026-12-18. |
 | Authorization | Each route declares its access level, enforced and tested by walking the route table (§3.4). Participant, submitter and admin checks happen in the service layer, not only in the UI. |
 | Host confusion | Requests to other hosts get a 308 redirect (GET) or a 403. |
-| Abuse by a member | Open-game cap, a daily cap of 50 games recorded or edited per player (added after S10, 2026-12-22; §3.5), one season started per UTC day, league-wide (added in S11, 2026-12-22; §3.7), body limits, rate limits on setup and invites. Standings read the game history only after the confirmed games change, not on every view, so reloading them doesn't use up the daily rows-read quota; confirming games still costs one pass each (added in S9, §3.7). |
+| Abuse by a member | Open-game cap, a daily cap of 50 games recorded or edited per player (added after S10, 2026-12-22; §3.5), one season started per UTC day, league-wide (added in S11, 2026-12-22; §3.7), ten games voided per UTC day, league-wide (added in S12, 2026-12-22; §3.5), body limits, rate limits on setup and invites. Standings read the game history only after the confirmed games change, not on every view, so reloading them doesn't use up the daily rows-read quota; confirming games still costs one pass each (added in S9, §3.7). |
 | Shared device | The service-worker cache holds member pages; sign-out clears every cache. |
 | Downgrade | A database newer than the code gets 503, never a write. |
 
@@ -1041,6 +1061,11 @@ real container instead.
   revalidates it against the new rules.
 - An admin void needs a reason, removes the game from standings, and writes an audit
   row. Voiding a non-confirmed game gets 409.
+  - Added in S12 (2026-12-22): a reason that shows nothing counts as none; members can't
+    void (the route and the service); a voided game's page shows who voided it, when and
+    why; the void form shows only to admins, on a confirmed game; the 11th void in a UTC
+    day gets 429, refusals don't count, it lifts at midnight UTC and not a millisecond
+    before, and a clock turned back across midnight doesn't restart it.
 
 **Standings and stats**
 
@@ -1687,7 +1712,7 @@ It does not build S1.
       empty, and All time and Season 1 unchanged, against `wrangler dev` and the scratch
       container.
 
-- [ ] **S12: Void confirmed games** — admins void a confirmed game with a required
+- [x] **S12: Void confirmed games** — admins void a confirmed game with a required
   reason. It leaves all stats, shows as voided, and is audited.
   - Note from S8 (2026-12-20): read the void reason with `parseReason`
     (`src/games/validate.ts`), the parser for a dispute reason.
@@ -1709,7 +1734,51 @@ It does not build S1.
   - Depends on: S9
   - Tests: "void requires a reason", "voided game leaves standings", "voiding a
     non-confirmed game is 409", "members cannot void", "void writes an audit row"
+  - Notes from S12 (2026-12-22):
+    - No migration. The void sets `status`, `voided_by`, `voided_at` and `void_reason`
+      only, as migration 9's `games_closed_update` allows; `updated_at` stays. That
+      migration's `games_confirmed_update` clears `stats_cache` and `history_cache` in the
+      same transaction.
+    - `voidGame` is in `src/admin/games.ts`, beside the other admin actions, not in
+      `src/games/service.ts`: `src/admin/audit.ts` already imports that file. One
+      transaction: `isAdmin`, expiry, the game (404), its status (409), the reason (400),
+      the day's count (429), then the update, the count and the audit row. The status is
+      checked before the reason, as a reject checks it.
+    - `parseReason(value, { required: true })` refuses a blank reason; without the option
+      it behaves as before. Its overloads type a required reason as a string, not null.
+    - The audit row is `game.void`, target `game:<id>`, detail `{}`: the reason stays on
+      the game's row, and `detail` takes no strings. The log reads "voided game <id>".
+    - A void wrote 10 rows in the rows-read test (4 players, 2 periods): the game, its
+      index, the audit row and the 6 cache rows it clears. The fourth confirmation wrote
+      13. The test bounds what the void writes as it bounds a confirmation.
+    - The reason box has `required` and no `maxlength`, as S11's season name box: browsers
+      count UTF-16 units, so `maxlength="200"` would refuse 200 emoji the server takes.
+      The reject form's box still has `maxlength` (since S8).
+    - S9's "only confirmed games count" and the rows-read test now void through the form.
+      `test/players.test.ts` still writes a voided game with SQL, as seeded history. The
+      daily-bound tests seed their confirmed games with `seedConfirmedGames`; the voids
+      go through the form.
+    - The browser case voids the 8–6 and sees All time empty. It doesn't post a refused
+      reason: Chromium logs a 400 as a console error, which every step must leave empty.
+    - `e2e.mjs` is unchanged. A void in `--phase full` would change the standings that
+      §6's `after-restart` and `import` phases compare.
+    - Found by S12's security review (2026-12-22), and fixed here:
+      - Nothing bounded voids per day. S12 first took "once per game" as the bound, as
+        for a withdraw, but open games are bounded per day and confirmed history isn't.
+        A scripted admin session could void the history, each void clearing the caches
+        and forcing a pass, until the daily quotas ran out. Now 10 a day, league-wide
+        (§3.5 "Daily bound", §3.13 #20), tested through real requests.
+      - A required reason of only invisible characters (U+200B, a tag character) was
+        accepted and showed as nothing. The required check now ignores format and
+        default-ignorable characters and U+2800. They aren't refused within a reason,
+        since emoji sequences use U+200D.
+    - Found by the review, and not fixed here (already on `main`, outside S12):
+      `changeRules` and `promote`/`demote` have no daily bound either. Switching between
+      two rule sets, or promoting and demoting a player back and forth, writes a row and
+      an audit row each time. Neither clears the caches, so each costs less than a void.
+      #18 doesn't track them.
   - Done when: the tests pass.
+    - They pass (2026-12-22): `test/void.test.ts`, the full suite, and the browser tests.
 
 - [ ] **S13: PWA shell and offline reading** — installable manifest and icons, a
   service worker with network-first cached member pages and an "as of" banner, write
