@@ -1,12 +1,11 @@
 # Security guidance for this repository
 
-<!-- Read by the security-guidance plugin's model-backed reviews. Combined cap
-     across all locations is 8 KB. Keep it to rules specific to THIS repo — the
-     plugin already carries a general vulnerability checklist. -->
+<!-- Read by the security-guidance plugin's model-backed reviews and by the
+     security-reviewer subagent. Combined cap across all locations is 8 KB. Keep it to
+     rules specific to THIS repo — the plugin already carries a general vulnerability
+     checklist. -->
 
 ## Data handling
-- Never log request bodies, `email`, `password`, `token`, or any `*_secret` field at any
-  level.
 - Data classification is SPEC.md §4 (Data stored, Never stored, Redacted). Never logged:
   setup, invite and session tokens; WebAuthn challenges, credentials and client data;
   display names; request bodies, headers, cookies and query strings; error messages (V8
@@ -15,9 +14,10 @@
 - Browser-test artifacts are data: Playwright traces, videos and error-context
   snapshots record typed values, including the setup token. Turning one on in
   `test/browser/playwright.config.ts` is a finding.
-- Free text one person enters and other members see (display names, dispute and void
-  reasons, season names) refuses bidi controls (`\p{Bidi_Control}`) when it is parsed.
-  Display names already go further and refuse all of Unicode category C. Showing a value
+- Free text one person enters and other members see refuses bidi controls
+  (`\p{Bidi_Control}`) when it is parsed: dispute and void reasons through `parseReason`
+  (`src/games/validate.ts`). Display and season names go further and refuse all of
+  Unicode category C (`HIDDEN`, `src/players.ts`). Showing a value
   inside `<bdi>` isn't enough on its own: a value that carries its own U+2069 closes the
   isolate early, and an override after it reorders the text that follows.
 
@@ -38,17 +38,17 @@
   `EXPLAIN QUERY PLAN` test in `test/migrations.test.ts` check the index its first step
   uses, not only that no step is a `SCAN`. Otherwise anyone who can repeat the request
   can make it cost more each time.
-- A member page whose cost grows with league history (standings; seasons, pairs and
-  player pages from S10/S11) reads a kept result (`stats_cache`, S10's per-player
-  history), not every confirmed game on each view. Keep it in SQLite, not DO memory
+- A member page whose cost grows with league history (standings, pairs, player pages)
+  reads a kept result (`stats_cache`, a row per period; `history_cache`, a row per
+  player), not every confirmed game on each view. Keep it in SQLite, not DO memory
   (eviction drops memory). Triggers on the source tables clear it, not app code. It
   carries a code version (`TALLY_VERSION`) so a deploy never serves an old pass. It
   holds player ids, never names: anonymizing must not leave the old name behind. Its
   test counts `rowsRead` on a repeat view through the HTTP route and again after
   `evictDurableObject`, not only wall time. The check on reading a kept row accepts
   everything the pass writes from rows the schema allows (an imported player id can be
-  0 or negative), and a test marks a kept row and sees the mark survive the next view:
-  a stricter check silently passes over the games on every view.
+  0 or negative, a `played_at` past 2^53), and a test marks a kept row and sees the mark
+  survive the next view: a stricter check silently passes over the games on every view.
 - A trigger that guards rows against UPDATE or DELETE, or clears a cache on them, also
   needs a BEFORE INSERT counterpart and a test that `INSERT OR REPLACE` and
   `UPDATE OR REPLACE` are refused or caught. DO SQLite runs with `recursive_triggers`
@@ -64,12 +64,13 @@
 
 ## Write quotas
 - The free plan stops every write in the league for the rest of the UTC day once 100,000
-  rows are written. So a write any caller can repeat, signed in or not, needs a bound
-  that holds per UTC day: a per-player daily count (`games:<id>` in `rate_limits`,
-  counted only when the write succeeds, and failing closed if the clock goes back), a
-  global limit (`setup`, `invite`), or state that allows it once (a withdraw). Its test
-  reaches the bound through real requests and shows the next one refused. A new write
-  path without one is a finding.
+  rows are written. So a write any caller can repeat (anonymous, member or admin) needs
+  a bound that holds per UTC day: a per-player daily count (`games:<id>` in
+  `rate_limits`, counted only when the write succeeds, and failing closed if the clock
+  goes back), a global limit (`setup`, `invite`, `seasons`), or state that allows it
+  once (a withdraw). Its test reaches the bound through real requests and shows the next
+  one refused. A new write path without one is a finding. Known and tracked in #18:
+  `POST /signin/options` and `POST /invite/options`.
 
 ## Authorization
 - Every route in `src/` is registered through the route table in `src/http/routes.ts`
@@ -97,9 +98,16 @@
   code). Missing one is a finding.
 
 ## Cryptography
-- Token and signature comparison uses a constant-time function, never `===` or `==`.
-- No homemade crypto. Use the platform library.
+- Tokens are stored and looked up as SHA-256 hashes, never raw. Secret or authenticator
+  bytes compared in code (token hashes, `rpIdHash`, credential ids, user handles) go
+  through `equalBytes` (`crypto.subtle.timingSafeEqual`), never `===` or a loop.
+- Hashes, signatures and random values come from `crypto.subtle` and
+  `crypto.getRandomValues`. WebAuthn and CBOR parsing is hand-written by decision
+  (CLAUDE.md). A hand-written cryptographic primitive is a finding.
 
 ## Dependencies
-- A new runtime dependency is a finding unless the diff includes a justification comment.
-- Any package with a postinstall script is a finding.
+- A runtime dependency other than `hono` is a finding, unless the same diff records it in
+  SPEC.md §3.11 "Dependencies", with why and its transitive footprint.
+- A new package with an install script (`hasInstallScript` in `package-lock.json`) is a
+  finding. esbuild, workerd and fsevents (macOS only) already have one; npm 11 skips
+  them and nothing needs them.

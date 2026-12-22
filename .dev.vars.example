@@ -1,0 +1,8 @@
+# Secrets for `npm run dev`: copy this file to .dev.vars (gitignored) and fill it in.
+# Names only here, never a value. The Deploy to Cloudflare button prompts for each name
+# in this file (SPEC.md §3.10), so it lists SETUP_TOKEN alone: PUBLIC_ORIGIN is optional
+# on Cloudflare, where the first setup pins the origin. Docker takes both from a .env
+# file next to docker-compose.yml instead.
+#
+# At least 32 characters; each token opens /setup once. `openssl rand -base64 32`
+SETUP_TOKEN=

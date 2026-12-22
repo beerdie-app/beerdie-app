@@ -7,7 +7,7 @@
 
   "permissions": {
     "disableBypassPermissionsMode": "disable",
-    "blockReadsOutsideWorkingDirectories": true,
+    "blockReadsOutsideWorkingDirectories": false,
     "blockWritesOutsideWorkingDirectories": true,
 
     "deny": [
@@ -24,6 +24,7 @@
       "Read(.env.*.local)",
       "Read(.env.production)",
       "Read(.env.staging)",
+      "Read(.dev.vars)",
       "Read(secrets/**)",
       "Read(*.pem)",
       "Read(*.key)",
