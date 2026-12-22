@@ -122,16 +122,24 @@ export function tableHeadings(html: string, id: string): string[] {
   );
 }
 
+// A player's name as the standings and pairs tables, and a player page's partners and
+// opponents, show it (S11): a link to their page in the period shown, a season id or "all".
+export function playerLink(id: number, name: string, season: number | "all" = 1): string {
+  return `<a href="/players/${id}?season=${season}">${name}</a>`;
+}
+
 // Confirmed games written straight into the database, as an import (S15) writes them:
 // each among four of players 1..`players`, played (and confirmed) a minute apart, all
-// before T0, unless `times` says otherwise for the game at each index. Returns their ids.
+// before T0, in the current season, unless `options` says otherwise for the game at each
+// index. Returns their ids.
 export function seedConfirmedGames(
   sql: SqlStorage,
   games: number,
   players: number,
-  times: {
+  options: {
     playedAt?: (index: number) => number;
     confirmedAt?: (index: number) => number;
+    season?: (index: number) => number;
   } = {},
 ): number[] {
   const { season, rules } = sql
@@ -152,14 +160,14 @@ export function seedConfirmedGames(
       ][index % 3] ?? [];
     const winner = index % 5 === 0 ? "B" : "A";
     const [scoreA, scoreB] = winner === "A" ? [7, 5] : [5, 7];
-    const at = times.playedAt?.(index) ?? T0 - (games - index) * MINUTE;
+    const at = options.playedAt?.(index) ?? T0 - (games - index) * MINUTE;
     const { id } = sql
       .exec<{ id: number }>(
         `INSERT INTO games (status, revision, submitted_by, season_id, rules_id, played_at,
            updated_at, expires_at, score_a, score_b, winner, confirmed_at)
          VALUES ('confirmed', 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
         lineup[0] ?? 0,
-        season,
+        options.season?.(index) ?? season,
         rules,
         at,
         at,
@@ -167,7 +175,7 @@ export function seedConfirmedGames(
         scoreA,
         scoreB,
         winner,
-        times.confirmedAt?.(index) ?? at,
+        options.confirmedAt?.(index) ?? at,
       )
       .one();
     lineup.forEach((playerId, slot) => {

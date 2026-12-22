@@ -8,6 +8,7 @@ import {
   confirm,
   expectRedirect,
   get,
+  playerLink,
   reject,
   section,
   seedConfirmedGames,
@@ -55,6 +56,13 @@ async function confirmBy(
 
 const NO_PAIRS = "<p>No pair has played 3 games together yet.</p>";
 
+// Each name links to the player's page in Season 1, the season shown (S11).
+const ADA = playerLink(1, "Ada");
+const BO = playerLink(2, "Bo");
+const CY = playerLink(3, "Cy");
+const DI = playerLink(4, "Di");
+const EVE = playerLink(5, "Eve");
+
 it("pairs appear only at 3 games", async () => {
   const { league, admin, players } = await leagueWithPlayers(["Bo", "Cy", "Di"]);
   const { Bo, Cy, Di } = players;
@@ -81,8 +89,8 @@ it("pairs appear only at 3 games", async () => {
   expect(tableHeadings(html, "pairs")).toEqual(["Pair", "GP", "W", "L", "Win %", "+/-"]);
   // Ada & Cy and Bo & Di have one game each, so they aren't listed.
   expect(tableRows(html, "pairs")).toEqual([
-    ["Ada &amp; Bo", "3", "2", "1", "67%", "+2"],
-    ["Cy &amp; Di", "3", "1", "2", "33%", "−2"],
+    [`${ADA} &amp; ${BO}`, "3", "2", "1", "67%", "+2"],
+    [`${CY} &amp; ${DI}`, "3", "1", "2", "33%", "−2"],
   ]);
 });
 
@@ -105,8 +113,8 @@ it("pair order is irrelevant", async () => {
 
   const html = await page(league, "/standings", Cy.cookie);
   expect(tableRows(html, "pairs")).toEqual([
-    ["Ada &amp; Bo", "3", "3", "0", "100%", "+6"],
-    ["Cy &amp; Di", "3", "0", "3", "0%", "−6"],
+    [`${ADA} &amp; ${BO}`, "3", "3", "0", "100%", "+6"],
+    [`${CY} &amp; ${DI}`, "3", "0", "3", "0%", "−6"],
   ]);
   // One pair each, kept by id in either order.
   expect(
@@ -137,7 +145,7 @@ it("pair order is irrelevant", async () => {
   ]);
   // Each sees the other as one partner.
   expect(tableRows(await page(league, "/players/2", Cy.cookie), "partners")).toEqual([
-    ["Ada", "3", "3", "0"],
+    [ADA, "3", "3", "0"],
   ]);
 });
 
@@ -165,30 +173,30 @@ it("partner and opponent tables match the fixture", async () => {
   expect(tableHeadings(ada, "partners")).toEqual(["Partner", "GP", "W", "L"]);
   // Most games together first, then by name.
   expect(tableRows(ada, "partners")).toEqual([
-    ["Bo", "2", "1", "1"],
-    ["Cy", "1", "1", "0"],
-    ["Di", "1", "0", "1"],
+    [BO, "2", "1", "1"],
+    [CY, "1", "1", "0"],
+    [DI, "1", "0", "1"],
   ]);
   expect(tableHeadings(ada, "opponents")).toEqual(["Opponent", "W", "L"]);
   // Most games against first, then by name.
   expect(tableRows(ada, "opponents")).toEqual([
-    ["Eve", "1", "2"],
-    ["Cy", "1", "1"],
-    ["Di", "1", "1"],
-    ["Bo", "1", "0"],
+    [EVE, "1", "2"],
+    [CY, "1", "1"],
+    [DI, "1", "1"],
+    [BO, "1", "0"],
   ]);
 
   const eve = await page(league, "/players/5", Bo.cookie);
   expect(tableRows(eve, "partners")).toEqual([
-    ["Bo", "1", "0", "1"],
-    ["Cy", "1", "1", "0"],
-    ["Di", "1", "1", "0"],
+    [BO, "1", "0", "1"],
+    [CY, "1", "1", "0"],
+    [DI, "1", "1", "0"],
   ]);
   expect(tableRows(eve, "opponents")).toEqual([
-    ["Ada", "2", "1"],
-    ["Bo", "1", "0"],
-    ["Cy", "0", "1"],
-    ["Di", "1", "0"],
+    [ADA, "2", "1"],
+    [BO, "1", "0"],
+    [CY, "0", "1"],
+    [DI, "1", "0"],
   ]);
 });
 
@@ -216,10 +224,10 @@ it("elo history lists rating after each game", async () => {
   ]);
   // The last rating is the one in the standings row, which is the standings page's.
   expect(tableRows(ada, "player-stats")).toEqual([
-    ["3", "Ada", "999", "2", "1", "1", "50%", "12", "12", "0", "3.5", "0"],
+    ["3", ADA, "999", "2", "1", "1", "50%", "12", "12", "0", "3.5", "0"],
   ]);
   const standings = tableRows(await page(league, "/standings", Di.cookie), "standings");
-  expect(standings.find((row) => row[1] === "Ada")).toEqual(tableRows(ada, "player-stats")[0]);
+  expect(standings.find((row) => row[1] === ADA)).toEqual(tableRows(ada, "player-stats")[0]);
 
   expect(tableRows(await page(league, "/players/3", Di.cookie), "elo-history")).toEqual([
     ['<a href="/games/2">2026-12-17 20:01 UTC</a>', "W", "+17", "1001"],
@@ -306,19 +314,21 @@ it("removed and anonymized players are labelled on player pages", async () => {
   await expectRedirect(await removePlayer(league, admin.cookie, 5, { anonymize: true }), "/admin");
 
   const ada = await page(league, "/players/1", Cy.cookie);
+  const removed = playerLink(2, "Bo (removed)");
+  const anonymized = playerLink(5, "Former player 5");
   expect(tableRows(ada, "partners")).toEqual([
-    ["Bo (removed)", "1", "1", "0"],
-    ["Former player 5", "1", "1", "0"],
+    [removed, "1", "1", "0"],
+    [anonymized, "1", "1", "0"],
   ]);
   const cy = await page(league, "/players/3", Cy.cookie);
   expect(tableRows(cy, "opponents")).toEqual([
-    ["Ada", "0", "2"],
-    ["Bo (removed)", "0", "1"],
-    ["Former player 5", "0", "1"],
+    [ADA, "0", "2"],
+    [removed, "0", "1"],
+    [anonymized, "0", "1"],
   ]);
   const bo = await page(league, "/players/2", Cy.cookie);
   expect(bo).toContain("<h1>Bo (removed)</h1>");
-  expect(tableRows(bo, "player-stats")[0]?.[1]).toBe("Bo (removed)");
+  expect(tableRows(bo, "player-stats")[0]?.[1]).toBe(removed);
   const eve = await page(league, "/players/5", Cy.cookie);
   expect(eve).toContain("<h1>Former player 5</h1>");
   expect(eve).not.toContain("Eve");

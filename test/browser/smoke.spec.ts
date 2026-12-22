@@ -414,3 +414,31 @@ test("an admin changes the league rules", async () => {
     }),
   ).toBeVisible();
 });
+
+// S11: starting a season is a plain form post, and the season picker a plain GET form. The
+// 8–6 confirmed earlier stays in Season 1 and All time; the new season starts empty.
+test("an admin starts a season, and the picker shows each period", async () => {
+  await page.goto("/admin");
+  await page.getByLabel("Season name").fill("Spring");
+  const post = nextRequest(page, "/admin/seasons");
+  await page.getByRole("button", { name: "Start season" }).click();
+  await expectPageOrigin(post);
+
+  await expect(page).toHaveURL("/admin");
+  await expect(page.getByText(/^Current season: Spring, since .+ UTC\.$/)).toBeVisible();
+  await page.getByRole("link", { name: "Audit log" }).click();
+  await expect(
+    page.getByRole("cell", { name: "started the season Spring", exact: true }),
+  ).toBeVisible();
+
+  await page.goto("/standings");
+  await expect(page.getByLabel("Season", { exact: true })).toHaveValue("2");
+  await expect(page.getByText("No confirmed games yet.")).toBeVisible();
+  await page.getByLabel("Season", { exact: true }).selectOption({ label: "All time" });
+  await page.getByRole("button", { name: "Show" }).click();
+  await expect(page).toHaveURL("/standings?season=all");
+  await expect(page.locator("#standings").getByRole("link", { name: "Ada" })).toHaveAttribute(
+    "href",
+    /^\/players\/\d+\?season=all$/,
+  );
+});

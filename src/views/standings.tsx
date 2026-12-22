@@ -1,6 +1,20 @@
 import type { Handler } from "hono";
 import { type AppEnv, signedIn } from "../http/context";
-import { PAIR_MIN_GAMES, type PairRow, type StandingsRow, standings } from "../stats/standings";
+import {
+  ALL_TIME,
+  listSeasons,
+  NO_SEASON,
+  type Period,
+  resolvePeriod,
+  type Season,
+} from "../seasons";
+import {
+  type NamedPlayer,
+  PAIR_MIN_GAMES,
+  type PairRow,
+  type StandingsRow,
+  standings,
+} from "../stats/standings";
 
 // A signed difference: +2, 0, −2 (a minus sign, as the scores use an en dash).
 export function difference(value: number): string {
@@ -13,11 +27,50 @@ function winPercent(won: number, played: number): string {
   return `${Math.round((100 * won) / played)}%`;
 }
 
-function Row({ row }: { row: StandingsRow }) {
+// A player's name, linked to their page in the period shown (S11): a season's id, so the
+// link keeps its season once a newer one starts, or "all".
+export function PlayerName({ player, period }: { player: NamedPlayer; period: string }) {
+  return <a href={`/players/${player.id}?season=${period}`}>{player.name}</a>;
+}
+
+// The season picker (§3.7 "Seasons"): every season, newest first, then All time, with the
+// period shown selected. A plain GET form, so it needs no script.
+export function SeasonPicker({
+  action,
+  seasons,
+  period,
+}: {
+  action: string;
+  seasons: readonly Season[];
+  period: Period;
+}) {
+  return (
+    <form method="get" action={action}>
+      <p>
+        <label for="season">Season</label>{" "}
+        <select name="season" id="season">
+          {seasons.map((season) => (
+            <option value={String(season.id)} selected={season.id === period.seasonId}>
+              {season.name}
+            </option>
+          ))}
+          <option value={ALL_TIME} selected={period.seasonId === null}>
+            All time
+          </option>
+        </select>{" "}
+        <button type="submit">Show</button>
+      </p>
+    </form>
+  );
+}
+
+function Row({ row, period }: { row: StandingsRow; period: string }) {
   return (
     <tr>
       <td>{row.rank}</td>
-      <th scope="row">{row.name}</th>
+      <th scope="row">
+        <PlayerName player={{ id: row.playerId, name: row.name }} period={period} />
+      </th>
       <td>{row.elo}</td>
       <td>{row.played}</td>
       <td>{row.won}</td>
@@ -32,8 +85,16 @@ function Row({ row }: { row: StandingsRow }) {
   );
 }
 
-// The standings table: every row given, or one player's on their page (S10).
-export function StandingsTable({ id, rows }: { id: string; rows: readonly StandingsRow[] }) {
+// The standings table: every row given, or one player's on their page (S10), in a period.
+export function StandingsTable({
+  id,
+  rows,
+  period,
+}: {
+  id: string;
+  rows: readonly StandingsRow[];
+  period: string;
+}) {
   return (
     <table id={id}>
       <thead>
@@ -70,7 +131,7 @@ export function StandingsTable({ id, rows }: { id: string; rows: readonly Standi
       </thead>
       <tbody>
         {rows.map((row) => (
-          <Row row={row} />
+          <Row row={row} period={period} />
         ))}
       </tbody>
     </table>
@@ -78,7 +139,7 @@ export function StandingsTable({ id, rows }: { id: string; rows: readonly Standi
 }
 
 // The pairs table (§3.7): teammates with PAIR_MIN_GAMES or more confirmed games together.
-function PairsTable({ pairs }: { pairs: readonly PairRow[] }) {
+function PairsTable({ pairs, period }: { pairs: readonly PairRow[]; period: string }) {
   if (pairs.length === 0) {
     return <p>{`No pair has played ${PAIR_MIN_GAMES} games together yet.`}</p>;
   }
@@ -105,7 +166,11 @@ function PairsTable({ pairs }: { pairs: readonly PairRow[] }) {
       <tbody>
         {pairs.map((pair) => (
           <tr>
-            <th scope="row">{pair.names.join(" & ")}</th>
+            <th scope="row">
+              <PlayerName player={pair.players[0]} period={period} />
+              {" & "}
+              <PlayerName player={pair.players[1]} period={period} />
+            </th>
             <td>{pair.played}</td>
             <td>{pair.won}</td>
             <td>{pair.lost}</td>
@@ -118,21 +183,26 @@ function PairsTable({ pairs }: { pairs: readonly PairRow[] }) {
   );
 }
 
-// All-time standings and the pairs table (SPEC.md §3.7, §3.8), for members: everyone with
-// a confirmed game, by Elo. Seasons arrive with S11.
+// The standings and the pairs table (SPEC.md §3.7, §3.8), for members: everyone with a
+// confirmed game in the period, by Elo. The current season unless ?season= picks another
+// or all time (S11); an unknown or malformed one is a 404, before any kept pass is read.
 export const standingsPage: Handler<AppEnv> = (c) => {
-  const { rows, pairs } = standings(c.var.league);
+  const { league } = c.var;
+  const period = resolvePeriod(league.sql, c.req.query("season"));
+  if (!period) return c.text(NO_SEASON, 404);
+  const { rows, pairs } = standings(league, period.key);
   return c.render(
     <>
       <h1>Standings</h1>
-      <p>All time. Only games all four players confirmed count.</p>
+      <SeasonPicker action="/standings" seasons={listSeasons(league.sql)} period={period} />
+      <p>Showing {period.label}. Only games all four players confirmed count.</p>
       {rows.length === 0 ? (
         <p>No confirmed games yet.</p>
       ) : (
         <>
-          <StandingsTable id="standings" rows={rows} />
+          <StandingsTable id="standings" rows={rows} period={period.key} />
           <h2>Pairs</h2>
-          <PairsTable pairs={pairs} />
+          <PairsTable pairs={pairs} period={period.key} />
         </>
       )}
     </>,

@@ -2,9 +2,10 @@ import type { Handler } from "hono";
 import { type AppEnv, signedIn } from "../http/context";
 import { parseId } from "../http/form";
 import { listPlayers } from "../players";
+import { listSeasons, NO_SEASON, resolvePeriod } from "../seasons";
 import { type HistoryRow, playerPage } from "../stats/player";
 import { GameList } from "./games";
-import { difference, StandingsTable } from "./standings";
+import { difference, PlayerName, SeasonPicker, StandingsTable } from "./standings";
 import { formatTime } from "./time";
 
 export const NO_PLAYER = "There is no such player.";
@@ -55,17 +56,20 @@ function HistoryTable({ history }: { history: readonly HistoryRow[] }) {
   );
 }
 
-// A table of other players, one per row: the name, then the given counts.
-function PeopleTable<Row extends { name: string }>({
+// A table of other players, one per row: the name, linked to their page in the period
+// shown, then the given counts.
+function PeopleTable<Row extends { playerId: number; name: string }>({
   id,
   heading,
   columns,
   rows,
+  period,
 }: {
   id: string;
   heading: string;
   columns: readonly { key: keyof Row & string; label: string; title: string }[];
   rows: readonly Row[];
+  period: string;
 }) {
   return (
     <table id={id}>
@@ -82,7 +86,9 @@ function PeopleTable<Row extends { name: string }>({
       <tbody>
         {rows.map((row) => (
           <tr>
-            <th scope="row">{row.name}</th>
+            <th scope="row">
+              <PlayerName player={{ id: row.playerId, name: row.name }} period={period} />
+            </th>
             {columns.map(({ key }) => (
               <td>{String(row[key])}</td>
             ))}
@@ -94,19 +100,25 @@ function PeopleTable<Row extends { name: string }>({
 }
 
 // A player's page (SPEC.md §3.7 "Player page", §3.8), for members: any player, removed
-// ones too, named as history shows them.
+// ones too, named as history shows them, in the current season unless ?season= picks
+// another or all time (S11). An unknown or malformed season is a 404, before any kept pass
+// is read.
 export const playerPageHandler: Handler<AppEnv> = (c) => {
+  const { league } = c.var;
+  const period = resolvePeriod(league.sql, c.req.query("season"));
+  if (!period) return c.text(NO_SEASON, 404);
   const id = parseId(c.req.param("id"));
-  const page = id === null ? null : playerPage(c.var.league, id);
-  if (!page) return c.text(NO_PLAYER, 404);
+  const page = id === null ? null : playerPage(league, id, period.key);
+  if (id === null || !page) return c.text(NO_PLAYER, 404);
   return c.render(
     <>
       <h1>{page.name}</h1>
+      <SeasonPicker action={`/players/${id}`} seasons={listSeasons(league.sql)} period={period} />
       {page.row === null ? (
         <p>No confirmed games yet.</p>
       ) : (
         <>
-          <StandingsTable id="player-stats" rows={[page.row]} />
+          <StandingsTable id="player-stats" rows={[page.row]} period={period.key} />
           <h2>Elo history</h2>
           <HistoryTable history={page.history} />
           <h2>Partners</h2>
@@ -119,6 +131,7 @@ export const playerPageHandler: Handler<AppEnv> = (c) => {
               { key: "lost", label: "L", title: "Lost" },
             ]}
             rows={page.partners}
+            period={period.key}
           />
           <h2>Opponents</h2>
           <PeopleTable
@@ -129,6 +142,7 @@ export const playerPageHandler: Handler<AppEnv> = (c) => {
               { key: "lost", label: "L", title: "Lost against them" },
             ]}
             rows={page.opponents}
+            period={period.key}
           />
         </>
       )}

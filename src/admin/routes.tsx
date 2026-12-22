@@ -1,5 +1,5 @@
-// The admin pages (SPEC.md §3.8): players and invites, league rules, and the audit log.
-// Seasons and export arrive with their slices. Every action is a plain form post.
+// The admin pages (SPEC.md §3.8): players and invites, league rules, seasons, and the audit
+// log. Export arrives with its slice. Every action is a plain form post.
 import type { Context, Handler } from "hono";
 import { createInvite, createReenrollInvite, listOpenInvites, revokeInvite } from "../auth/invites";
 import { currentRules } from "../games/service";
@@ -7,6 +7,7 @@ import { validateRules } from "../games/validate";
 import { type AppEnv, signedIn } from "../http/context";
 import { formFields, parseId, wholeNumber } from "../http/form";
 import { listPlayers, listRemovedPlayers } from "../players";
+import { listSeasons } from "../seasons";
 import {
   AdminPage,
   AnonymizePlayerPage,
@@ -15,6 +16,7 @@ import {
   RemovePlayerPage,
   type RulesForm,
   type RulesFormValues,
+  type SeasonForm,
 } from "../views/admin";
 import { NO_PLAYER, type Refusal } from "./access";
 import { listAudit } from "./audit";
@@ -27,6 +29,7 @@ import {
   removePlayer,
 } from "./players";
 import { changeRules } from "./rules";
+import { startSeason } from "./seasons";
 
 // A refusal from the service's own admin check reads like the route guard's.
 function adminsOnly(c: Context<AppEnv>, refusal: Refusal) {
@@ -40,6 +43,7 @@ function renderAdmin(
     error?: string;
     displayName?: string;
     rulesForm?: RulesForm;
+    seasonForm?: SeasonForm;
   },
 ) {
   const player = signedIn(c);
@@ -53,6 +57,8 @@ function renderAdmin(
       invites={listed.invites}
       rules={currentRules(c.var.league.sql).rules}
       rulesForm={refusal?.rulesForm}
+      seasons={listSeasons(c.var.league.sql)}
+      seasonForm={refusal?.seasonForm}
       error={refusal?.error}
       displayName={refusal?.displayName}
     />,
@@ -198,6 +204,18 @@ export const adminChangeRules: Handler<AppEnv> = async (c) => {
     if (result.status === 403) return adminsOnly(c, result);
     const errors = [{ field: "rules", message: result.error }];
     return renderAdmin(c, result.status, { rulesForm: { values, errors } });
+  }
+  return c.redirect("/admin", 303);
+};
+
+// Starts a season (§3.7). A refused name comes back in the form, as typed.
+export const adminStartSeason: Handler<AppEnv> = async (c) => {
+  const { name } = await formFields(c);
+  const typed = typeof name === "string" ? name : "";
+  const result = startSeason(c.var.league, signedIn(c), name);
+  if (!result.ok) {
+    if (result.status === 403) return adminsOnly(c, result);
+    return renderAdmin(c, result.status, { seasonForm: { name: typed, error: result.error } });
   }
   return c.redirect("/admin", 303);
 };

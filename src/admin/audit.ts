@@ -14,9 +14,14 @@ export type AuditAction =
   | "player.anonymize"
   | "player.reenrolled"
   | "admin.recover"
-  | "rules.change";
+  | "rules.change"
+  | "season.start";
 
-export type AuditTarget = `player:${number}` | `invite:${number}` | `rules:${number}`;
+export type AuditTarget =
+  | `player:${number}`
+  | `invite:${number}`
+  | `rules:${number}`
+  | `season:${number}`;
 
 export interface AuditRecord {
   at: number;
@@ -72,8 +77,8 @@ interface InviteName {
   name: string;
 }
 
-const TARGET = /^(player|invite|rules):([1-9][0-9]*)$/;
-type TargetTable = "player" | "invite" | "rules";
+const TARGET = /^(player|invite|rules|season):([1-9][0-9]*)$/;
+type TargetTable = "player" | "invite" | "rules" | "season";
 
 function parseTarget(target: string): { table: TargetTable; id: number } | null {
   const match = TARGET.exec(target);
@@ -151,6 +156,17 @@ export function listAudit(
       }),
   );
 
+  // A season start reads as the season's name (S11).
+  const seasons = new Map<number, string>(
+    sql
+      .exec<{ id: number; name: string }>(
+        "SELECT id, name FROM seasons WHERE id IN (SELECT value FROM json_each(?))",
+        JSON.stringify(targetIds(shown, "season")),
+      )
+      .toArray()
+      .map((row) => [row.id, row.name]),
+  );
+
   const playerName = (id: number) => players.get(id) ?? `player ${id}`;
   const entries = shown.map((row): AuditEntry => {
     const target = parseTarget(row.target);
@@ -159,6 +175,7 @@ export function listAudit(
     if (target?.table === "player") name = playerName(target.id);
     else if (target?.table === "invite") name = invite?.name ?? row.target;
     else if (target?.table === "rules") name = rules.get(target.id) ?? row.target;
+    else if (target?.table === "season") name = seasons.get(target.id) ?? row.target;
     return {
       id: row.id,
       at: row.at,
@@ -199,6 +216,8 @@ function describe(
       return `recovered admin access for ${name}`;
     case "rules.change":
       return `changed the rules to ${name}`;
+    case "season.start":
+      return `started the season ${name}`;
     default:
       return `${action} ${name}`;
   }

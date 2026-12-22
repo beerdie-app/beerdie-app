@@ -13,7 +13,8 @@ export const DISPLAY_NAME_ERROR =
 //   variation selectors. All but the emoji ones, U+FE0E and U+FE0F, so that a name can be
 //   an emoji such as a red heart; displayNameKey drops those two.
 // - The blank braille pattern, U+2800.
-const HIDDEN = /[\p{C}\u{2800}]|(?!\u{FE0E}|\u{FE0F})\p{Default_Ignorable_Code_Point}/u;
+// Season names (S11) refuse the same characters, for the same reason.
+export const HIDDEN = /[\p{C}\u{2800}]|(?!\u{FE0E}|\u{FE0F})\p{Default_Ignorable_Code_Point}/u;
 const EMOJI_VARIATION_SELECTORS = /[\u{FE0E}\u{FE0F}]/gu;
 
 // A name as entered, normalized, or null if it isn't allowed: trimmed, NFC, runs of inner
