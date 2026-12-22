@@ -680,22 +680,36 @@ Dockerfile, docker/config.capnp, docker-compose.yml
 docker/compose.scratch.yml     # throwaway test instances: own image name, no restart
 src/index.ts                   # Worker entry: assets + forward to DO
 src/league.ts                  # League DO: migrations, clock, Hono app
-src/db/migrations.ts, src/db/migrate.ts
-src/http/routes.ts             # route table with access levels
-src/http/middleware.ts         # host pinning, Origin check, session, headers, request log
-src/auth/{cbor,webauthn,session,setup,invites}.ts
+src/config.ts                  # SETUP_TOKEN, PUBLIC_ORIGIN and RUNTIME, read once
+src/db/{migrations,migrate,meta}.ts
+src/http/routes.ts             # route table with access levels; its guard checks the session
+src/http/middleware.ts         # host pinning, Origin check, config error, body limit, headers, logs
+src/http/{context,form}.ts
+src/assets.ts                  # serves src/generated/assets.ts
+src/auth/{cbor,webauthn,session,setup,signin,invites,rate-limit}.ts, src/auth/routes.tsx
+src/players.ts                 # display names
+src/seasons.ts                 # the current season, the picker's periods, season names
 src/games/{validate,service}.ts, src/games/routes.tsx
-src/stats/{elo,standings,player}.ts
-src/admin/*.tsx, src/views/*.tsx
-src/export/{export,import}.ts
+src/stats/{elo,standings,player}.ts   # standings.ts keeps the pass (stats_cache, history_cache)
+src/admin/{access,audit,players,rules,seasons}.ts, src/admin/routes.tsx
+src/views/*.tsx, src/views/time.ts
+src/export/{export,import}.ts  # S14, S15
 src/generated/assets.ts        # build output, gitignored
-public/{app.js,sw.js,manifest.webmanifest,styles.css,offline.html,icons/}
-scripts/{build-assets.mjs,e2e.mjs,verify.sh,browser-test.sh}
+public/app.js                  # the passkey ceremonies (no inline script)
+public/{sw.js,manifest.webmanifest,offline.html,icons/}   # S13
+public/styles.css              # planned; no slice names it yet
+scripts/{build-assets.mjs,e2e.mjs,browser-test.sh}
+scripts/verify.sh              # S16
 test/helpers/soft-authenticator.ts   # WebCrypto authenticator: makes "none" attestations and assertions
+test/helpers/{league,games,headers,schema}.ts
 test/**/*.test.ts
 test/browser/{smoke,recovery}.spec.ts, device.ts, playwright.config.ts, tsconfig.json   # Chromium smoke test (Node); recovery.spec.ts added in S5
-docs/self-hosting.md, docs/ci/release.yml, README.md
+docs/self-hosting.md, docs/ci/release.yml   # S16
+README.md                      # a title for now; S16 adds the Deploy button
 ```
+
+A file marked with a slice doesn't exist yet (map brought up to date after S11,
+2026-12-22).
 
 **Dependencies.**
 
@@ -1898,7 +1912,9 @@ It does not build S1.
 - [ ] **S16: Distribution and end-to-end verification** — `npm run verify` passes. This
   slice includes:
   - the README Deploy button;
-  - `.dev.vars.example`;
+  - `.dev.vars.example` (added early, 2026-12-22, so the secret rules could point at
+    it; it names `SETUP_TOKEN` alone, as §3.10 needs). S16 checks the Deploy button
+    prompts for it;
   - `docs/self-hosting.md` (update steps, HTTPS recipes for Cloudflare Tunnel, Caddy
     and Tailscale Serve, the PWA checklist). Each recipe forwards the original `Host`
     header and says how (§3.10);
