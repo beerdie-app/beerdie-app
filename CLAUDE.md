@@ -15,7 +15,7 @@ four players must confirm the game.
 | Task | Command |
 | --- | --- |
 | Install | `npm ci` |
-| Dev server | `npm run dev` (wrangler dev, http://localhost:8787) |
+| Dev server | `npm run dev` (wrangler dev, http://localhost:8787; secrets from `.dev.vars`, names in `.dev.vars.example`) |
 | Test (all) | `npm test` |
 | Test (single file) | `npm run test -- test/health.test.ts` |
 | Lint | `npm run lint` (Biome lint + format check; `npm run format` fixes) |
@@ -99,10 +99,10 @@ reviews of S9, S10 and S11 each found a breach of one that cost a rework.
 
 <!-- Reminders only. Enforcement lives in .claude/settings.json and .claude/hooks/. -->
 
-- Never read, print, or copy the contents of `.env*`, `secrets/**`, or any
-  private key. There is no `.env.example`. The variable names are `SETUP_TOKEN` and
-  `PUBLIC_ORIGIN` (`src/config.ts`, `docker-compose.yml`). `RUNTIME` is set in
-  `wrangler.jsonc` and `docker/config.capnp`.
+- Never read, print, or copy the contents of `.env*`, `.dev.vars`, `secrets/**`, or any
+  private key. Read `.dev.vars.example` for variable *names* only. Docker also takes
+  `PUBLIC_ORIGIN` (`docker-compose.yml`), and `RUNTIME` is set in `wrangler.jsonc` and
+  `docker/config.capnp`.
 - Do not add a dependency without asking first. Justify it and check its transitive
   footprint.
 - Do not edit `.github/workflows/**` or `.claude/**` without an explicit request.
