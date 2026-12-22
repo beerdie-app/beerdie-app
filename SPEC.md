@@ -572,8 +572,9 @@ and the form re-renders with the errors next to the fields.
   game_players, confirmations, audit_log }`.
   - Players are exported without `webauthn_user_id`.
   - Passkeys, sessions, invites, challenges, rate limits, `meta`, `setup_tokens` (added
-    in S5, 2026-12-19), `stats_cache` (added in S9, 2026-12-21: derived from the games)
-    and `schema_migrations` are never exported.
+    in S5, 2026-12-19), `stats_cache` (added in S9, 2026-12-21: derived from the games),
+    `history_cache` (added after S10, 2026-12-22: derived the same way) and
+    `schema_migrations` are never exported.
 - **Import.** Allowed only during `/setup` on an instance with no players, after the
   `SETUP_TOKEN` check.
   - The upload must be ≤ 5 MB with `format` and `version` exactly as expected (a newer
@@ -585,6 +586,10 @@ and the form re-renders with the errors next to the fields.
       game has `confirmed_at` exactly when it is confirmed or voided. A voided game has
       who voided it, when, and a reason. A disputed game has who disputed it. Reasons
       are at most 200 characters. Each confirmation is by one of the game's players.
+    - Added after S10 (2026-12-22): every timestamp is a whole number of ms from 0 to
+      the import time, except a game's `expires_at`, which is its `updated_at` + 7 days
+      as the app writes it. A JS `Date` holds no time past 8.64e15 ms, and a page that
+      formats one gets a 500 (S15's note).
   - Everything is inserted in one transaction, keeping the original ids.
   - The importer then picks which imported active player they are. That player is made
     admin and registers a passkey. Every other player has no passkey until an admin
@@ -1036,8 +1041,8 @@ real container instead.
 **Export and import**
 
 - The export contains every listed table, and no passkey, session, invite, challenge,
-  `meta`, `setup_tokens`, `stats_cache` (added in S9, 2026-12-21) or `schema_migrations`
-  fields, and no `webauthn_user_id`.
+  `meta`, `setup_tokens`, `stats_cache` (added in S9, 2026-12-21), `history_cache`
+  (added after S10, 2026-12-22) or `schema_migrations` fields, and no `webauthn_user_id`.
 - An export → fresh import → export round trip is equal apart from `exported_at`.
 - Imported standings are identical.
 - Import is rejected when:
@@ -1055,7 +1060,9 @@ real container instead.
   - added after S8 (2026-12-20): a confirmed game lacks a player's confirmation at its
     revision, or a pending game has every player's;
   - added after S8 (2026-12-20): a dispute or void reason holds a bidi control, or
-    isn't as `parseReason` would store it.
+    isn't as `parseReason` would store it;
+  - added after S10 (2026-12-22): a timestamp is past the import time, such as a game's
+    `played_at`.
 - A rejected import leaves the database empty (transaction rollback).
 
 **Browser (Chromium smoke test, `npm run test:browser`)**
@@ -1517,6 +1524,13 @@ It does not build S1.
         holds one season's games, and "All time" has to be chosen.
       - Leave it unpaginated. If it is ever needed, page it as the audit log does, 50 a
         page.
+    - Have the `AFTER INSERT ON seasons` trigger (S9's note above) clear `history_cache`
+      as well as `stats_cache`, as migration 10's triggers on games clear both.
+      - It isn't needed for correctness: a new season changes no player's history, and
+        `keptStats` reads `stats_cache` first, so the pass that refills it rewrites both.
+      - It is for consistency, so no trigger leaves one cache cleared and the other
+        standing. It costs no extra rows: the next pass's `keep()` would delete those
+        history rows anyway.
   - Depends on: S10
   - Tests: "new season resets elo to 1000", "game submitted in season 1 and confirmed
     in season 2 counts in season 1", "all time spans seasons", "members cannot start
@@ -1566,9 +1580,10 @@ It does not build S1.
   material.
   - Depends on: S11, S12
   - Tests: "export includes every listed table", "export contains no passkey,
-    session, invite, challenge, meta, setup_tokens, stats_cache, schema_migrations or
-    user-handle fields" (`setup_tokens` added in S5, 2026-12-19; `stats_cache` in S9,
-    2026-12-21), "members cannot export"
+    session, invite, challenge, meta, setup_tokens, stats_cache, history_cache,
+    schema_migrations or user-handle fields" (`setup_tokens` added in S5, 2026-12-19;
+    `stats_cache` in S9, 2026-12-21; `history_cache` after S10, 2026-12-22), "members
+    cannot export"
   - Note from S9 (2026-12-21): `stats_cache` (migration 9) is the standings' last pass,
     derived from the games, so it is never exported (§3.9). It would be useless anyway:
     the import's first confirmed game clears it, and the first view after the import
@@ -1622,7 +1637,8 @@ It does not build S1.
     since SQLite passes a CHECK that evaluates to NULL. If that row became the current
     rules, `/admin` and the game form would 500 with no fix in the app.
     - SQLite can't change a CHECK without rebuilding the table, so add a migration
-      (version 10; S9 took 9, changed 2026-12-21) with three triggers on `rules`:
+      (the next free version: S9 took 9 and S10 took 10, and S11 and S14 may add their
+      own first; changed after S10, 2026-12-22) with three triggers on `rules`:
       - `BEFORE INSERT` refusing `sink_rule = 'points' AND sink_points IS NULL`;
       - `BEFORE UPDATE` and `BEFORE DELETE` refusing any change, so rows are immutable
         at the database level, not only because no code changes them.
@@ -1681,11 +1697,22 @@ It does not build S1.
         imprecisely, and S9's standings accept any whole id they are given.
     - Validation should refuse a file that would break them, with a message. As with
       migration 8's CHECKs (S6's note), a trigger would roll it back as a 500.
-    - Don't import or write `stats_cache`. Inserting confirmed games clears it, and on a
-      fresh instance clearing an empty table writes nothing, so the import pays no rows
-      written for it. The guards cost a few rows read per `game_players` row.
+    - Don't import or write `stats_cache`, or S10's `history_cache` (added after S10,
+      2026-12-22). Inserting confirmed games clears both, and on a fresh instance
+      clearing an empty table writes nothing, so the import pays no rows written for
+      them. The guards cost a few rows read per `game_players` row.
     - "Imported standings are identical" can compute standings inside the import's
       transaction: the kept row rolls back with a failed import.
+  - Note from S10 (2026-12-22): the import is the only writer of a timestamp the app
+    didn't take from its own clock, so it checks their range (§3.9).
+    - `formatTime` (`src/views/time.ts`) throws a `RangeError` above 8.64e15 ms, the
+      largest time a JS `Date` holds. A game with a `played_at` past that would make
+      every page that shows it a 500: the game page, the home page lists, and each of
+      its players' pages, whose Elo history shows when every game was played.
+    - So refuse every timestamp outside 0 to the import time, with a message. The
+      exception is `expires_at`, which must be `updated_at` + 7 days, as the app writes
+      it.
+    - Test: one rejection case for a `played_at` past the import time.
   - Depends on: S14, S5
   - Tests: "export → import → export round-trips", "imported standings are
     identical", each import rejection case in §5, "a rejected import leaves the
