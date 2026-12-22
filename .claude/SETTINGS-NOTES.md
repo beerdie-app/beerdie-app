@@ -132,21 +132,37 @@ the managed file has them. Add these to its `deny` list:
 "Edit(//**/.mcp.json)"
 ```
 
-## Reads and writes stay inside the repo
+## Writes stay inside the repo; reads don't
 
-`permissions.blockReadsOutsideWorkingDirectories` and
-`blockWritesOutsideWorkingDirectories` make Claude's file tools refuse paths outside the
-working directories in every permission mode, auto included. The read fence also covers
-Bash commands Claude Code recognizes as reads; the write fence does not cover shell
-commands at all. With the Bash sandbox off, they are the closest thing to a filesystem
-boundary that travels with the repo. Notes:
+`permissions.blockWritesOutsideWorkingDirectories` makes Claude's file tools refuse to
+write outside the working directories in every permission mode, auto included. It doesn't
+cover shell commands. With the Bash sandbox off, it is the closest thing to a filesystem
+boundary that travels with the repo.
 
-- `/tmp` is outside too. If a workflow genuinely reads or writes somewhere else, add it
-  with `/add-dir` for one session, or `additionalDirectories` in
-  `.claude/settings.local.json`.
-- A developer's `.claude/settings.local.json` can turn either one off. To make them hold,
-  set both under `permissions` in the managed file; the script says when they are
-  missing there.
+`blockReadsOutsideWorkingDirectories` is `false`. The managed file turned the read fence
+off on 2026-12-22, and this file mirrors it, so cloud sessions and CI get the same
+policy. When it was on, Claude's file tools and the Bash commands Claude Code recognizes as
+reads refused every path outside the working directories, including the session
+scratchpad under `/tmp` and `~/.claude`. Notes:
+
+- Outside the repo, reads are now limited only by the deny rules. These name a few
+  paths: `~/.ssh`, `~/.aws`, `~/.config/gh`, `~/.agent-env` and
+  `~/.claude/.credentials.json`.
+- The relative patterns (`.env*`, `secrets/**`, `*.pem`, `*.key`, `*.p12`, `id_rsa`,
+  `id_ed25519`) match under the current directory, not elsewhere on the machine. So a
+  `.env` in another checkout is readable. So are `~/.npmrc`, `~/.netrc`,
+  `~/.git-credentials`, `~/.docker/config.json` and `~/.gnupg`, if they exist.
+  `guard-bash.sh` blocks shell commands that name some of these; Claude's Read tool gets
+  past it. To protect another file, add a home-anchored or absolute (`//`) `Read` deny
+  rule to the managed file and to this one, in the same commit.
+- `/tmp` is outside the working directories, so writes there are still refused. If a
+  workflow genuinely writes somewhere else, add it with `/add-dir` for one session, or
+  `additionalDirectories` in `.claude/settings.local.json`.
+- A lower level can make a fence stricter, never looser. A developer can turn the read
+  fence back on for one machine with `"blockReadsOutsideWorkingDirectories": true` in
+  `.claude/settings.local.json`. To turn it back on everywhere, set it to `true` in the
+  managed file and here, in the same commit. The write fence holds because the managed
+  file sets it; the script says when either is missing there.
 - The write fence needs Claude Code 2.1.314 or later.
 
 ## What this file genuinely controls
