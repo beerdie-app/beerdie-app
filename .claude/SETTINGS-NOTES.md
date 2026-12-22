@@ -156,16 +156,14 @@ says how). Notes:
   `~/.git-credentials`, `~/.docker/config.json` and `~/.gnupg`, if they exist.
   `guard-bash.sh` blocks shell commands that name some of these; Claude's Read tool gets
   past it. To protect another file, add a home-anchored or absolute (`//`) `Read` deny
-  rule to the managed file and to this one, in the same commit.
+  rule to `settings.json`.
 - `/tmp` is outside the working directories, so writes there are still refused. If a
   workflow genuinely writes somewhere else, add it with `/add-dir` for one session, or
   `additionalDirectories` in `.claude/settings.local.json`.
-- A lower level can make a fence stricter, never looser. On a personal device with
-  sensitive data, turn the read fence back on with
-  `"blockReadsOutsideWorkingDirectories": true` in `.claude/settings.local.json`. To turn
-  it back on for everyone, set it to `true` here and in the managed file, in the same
-  commit. A developer's own settings can switch a fence off unless the managed file sets
-  it; the script says when either is missing there.
+- On a personal device with sensitive data, turn the read fence back on for that device
+  with `"blockReadsOutsideWorkingDirectories": true` in `.claude/settings.local.json`,
+  which takes precedence over `settings.json`. To turn it back on for everyone, set it to
+  `true` in `settings.json`.
 - The write fence needs Claude Code 2.1.314 or later.
 
 ## What this file genuinely controls
