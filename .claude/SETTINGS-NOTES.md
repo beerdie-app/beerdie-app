@@ -1,32 +1,34 @@
-# What this project's settings.json can and cannot do
+# What this repo's Claude Code settings do
 
-This repo runs on a fleet with `/etc/claude-code/managed-settings.json` in place. Managed
-settings sit above every other level, and a lower level can only make a managed value
-*stricter*, never looser. Check the live picture with `/status` (which managed source was
-selected) and `claude doctor` (what got dropped).
+The settings are `.claude/settings.json`, committed and in force for everyone who opens
+the repo; `.claude/settings.local.json`, one machine's additions, which is gitignored and
+starts from `.claude/settings.local.json.example`; and the hook scripts in
+`.claude/hooks/`. Claude can't edit any of them (see *Claude cannot change its own
+controls*).
 
-## The permission lists here mirror the managed file
+Managed settings, where a machine has them, may overrule settings defined in the repo.
+`/status` shows which settings sources are in effect.
 
-They are byte-for-byte the same rules. On a managed machine they are **ignored** -
-`allowManagedPermissionRulesOnly: true` makes Claude Code disregard permission rules from
-user, project, and local files and from `--allowedTools`. Only the managed rules apply.
+## Permission rules
 
-They are kept here anyway for two reasons:
-
-1. **Cloud sessions and CI do not read a device's managed file.** An Anthropic-hosted
-   session or a CI container falls back to this file as its only permission policy. Without
-   these rules, those contexts would run with no policy at all.
-2. **One place to read.** A developer opening this repo sees the same policy that is in
-   force, rather than having to go find the managed file.
-
-The cost of the mirror is that it can drift. When the managed file changes, update this
-file in the same commit, or the fallback policy silently diverges from the real one.
-
-The allow list leaves out `rg`, `fd` and `tree` on purpose: `fd -x` and `rg --pre` run a
-program and `tree -o` writes a file, and a narrow allow rule approves a call without the
-auto mode classifier seeing it. `git diff` and `git log` stay, and `guard-bash.sh` blocks
-their `--output`, which writes to any file. Claude searches with its own Grep and Glob
-tools anyway.
+- **Deny** covers reads of credentials (`~/.ssh`, `~/.aws`, `~/.config/gh`,
+  `~/.agent-env`, Claude's credentials file) and of secret files in the repo (`.env*`,
+  `.dev.vars`, `secrets/**`, keys); edits to the repo's own controls, `~/.claude`,
+  `/etc`, shell startup files, `~/.gitconfig` and folders on PATH; and `sudo`, `su` and
+  `chmod 777`. Deny rules apply in every permission mode.
+- **Ask** covers what leaves the machine or can't be undone (`git push`, `npm publish`,
+  `gh pr merge`, `gh release`, `gh repo delete`), `docker`, `curl` and `wget`,
+  `git config` and `git -c`, `claude`, global npm installs, and edits to Claude's own
+  instructions (next section). The local example shows how to allow one of these, such
+  as `docker compose up`, on a single machine.
+- **Allow** covers `git status`, `diff`, `log`, `add` and `commit`, and the npm test, lint
+  and typecheck scripts. It leaves out `rg`, `fd` and `tree` on purpose: `fd -x` and
+  `rg --pre` run a program and `tree -o` writes a file, and a narrow allow rule approves a
+  call without the auto mode classifier seeing it. `git diff` and `git log` stay, and
+  `guard-bash.sh` blocks their `--output`, which writes to any file. Claude searches with
+  its own Grep and Glob tools anyway.
+- `disableBypassPermissionsMode: "disable"` turns off bypass permissions mode, so no
+  session can skip these rules.
 
 ## Claude asks before it changes its own instructions
 
@@ -44,7 +46,7 @@ This file does not set `permissions.defaultMode`, so interactive terminal and VS
 sessions start in auto mode (Claude Code 2.1.283+): a classifier model reviews each action
 instead of prompting you for routine ones. How that sits with the rest of this policy:
 
-- **Deny rules apply in every mode.** The mirrored deny list, and the managed one, hold.
+- **Deny rules apply in every mode.**
 - **Ask rules that match command text still prompt.** `Bash(git push *)` is one, so the
   push in `/ship` is still yours to approve.
 - **Broad allow rules are dropped** while in auto mode (`Bash(*)` and similar); narrow
@@ -56,38 +58,70 @@ instead of prompting you for routine ones. How that sits with the rest of this p
 - **It is a judgment, and it can be wrong.** It replaces the routine prompts, not the
   hooks or deny rules, which stay the controls you rely on.
 - **Writes to `.claude/` and `.git/` go to the classifier** instead of prompting you, so
-  the scaffold relies on deny rules and hooks for its own files (see *Claude cannot
-  change the scaffold's own controls*).
+  the repo relies on deny rules and hooks for its own controls (see *Claude cannot change
+  its own controls*).
 - **Tune it in `~/.claude/settings.json`.** The classifier ignores `autoMode` in project
   settings. Keep `"$defaults"` in every list you set, or your entries replace the
   built-in rules instead of adding to them.
 - **`claude -p` starts in Manual** (2.1.302+). Pass `--permission-mode auto` for a
   non-interactive run that should use the classifier.
 - **To keep sessions in Manual:** `"defaultMode": "default"` in your own
-  `~/.claude/settings.json`, or `"disableAutoMode": "disable"` under `permissions` in the
-  managed file for the whole fleet.
+  `~/.claude/settings.json`.
 
-## The sandbox is off, deliberately
+## Sessions are assumed to run in an isolated environment
 
-Managed settings no longer configure the sandbox, which means a project or user file
-*could* turn it on. This file sets `sandbox.enabled: false` explicitly rather than
-omitting the key, so a developer's own `~/.claude/settings.json` cannot re-enable it here.
+The sandbox is off, and reads outside the repo are allowed (next section), on the
+assumption that Claude Code sessions run in an isolated cloud session or local VM with
+nothing sensitive on it. That environment is the isolation boundary. If sessions run on a
+personal device with sensitive data, that assumption doesn't hold: keep the read fence on
+there.
 
-The VM is the isolation boundary. Consequences worth knowing:
+This file sets `sandbox.enabled: false` explicitly rather than omitting the key, so a
+developer's own `~/.claude/settings.json` cannot turn the sandbox on here. Consequences
+worth knowing:
 
-- `sandbox.credentials` deny and mask rules do not apply. Nothing unsets credential
-  environment variables before a Bash command runs.
+- `sandbox.credentials` deny and mask rules don't apply, and this file doesn't set
+  `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB`, so Bash commands and hooks see every credential
+  variable in Claude Code's environment, `GH_TOKEN` included. Keep the tokens a session
+  holds narrow.
 - There is no network egress allowlist on Bash. Outbound requests are governed only by
-  the `Bash(curl *)` / `Bash(wget *)` ask rules and by whatever the VM's network permits.
+  the `Bash(curl *)` / `Bash(wget *)` ask rules and by whatever the environment's network
+  permits.
 - The permission deny rules still cover Claude's Read tool and the Bash commands it
   recognizes as file reads, but not an arbitrary script that opens a file itself.
-- `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` still applies, regardless of sandboxing. Set in the
-  managed `env` block, it strips credential-looking variables from Bash commands and hooks,
-  and on Linux runs Bash in its own PID namespace. It leaves `GH_TOKEN` and
-  `GITHUB_TOKEN` in place, so keep the GitHub token narrow. The script says when the
-  managed file doesn't set it.
 
-## Claude cannot change the scaffold's own controls
+## Writes stay inside the repo; reads don't
+
+`permissions.blockWritesOutsideWorkingDirectories` makes Claude's file tools refuse to
+write outside the working directories in every permission mode, auto included. It doesn't
+cover shell commands. With the Bash sandbox off, it is the closest thing to a filesystem
+boundary that travels with the repo.
+
+`blockReadsOutsideWorkingDirectories` is `false`. With it on, Claude's file tools and the
+Bash commands Claude Code recognizes as reads refused every path outside the working
+directories, such as the session scratchpad under `/tmp` and `~/.claude`, and that slowed
+development down. Notes:
+
+- Outside the repo, reads are limited only by the deny rules. These name a few
+  paths: `~/.ssh`, `~/.aws`, `~/.config/gh`, `~/.agent-env` and
+  `~/.claude/.credentials.json`.
+- The relative patterns (`.env*`, `.dev.vars`, `secrets/**`, `*.pem`, `*.key`, `*.p12`,
+  `id_rsa`, `id_ed25519`) match under the current directory, not elsewhere on the
+  machine. So a `.env` in another checkout is readable. So are `~/.npmrc`, `~/.netrc`,
+  `~/.git-credentials`, `~/.docker/config.json` and `~/.gnupg`, if they exist.
+  `guard-bash.sh` blocks shell commands that name some of these; Claude's Read tool gets
+  past it. To protect another file, add a home-anchored or absolute (`//`) `Read` deny
+  rule to `settings.json`.
+- `/tmp` is outside the working directories, so writes there are still refused. If a
+  workflow genuinely writes somewhere else, add it with `/add-dir` for one session, or
+  `additionalDirectories` in `.claude/settings.local.json`.
+- On a personal device with sensitive data, turn the read fence back on for that device
+  with `"blockReadsOutsideWorkingDirectories": true` in `.claude/settings.local.json`,
+  which takes precedence over `settings.json`. To turn it back on for everyone, set it to
+  `true` in `settings.json`.
+- The write fence needs Claude Code 2.1.314 or later.
+
+## Claude cannot change its own controls
 
 The hooks, settings, `stop-checks`, CODEOWNERS, workflows and package manager settings
 are what keep a session in bounds, so Claude must not be able to change them. A
@@ -109,95 +143,43 @@ program each time. Three layers stop it:
 Auto mode matters here. Claude Code protects `.claude/` and `.git/` itself, but in auto
 mode a write there is decided by the classifier instead of prompting you, and files like
 CODEOWNERS or `.gitleaksignore` aren't protected paths at all. The deny rules are what
-hold in every mode, and like every permission rule here they apply on the fleet only once
-the managed file has them. Add these to its `deny` list:
+hold in every mode.
 
-```json
-"Edit(//**/.git/hooks/**)",
-"Edit(//**/.git/config)",
-"Edit(//**/.claude/settings.json)",
-"Edit(//**/.claude/settings.local.json)",
-"Edit(//**/.claude/hooks/**)",
-"Edit(//**/.claude/stop-checks)",
-"Edit(//**/.claude/scaffold-manifest)",
-"Edit(//**/.github/workflows/**)",
-"Edit(//**/CODEOWNERS)",
-"Edit(//**/.gitleaksignore)",
-"Edit(//**/.gitleaks.toml)",
-"Edit(//**/.npmrc)",
-"Edit(//**/.yarnrc.yml)",
-"Edit(//**/bunfig.toml)",
-"Edit(//**/uv.toml)",
-"Edit(//**/pip.conf)",
-"Edit(//**/.mcp.json)"
-```
+## Hooks
 
-## Writes stay inside the repo; reads don't
+With the sandbox off, `protect-files.sh` and `guard-bash.sh` are the only deterministic
+control that travels with the repo. Treat them as load-bearing. The others:
 
-`permissions.blockWritesOutsideWorkingDirectories` makes Claude's file tools refuse to
-write outside the working directories in every permission mode, auto included. It doesn't
-cover shell commands. With the Bash sandbox off, it is the closest thing to a filesystem
-boundary that travels with the repo.
+- `scan-secrets.sh` runs gitleaks on what each `git commit` would record and blocks the
+  commit on a finding, with the values redacted. It fails closed without gitleaks;
+  `SECRET_SCAN=off` in the `env` of `.claude/settings.local.json` turns it off for one
+  machine. Claude cannot edit that file, `.gitleaksignore`, or `.gitleaks.toml`.
+- `stop-check.sh` runs the commands in `.claude/stop-checks` when Claude tries to end its
+  turn, and sends it back to work while one fails. Here those are `npm run lint`,
+  `npm run typecheck` and `npm run test -- --changed`: fast and local, because they run
+  outside `guard-bash.sh`. `STOP_CHECKS=off` in `.claude/settings.local.json` pauses it
+  for one machine.
+- `format.sh` runs after every Edit or Write and formats the whole file, not just the
+  lines that changed. For TypeScript, JSON and Markdown it calls Prettier, which this
+  repo doesn't install (Biome formats here), so on this repo's files it changes nothing.
+  `npm run format` formats, and `npm run lint` in the stop checks fails on unformatted
+  code. It has no `onFailure`: a formatter that fails should not block an edit.
 
-`blockReadsOutsideWorkingDirectories` is `false`. With it on, Claude's file tools and the
-Bash commands Claude Code recognizes as reads refused every path outside the working
-directories, such as the session scratchpad under `/tmp` and `~/.claude`, and that slowed
-development down. It is off on the assumption that Claude Code sessions run in an
-isolated environment, a cloud session or a local VM, with nothing sensitive on it. If
-sessions run on a personal device with sensitive data, keep it `true` (the last note
-says how). Notes:
+How the guards are registered:
 
-- Outside the repo, reads are limited only by the deny rules. These name a few
-  paths: `~/.ssh`, `~/.aws`, `~/.config/gh`, `~/.agent-env` and
-  `~/.claude/.credentials.json`.
-- The relative patterns (`.env*`, `secrets/**`, `*.pem`, `*.key`, `*.p12`, `id_rsa`,
-  `id_ed25519`) match under the current directory, not elsewhere on the machine. So a
-  `.env` in another checkout is readable. So are `~/.npmrc`, `~/.netrc`,
-  `~/.git-credentials`, `~/.docker/config.json` and `~/.gnupg`, if they exist.
-  `guard-bash.sh` blocks shell commands that name some of these; Claude's Read tool gets
-  past it. To protect another file, add a home-anchored or absolute (`//`) `Read` deny
-  rule to `settings.json`.
-- `/tmp` is outside the working directories, so writes there are still refused. If a
-  workflow genuinely writes somewhere else, add it with `/add-dir` for one session, or
-  `additionalDirectories` in `.claude/settings.local.json`.
-- On a personal device with sensitive data, turn the read fence back on for that device
-  with `"blockReadsOutsideWorkingDirectories": true` in `.claude/settings.local.json`,
-  which takes precedence over `settings.json`. To turn it back on for everyone, set it to
-  `true` in `settings.json`.
-- The write fence needs Claude Code 2.1.314 or later.
-
-## What this file genuinely controls
-
-- **Hooks.** `allowManagedHooksOnly` is `false`, so the hooks in `.claude/hooks/` run
-  alongside the managed ones. With the sandbox off, `protect-files.sh` and `guard-bash.sh`
-  are the only deterministic control that travels with the repo. Treat them as
-  load-bearing. Two more:
-  - `scan-secrets.sh` runs gitleaks on what each `git commit` would record and blocks the
-    commit on a finding, with the values redacted. It fails closed without gitleaks;
-    `SECRET_SCAN=off` in the `env` of `.claude/settings.local.json` turns it off for one
-    machine. Claude cannot edit that file, `.gitleaksignore`, or `.gitleaks.toml`.
-  - `stop-check.sh` runs the commands in `.claude/stop-checks` when Claude tries to end
-    its turn, and sends it back to work while one fails. The file starts with every line
-    commented out, so the hook does nothing until you list your checks: fast, local ones
-    (typecheck, lint, the quick tests), because they run outside `guard-bash.sh`.
-    `STOP_CHECKS=off` in `.claude/settings.local.json` pauses it for one machine.
-  - The three guards (`protect-files.sh`, `guard-bash.sh`, `scan-secrets.sh`) are
-    registered with `"onFailure": "block"` and a short `timeout` (15 seconds; 60 for the
-    scan). If a script is missing, crashes, hangs, or prints malformed output, the tool
-    call is blocked instead of allowed. The default is to let it through, and the default
-    timeout is 600 seconds. `onFailure` needs Claude Code 2.1.295 or later, and this
-    file's write fence 2.1.314: check `claude --version`, and run `claude doctor` to
-    confirm this file still loads on the version you have.
-  - They use exec form (`"command": "/bin/bash"` plus `args`), so no shell parses the
-    path and the scripts don't need the executable bit. The interpreter is an absolute
-    path, and the scripts look for `jq`, `python3` and `gitleaks` in the system folders
-    before PATH: see *A program planted on PATH*.
-  - Each guard blocks when the tool input names no file or command, rather than reading
-    an empty answer as "nothing to check".
-- **The security-guidance plugin's review model.** Its model-backed reviews default to a
-  model that is not in the managed `availableModels` list, so `env` pins
-  `SECURITY_REVIEW_MODEL` and `SG_AGENTIC_MODEL` to one that is.
-- **Plugins**, skills, subagents, rules, and `CLAUDE.md`.
+- The three guards (`protect-files.sh`, `guard-bash.sh`, `scan-secrets.sh`) are
+  registered with `"onFailure": "block"` and a short `timeout` (15 seconds; 60 for the
+  scan). If a script is missing, crashes, hangs, or prints malformed output, the tool
+  call is blocked instead of allowed. The default is to let it through, and the default
+  timeout is 600 seconds. `onFailure` needs Claude Code 2.1.295 or later, and this file's
+  write fence 2.1.314: check `claude --version`, and run `claude doctor` to confirm this
+  file still loads on the version you have.
+- They use exec form (`"command": "/bin/bash"` plus `args`), so no shell parses the path
+  and the scripts don't need the executable bit. The interpreter is an absolute path, and
+  the scripts look for `jq`, `python3` and `gitleaks` in the system folders before PATH:
+  see *A program planted on PATH*.
+- Each guard blocks when the tool input names no file or command, rather than reading an
+  empty answer as "nothing to check".
 
 ## A program planted on PATH
 
@@ -209,73 +191,27 @@ check" and lets the call through. So:
 
 - The hooks here run `/bin/bash`, and the scripts take `jq`, `python3` and `gitleaks`
   from `/usr/bin`, `/bin`, `/usr/local/bin` or `/opt/homebrew/bin` before PATH.
-- On the fleet, the managed hooks do the same with `/usr/bin/bash` and a fixed PATH, and a
-  managed `guard-self.sh` blocks writes into folders on PATH, shell startup files and
-  `.git/hooks` in every repository.
+- The deny list refuses edits to `~/.local/bin`, `~/bin` and `~/.nvm`.
 - Start Claude Code by its full path (an alias such as `alias claude=/usr/bin/claude`),
   so a newer `claude` placed on the nvm path can't stand in for it.
 
-## The formatter hook
+## Plugin and model strings
 
-`format.sh` formats the whole file after every edit, not just the lines that changed. On a
-codebase that is already formatted that is invisible. On one that isn't, Claude's first
-one-line fix to a file arrives inside a whole-file style diff.
-
-Repos prepared with `--existing` get the script but not the registration. To opt in, first
-run the formatter over the codebase in one dedicated commit and add that commit's hash to
-`.git-blame-ignore-revs`, then add this to the `hooks` object in `settings.json`:
-
-```json
-"PostToolUse": [
-  {
-    "matcher": "Edit|Write",
-    "hooks": [
-      {
-        "type": "command",
-        "command": "bash",
-        "args": ["${CLAUDE_PROJECT_DIR}/.claude/hooks/format.sh"],
-        "timeout": 60
-      }
-    ]
-  }
-]
-```
-
-Leave `onFailure` at its default here: a formatter that fails should not block an edit.
+- `enabledPlugins` turns on `security-guidance@claude-plugins-official`. Its model-backed
+  reviews read `.claude/claude-security-guidance.md`, and `env` pins their model with
+  `SECURITY_REVIEW_MODEL` and `SG_AGENTIC_MODEL`.
+- Model names are exact strings, never aliases: `claude-opus-5-5` for those reviews, and
+  `claude-haiku-5-5` for the verifier subagent (`.claude/agents/verifier.md`). An alias
+  moves to a new model with no change in the repo.
 
 ## Commands that rewrite this file
 
 `/fewer-permission-prompts` adds allow rules to `.claude/settings.json`, and
-`/auto-mode-setup` drafts auto mode configuration. On this repo the first breaks the
-byte-for-byte mirror of the managed permission lists, and its additions are ignored on the
-fleet anyway. Move anything it adds to `.claude/settings.local.json`, or to the managed
-file if the whole fleet needs it. Auto mode configuration belongs in
+`/auto-mode-setup` drafts auto mode configuration. Claude can't write either settings
+file, so you make the change. Review an allow rule before adding it: a narrow one approves
+a call without the auto mode classifier seeing it. Put rules only your machine needs in
+`.claude/settings.local.json`. Auto mode configuration belongs in
 `~/.claude/settings.json`; the classifier ignores it in project settings.
-
-## Two things that will not work here
-
-- **MCP servers.** `allowManagedMcpServersOnly: true` with an empty `allowedMcpServers`
-  means no MCP server loads. A `.mcp.json` in this repo would be inert.
-- **Shell injection in skills.** `disableSkillShellExecution: true` replaces every
-  `` !`command` `` in a project skill with `[shell command execution disabled by policy]`.
-  The skills here ask Claude to run those commands as normal Bash calls instead. Do not
-  reintroduce `!` injection - it will not fire, and the skill will read as a broken prompt.
-
-## Skill tool grants
-
-`allowManagedPermissionRulesOnly` also makes Claude Code ignore `allowed-tools` in project
-and personal skills (Claude Code 2.1.282 or later), so the git commands `/commit`
-pre-approves still prompt on the fleet. `/status` lists each skill whose grant was
-ignored. Off the fleet, in cloud sessions and CI, the grant applies without a prompt, and
-workspace trust never gates it.
-
-## Model strings
-
-`enforceAvailableModels: true` restricts models to the managed `availableModels` list.
-Use exact strings in agent frontmatter (`claude-haiku-5-5`), never aliases (`haiku`).
-The scaffold names two: `claude-haiku-5-5` for the verifier subagent and
-`claude-opus-5-5` for the security-guidance reviews. `init-claude-repo.sh` checks both
-against the managed list when it can read it, and says if either is not permitted.
 
 ## CODEOWNERS
 
