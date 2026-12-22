@@ -18,23 +18,22 @@ import {
   type TestLeague,
 } from "./helpers/league";
 
-// The standings table's body, cell by cell, as text.
+// The standings table's body, cell by cell. Cells hold plain text (src/views/standings.tsx),
+// so markup turning up in one fails the comparison rather than being stripped away.
 function standingsRows(html: string): string[][] {
   const table = /<table id="standings">(.*?)<\/table>/s.exec(html)?.[1];
   if (table === undefined) throw new Error("no standings table");
   const body = /<tbody>(.*?)<\/tbody>/s.exec(table)?.[1] ?? "";
   return [...body.matchAll(/<tr>(.*?)<\/tr>/gs)].map(([, row]) =>
-    [...(row ?? "").matchAll(/<t[hd][^>]*>(.*?)<\/t[hd]>/gs)].map(([, cell]) =>
-      (cell ?? "").replaceAll(/<[^>]*>/g, ""),
-    ),
+    [...(row ?? "").matchAll(/<t[hd][^>]*>(.*?)<\/t[hd]>/gs)].map(([, cell]) => cell ?? ""),
   );
 }
 
-// The table's column headings, as text.
+// The table's column headings: each one's text, or its abbreviation's.
 function standingsHeadings(html: string): string[] {
   const head = /<table id="standings">.*?<thead>(.*?)<\/thead>/s.exec(html)?.[1] ?? "";
-  return [...head.matchAll(/<th[^>]*>(.*?)<\/th>/gs)].map(([, cell]) =>
-    (cell ?? "").replaceAll(/<[^>]*>/g, ""),
+  return [...head.matchAll(/<th[^>]*>(.*?)<\/th>/gs)].map(
+    ([, cell = ""]) => /^<abbr title="[^"]*">([^<]*)<\/abbr>$/.exec(cell)?.[1] ?? cell,
   );
 }
 
