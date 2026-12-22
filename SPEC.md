@@ -1502,6 +1502,21 @@ It does not build S1.
       not cost a pass or write a row.
     - The pass's output changes, so bump `TALLY_VERSION` and update its pinned output.
     - The rows-read test covers each period, and switching between them.
+  - Note from S10 (2026-12-22):
+    - Link every player name to that player's page, keeping the season shown
+      (`/players/:id?season=`). That covers the standings and pairs tables, and the
+      partners and opponents on a player page. S10 left them as plain text so that the
+      season is added to each link once, here. Until then, the only link to a player's
+      page is on `/players`, so a removed player's page is reachable only by URL.
+      - S9's standings tests and `e2e.mjs`'s `standings()` read the name cells as plain
+        text. Move those matchers to the exact link markup, as S10 did for `/players`.
+      - Add the links to §3.8.
+    - The player page's Elo history has no bound: every game in the period. That was
+      about 1,000 rows for a regular in the 5,000-game test, and 12 ms to render.
+      - The current season is the default period (§3.7 "Seasons"), so the default table
+        holds one season's games, and "All time" has to be chosen.
+      - Leave it unpaginated. If it is ever needed, page it as the audit log does, 50 a
+        page.
   - Depends on: S10
   - Tests: "new season resets elo to 1000", "game submitted in season 1 and confirmed
     in season 2 counts in season 1", "all time spans seasons", "members cannot start
