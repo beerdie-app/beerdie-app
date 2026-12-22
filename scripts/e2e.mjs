@@ -14,7 +14,8 @@
 // setup, both sign the new admin out and back in with the same passkey; full then goes on
 // through the slices built so far (invites: Bo, Cy and Di enroll; admin management: Bo is
 // promoted and demoted, Cy re-enrolls, Eve joins and is removed and anonymized; games: Ada
-// records 7–5, Di rejects it, Ada edits it to 8–6, and the other three confirm it).
+// records 7–5, Di rejects it, Ada edits it to 8–6, and the other three confirm it;
+// standings: empty until then, and Ada and Bo on 1016, Cy and Di on 984 after).
 //
 // The recover phase needs an instance that full has run against with --state, restarted
 // with a new SETUP_TOKEN (given the same way), and the same --state file: Ada recovers
@@ -734,9 +735,25 @@ function formRevision(html) {
   return /<input type="hidden" name="revision" value="(\d+)"\/>/.exec(html)?.[1];
 }
 
+// SPEC.md §3.7: /standings as rank, player and Elo per row; [] when no game has counted
+// yet.
+async function standings(request, cookie) {
+  const response = await request("/standings", { headers: { Cookie: cookie } });
+  check(response.status === 200, `/standings: status ${response.status}, expected 200`);
+  checkSecurityHeaders(response, "/standings");
+  const html = await response.text();
+  if (html.includes("<p>No confirmed games yet.</p>")) return [];
+  const body = /<table id="standings">.*?<tbody>(.*?)<\/tbody>/s.exec(html)?.[1];
+  check(body !== undefined, "/standings: neither a table nor “No confirmed games yet.”");
+  return [...body.matchAll(/<tr><td>(\d+)<\/td><th scope="row">([^<]*)<\/th><td>(\d+)<\/td>/g)].map(
+    ([, rank, name, elo]) => `${rank} ${name} ${elo}`,
+  );
+}
+
 // SPEC.md §3.5 "Game lifecycle" and §6 step 4: Bo and Cy confirm Ada's 7–5, and Di rejects
 // it, so it is disputed. Ada edits it to 8–6, and a confirm of the 7–5 gets 409. Bo, Cy and
-// Di confirm the 8–6, so it is confirmed. Fay, who didn't play, gets 403 confirming it.
+// Di confirm the 8–6, so it is confirmed. Standings are empty until then; after, Ada and Bo
+// are on 1016, Cy and Di on 984 (§3.7). Fay, who didn't play, gets 403 confirming it.
 async function lifecycle({ request, base, cookie, postForm, sessions, ids, gameId }) {
   const path = `/games/${gameId}`;
   const page = async (name, session) => {
@@ -754,7 +771,9 @@ async function lifecycle({ request, base, cookie, postForm, sessions, ids, gameI
   }
   const waiting = statusLine(await page("Di", sessions.Di));
   check(waiting === "Waiting for Di", `after two confirmations: "${waiting}"`);
-  console.log("ok   Bo and Cy confirm the 7–5; it still waits for Di");
+  const before = await standings(request, cookie);
+  check(before.length === 0, `standings before the game counts: ${before.join(", ")}`);
+  console.log("ok   Bo and Cy confirm the 7–5; it still waits for Di, and standings are empty");
 
   const reason = "it was 8–6";
   await expectRedirect(
@@ -809,6 +828,12 @@ async function lifecycle({ request, base, cookie, postForm, sessions, ids, gameI
   );
   check(waitingBadge(home) === "0", `Ada's nav count is ${waitingBadge(home)}, expected 0`);
   console.log("ok   Bo, Cy and Di confirm the 8–6, and it is confirmed");
+
+  const table = (await standings(request, sessions.Di)).join(", ");
+  const expected = "1 Ada 1016, 1 Bo 1016, 3 Cy 984, 3 Di 984";
+  check(table === expected, `standings: ${table}, expected ${expected}`);
+  await expectSignInRedirect(await request("/standings"), "anonymous /standings");
+  console.log("ok   standings: Ada and Bo 1016, Cy and Di 984; anonymous /standings → /signin");
 
   const postJson = jsonPoster(request, base.origin);
   const fayToken = await createInvite({ base, postForm, cookie }, "Fay");

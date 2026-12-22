@@ -42,6 +42,8 @@ export function Layout({
             {player && (
               <>
                 {" · "}
+                <a href="/standings">Standings</a>
+                {" · "}
                 <a href="/players">Players</a>
                 {player.isAdmin && (
                   <>

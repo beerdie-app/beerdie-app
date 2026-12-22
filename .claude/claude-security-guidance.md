@@ -38,6 +38,29 @@
   `EXPLAIN QUERY PLAN` test in `test/migrations.test.ts` check the index its first step
   uses, not only that no step is a `SCAN`. Otherwise anyone who can repeat the request
   can make it cost more each time.
+- A member page whose cost grows with league history (standings; seasons, pairs and
+  player pages from S10/S11) reads a kept result (`stats_cache`, S10's per-player
+  history), not every confirmed game on each view. Keep it in SQLite, not DO memory
+  (eviction drops memory). Triggers on the source tables clear it, not app code. It
+  carries a code version (`TALLY_VERSION`) so a deploy never serves an old pass. It
+  holds player ids, never names: anonymizing must not leave the old name behind. Its
+  test counts `rowsRead` on a repeat view through the HTTP route and again after
+  `evictDurableObject`, not only wall time. The check on reading a kept row accepts
+  everything the pass writes from rows the schema allows (an imported player id can be
+  0 or negative), and a test marks a kept row and sees the mark survive the next view:
+  a stricter check silently passes over the games on every view.
+- A trigger that guards rows against UPDATE or DELETE, or clears a cache on them, also
+  needs a BEFORE INSERT counterpart and a test that `INSERT OR REPLACE` and
+  `UPDATE OR REPLACE` are refused or caught. DO SQLite runs with `recursive_triggers`
+  off, so the delete half of a REPLACE skips delete triggers. Setting `rowid`,
+  `_rowid_` or `oid` doesn't fire `UPDATE OF id`: guard an id with `BEFORE UPDATE ON t
+  WHEN NEW.id IS NOT OLD.id`, and where the key isn't the rowid (`game_players`), refuse
+  rowid changes and REPLACE on a rowid too. Test all three aliases. A guard that freezes
+  a row names the changes it allows (a void: `status` and `voided_*`) and refuses the
+  rest, and its test tries a change to each other column in turn. Freezing also locks in
+  a bad row, so check what must hold as a row enters the frozen state (a game becoming
+  confirmed has two players a side), or, where a trigger can't see it yet (an import
+  writes a game before its players), validate it in the same transaction.
 
 ## Authorization
 - Every route in `src/` is registered through the route table in `src/http/routes.ts`

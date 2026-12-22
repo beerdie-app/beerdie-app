@@ -44,6 +44,7 @@ import {
 import { gameAccess } from "../games/service";
 import { home } from "../views/home";
 import { players } from "../views/players";
+import { standingsPage } from "../views/standings";
 import type { AppEnv } from "./context";
 import { parseId } from "./form";
 
@@ -76,6 +77,7 @@ export const ROUTES: readonly Route[] = [
   { method: "GET", path: "/", access: "member", handler: home },
   { method: "POST", path: "/signout", access: "member", handler: signout },
   { method: "GET", path: "/players", access: "member", handler: players },
+  { method: "GET", path: "/standings", access: "member", handler: standingsPage },
   { method: "GET", path: "/games/new", access: "member", handler: newGamePage },
   { method: "POST", path: "/games", access: "member", handler: createGame },
   // After /games/new, which :id would otherwise match.

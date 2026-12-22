@@ -153,6 +153,7 @@ browser ──HTTPS──▶ Worker entry (src/index.ts)
 | `confirmations` | (`game_id`, `player_id`) PK, `revision`, `confirmed_at` |
 | `audit_log` | `id` PK, `at`, `actor_id`, `action`, `target`, `detail` (JSON, no secrets) — added in S5: `actor_id` is NULL for a recovery (the setup-token holder, not a player); `target` is `player:<id>` or `invite:<id>` (or `rules:<id>` for a rules change, added in S7, 2026-12-19); `detail` holds no names, which are looked up when the log is shown, so an anonymized player's never returns |
 | `rate_limits` | `bucket` PK, `window_start`, `count` |
+| `stats_cache` | `period` PK (`all`; seasons from S11), `tally` (JSON) — added in S9 (2026-12-21): the standings' last pass over the confirmed games, by player id, with no names, tagged with the version of the code that made it. Triggers clear the table whenever the confirmed games change (§3.7). Derived data: not exported |
 | `setup_tokens` | `token_hash` BLOB PK — added in S5 (2026-12-19): the hash of every `SETUP_TOKEN` that setup or a recovery has used, so a used token never reopens `/setup` (§3.4). Migration 7 copies in an existing league's `meta.setup_token_hash` |
 
 `season_id` and `rules_id` are fixed when a game is submitted. Edits update `rules_id`
@@ -421,9 +422,58 @@ and the form re-renders with the errors next to the fields.
   - Ratings are computed from scratch on every read, so the order in which games were
     confirmed never matters. This is computed on read, with no cache; a test bounds
     5,000 games.
+  - Changed after S9's security review (2026-12-21), at the user's request: computed from
+    scratch whenever the confirmed games have changed, not on every read.
+    - The pass reads about 10 rows per confirmed game (50,000 at 5,000 games). The free
+      plan caps a Durable Object's rows read per day (5 million when S9 was built), so
+      about 100 views a day, or one member reloading in a loop, would stop every query in
+      the league until midnight UTC.
+    - So the last pass's ratings and records are kept in `stats_cache` (§3.3), by player
+      id. A view reads the kept pass, and passes over the games again only if there is
+      none.
+    - Triggers clear `stats_cache` in the same transaction as any change to the confirmed
+      games, so no write path (confirm, S12's void, S15's import) has to remember to. That
+      means a confirmed game or a confirmed game's player inserted, or a game becoming or
+      ceasing to be confirmed. Clearing an empty table writes nothing, so an import pays
+      nothing for it.
+    - Other triggers refuse to change a confirmed or voided game's id or players, or to
+      delete it, and let its row change only by a void (`status` and the `voided_*`
+      columns), so the database keeps the invariant the cache relies on: a counted game
+      never changes. Durable Object SQLite runs with `recursive_triggers` off, so
+      REPLACE deletes rows without firing delete triggers. Inserts are guarded too: a
+      closed game takes at most its four players, two a side, once each. Setting
+      `rowid`, `_rowid_` or `oid` is guarded as setting `id` is (widened after S9's
+      fourth review, 2026-12-21). A game becomes confirmed only with two players a
+      side, and no `game_players` row has a rowid below 1 (fifth review, 2026-12-21).
+      No insert replaces a game, open or closed: a REPLACE could write a confirmed row
+      the lineup check never sees (sixth review, 2026-12-21).
+    - Open games never clear it: submitting, confirming short of four, rejecting,
+      withdrawing and expiry leave the kept pass as it is.
+    - Names are not kept. They are read on every view, so an anonymized name is gone from
+      the next one.
+    - In the database, not the DO's memory: a DO evicted between views (a quiet league,
+      or a member viewing once every few minutes) doesn't pass over the games again, and
+      a rolled-back transaction takes back what it kept or cleared.
+    - A kept pass carries `TALLY_VERSION` (`src/stats/standings.ts`). Code that computes
+      the pass differently bumps it, so an upgrade doesn't serve numbers the old code
+      kept, nor a rollback numbers the newer code kept. A test pins the pass's exact
+      output for a fixed history next to it. A kept pass that isn't what the pass writes
+      is passed over again too, rather than shown as `NaN` or a 500.
+    - Still possible: members who confirm games force one pass per game they confirm.
+      That needs all four players of each game and leaves the games in the record, so it
+      is accepted.
 - **Standings row:** rank (by Elo), player, Elo (rounded), GP, W, L, win %, PF, PA, +/-,
   individual points per game, sinks. Players with no games in the period are left out.
   Removed players appear as "(removed)"; anonymized ones as "Former player N".
+  - Settled in S9 (2026-12-21):
+    - A removed player keeps their name with the mark, as in "Bo (removed)". An anonymized
+      one shows the name anonymizing gave them, without it.
+    - The rank is on the Elo as shown (rounded). Players level on it share a rank
+      (1, 1, 3), and are listed by name within it. Teammates move together, so ties are
+      common.
+    - PF and PA are the team's score and the other team's. Win % is a whole percent,
+      points per game has one decimal, and +/- is signed, with a minus sign (`+2`, `0`,
+      `−2`).
 - **Pairs table:** unordered pairs with at least 3 confirmed games together in the
   period, showing GP, W, L, win % and +/-.
 - **Player page:** the standings row, Elo after each game (a table), partners (GP/W/L
@@ -479,7 +529,8 @@ and the form re-renders with the errors next to the fields.
   game_players, confirmations, audit_log }`.
   - Players are exported without `webauthn_user_id`.
   - Passkeys, sessions, invites, challenges, rate limits, `meta`, `setup_tokens` (added
-    in S5, 2026-12-19) and `schema_migrations` are never exported.
+    in S5, 2026-12-19), `stats_cache` (added in S9, 2026-12-21: derived from the games)
+    and `schema_migrations` are never exported.
 - **Import.** Allowed only during `/setup` on an instance with no players, after the
   `SETUP_TOKEN` check.
   - The upload must be ≤ 5 MB with `format` and `version` exactly as expected (a newer
@@ -720,7 +771,7 @@ device), plaintext tokens.
 | Other headers | `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`, and a `Permissions-Policy` that disables camera, mic and geolocation. `same-origin`, not `no-referrer`: under `no-referrer` browsers send `Origin: null` with a plain form POST, so the CSRF check refused every form (sign-out first); changed in S3, 2026-12-18. |
 | Authorization | Each route declares its access level, enforced and tested by walking the route table (§3.4). Participant, submitter and admin checks happen in the service layer, not only in the UI. |
 | Host confusion | Requests to other hosts get a 308 redirect (GET) or a 403. |
-| Abuse by a member | Open-game cap, body limits, rate limits on setup and invites. |
+| Abuse by a member | Open-game cap, body limits, rate limits on setup and invites. Standings read the game history only after the confirmed games change, not on every view, so reloading them doesn't use up the daily rows-read quota; confirming games still costs one pass each (added in S9, §3.7). |
 | Shared device | The service-worker cache holds member pages; sign-out clears every cache. |
 | Downgrade | A database newer than the code gets 503, never a write. |
 
@@ -895,6 +946,21 @@ real container instead.
 - "All time" covers every season.
 - Standings for 5,000 confirmed games render within a fixed CPU budget (asserted
   timing, run with the injected clock).
+- Added after S9's review (2026-12-21): a repeat view reads a bounded number of rows
+  (counted with `rowsRead`), however long the history, and gives what a pass from scratch
+  gives; so does a view after the DO is evicted. A confirmation, a void or a confirmed
+  game written by an import makes the next page pass over the games again. Open-game
+  changes don't.
+- Added after S9's review (2026-12-21): the page shows the kept pass, and passes over the
+  games again when the kept one carries another `TALLY_VERSION`, older or newer, or
+  isn't what the pass writes. The pass's exact output for a fixed history, played out
+  of id and confirmation order, is pinned to `TALLY_VERSION`.
+- Added after S9's review (2026-12-21): the database refuses to change a confirmed or
+  voided game's id or players, to change its row other than by a void, or to delete it,
+  `INSERT OR REPLACE`, `UPDATE OR REPLACE` and the rowid aliases included. A closed game
+  takes two players a side, a game becomes confirmed only with two a side (each side
+  counted), no insert replaces a game, and a void that changes any other column is
+  refused, each column tried in turn, as is any change to a voided game's void.
 
 **PWA**
 
@@ -917,7 +983,8 @@ real container instead.
 **Export and import**
 
 - The export contains every listed table, and no passkey, session, invite, challenge,
-  `meta`, `setup_tokens` or `schema_migrations` fields, and no `webauthn_user_id`.
+  `meta`, `setup_tokens`, `stats_cache` (added in S9, 2026-12-21) or `schema_migrations`
+  fields, and no `webauthn_user_id`.
 - An export → fresh import → export round trip is equal apart from `exported_at`.
 - Imported standings are identical.
 - Import is rejected when:
@@ -1198,18 +1265,104 @@ It does not build S1.
   - Done when: the tests pass, and `e2e.mjs` runs the reject → edit → confirm sequence
     against both runtimes.
 
-- [ ] **S9: Standings** — `/standings` shows all-time Elo standings with W–L, win %,
+- [x] **S9: Standings** — `/standings` shows all-time Elo standings with W–L, win %,
   PF/PA, +/-, points per game and sinks, from confirmed games only.
   - Depends on: S8
   - Tests: "elo is zero-sum", "equal teams move by exactly 16", "confirmation order
     does not change ratings", "only confirmed games count", "5,000 games render within
-    budget", "removed and anonymized players are labelled"
+    budget", "removed and anonymized players are labelled", "standings are recomputed
+    only when the confirmed games change" (added after S9's security review, 2026-12-21)
+  - Notes from S9 (2026-12-21):
+    - The security review found that every view read the whole history (§3.7). Migration
+      9 adds `stats_cache` and its triggers; the pass is kept by `cachedTally` in
+      `src/stats/standings.ts`. It took six reviews:
+      - First, a version counter bumped by triggers, with the pass in the DO's memory. An
+        evicted DO lost it, so a member viewing once every few minutes still forced a
+        pass every time. The pass moved to `stats_cache`.
+      - Then a third review found that `INSERT OR REPLACE` got past the guards, and that
+        a code change to the pass would keep serving what the old code kept. Hence the
+        insert and REPLACE guards, `TALLY_VERSION` with its pinned output, and clearing
+        the table in place of the counter (nothing to keep in `meta`).
+      - A fourth review found nothing reachable over HTTP, but gaps that SQL in a later
+        slice could open: REPLACE through `rowid`; a confirmed game's row still
+        editable, and back to pending round the lineup guards; a 3-v-1 lineup
+        accepted, and a confirmed game without two a side making `/standings` a 500;
+        and a kept pass checked only for its version. Hence the rowid guards,
+        `games_closed_update` (a void is the only change), two a side, and `keptPass`.
+        The rows-read test now counts the whole request to the page, and the pinned
+        fixture is played out of id and confirmation order, with a tie.
+      - A fifth review confirmed those and found what they left: a game could still
+        become confirmed without two a side, a `game_players` row given rowid -1 would
+        block every later insert, the void allowlist was tested for one column, and a
+        kept pass with `played: 0`, negative counts or a NUL after its JSON still showed
+        `Infinity%` or a 500. Hence `games_confirmed_lineup`,
+        `game_players_rowid_positive`, a test per column, and a stricter `keptPass`. It
+        also found that the S10 note's per-game table would use up the daily rows
+        written, and that S14's anonymization default conflicted with frozen voided
+        rows; both notes changed.
+      - A sixth review found that `INSERT OR REPLACE` could still confirm a pending
+        3-v-1 game, since the lineup check runs only on updates; that requiring player
+        ids of 1 or more made a pass over imported ids 0 or below never reused; and
+        that the team-A count and the status half of the void allowlist were untested.
+        Hence `games_never_replaced` (no insert over any existing game), any whole id
+        in `keptPass`, "a kept pass is reused whatever ids the players have", and the
+        missing fixtures. What remains is SQL that S12, S14 and S15 will write
+        themselves, under the guidance rules.
+      - The 5,000-game budget test times a first view, so it still covers the full pass.
+      - Also tested: "the page shows the kept pass", "the page passes again over a pass
+        other code kept", "a malformed kept pass is passed over again", "the kept pass
+        is pinned to TALLY_VERSION", and in `test/migrations.test.ts`, "a confirmed or
+        voided game keeps its players and is never deleted".
+      - Durable Object SQLite allows `CREATE TRIGGER` and `RAISE(ABORT)`, which S15's
+        note on `rules` triggers asks about. S9 took migration 9, so S15's note now
+        numbers that one 10.
+    - The tests are in `test/standings.test.ts`. The confirm, reject and withdraw form
+      posts moved from `test/lifecycle.test.ts` to `test/helpers/games.ts`, for both.
+    - "Only confirmed games count" sets a game `voided` with SQL, since voiding is S12's.
+      S12's "voided game leaves standings" does it through the admin's form.
+    - The 5,000-game budget is 500 ms, timed from the test around the request: workerd's
+      clock moves only at I/O, so the DO can't time itself. It took about 60 ms here, and
+      four times the games took four times as long.
+    - The ratings live in `src/stats/elo.ts` (pure) and the pass over the games in
+      `src/stats/standings.ts`. S10's Elo history can take each game's rating change
+      from `applyGame`.
+    - The nav bar links to `/standings`.
   - Done when: the tests pass, and `e2e.mjs` sees 1016/984 against both runtimes.
 
 - [ ] **S10: Player pages and pair standings** — the player page (stats row, Elo
   history table, partners, opponents, recent games) and a pairs table for pairs with 3
   or more games.
   - Depends on: S9
+  - Note from S9 (2026-12-21): the player page and the pairs table read the whole
+    history too, so they must come from the kept pass (§3.7), not from a pass of their
+    own on every view. Otherwise `/players/:id` reopens what S9's review closed.
+    - Collect what they need in the same pass, `tally()` in `src/stats/standings.ts`:
+      pair, partner and opponent records, and each game's rating change for the Elo
+      history (`applyGame` returns it).
+    - Keep the kept pass small enough to parse on every view. Every player's full Elo
+      history in the `all` row would be four entries per game, parsed on every view.
+    - Keep each player's Elo history, every period's, in one row per player: a table
+      keyed by `player_id`, written by the pass and cleared by the same triggers as
+      `stats_cache`. A rebuild then writes about twice as many rows as there are
+      players (the clear deletes them, the pass writes them), and `/players/:id` reads
+      one row (changed after S9's fifth and sixth reviews, 2026-12-21).
+    - Each row grows with its player's games: with seasons, a player in every one of
+      5,000 games has about 10,000 entries, a few hundred KB, under the 2 MB row limit
+      Cloudflare documents (local workerd doesn't enforce it, so no test would catch a
+      row over it).
+    - Not a row per game: each rebuild would delete and rewrite the whole history, and
+      a DELETE counts every row it removes as written. That is about 10,000 rows written
+      per confirmation at 5,000 games, against the free plan's 100,000 a day
+      (Cloudflare's pricing page, checked 2026-12-21): ten confirmations a day would
+      stop every write in the league until midnight UTC.
+    - Extend the rows-read test to the rows a rebuild writes.
+    - The last 20 games (all statuses) are a bounded query, not part of the pass.
+    - The pass's output changes, so bump `TALLY_VERSION` and update the pinned output in
+      "the kept pass is pinned to TALLY_VERSION".
+    - Extend the rows-read test ("standings are recomputed only when the confirmed games
+      change") to `/players/:id` and the pairs table: a repeat view reads a bounded
+      number of rows. Better, walk every member GET route that reads history, as
+      `test/routes.test.ts` walks access levels.
   - Tests: "pairs appear only at 3 games", "pair order is irrelevant", "partner and
     opponent tables match the fixture", "elo history lists rating after each game"
   - Done when: the tests pass, and the pages render for the e2e league.
@@ -1221,6 +1374,23 @@ It does not build S1.
     S2, and since S6 a game takes the current season (the latest `seasons` row) when it
     is submitted. So every game already has its season, and the migration and its test
     were dropped.
+  - Note from S9 (2026-12-21): seasons multiply the kept pass (§3.7, `stats_cache`).
+    - Make one pass over the confirmed games tally every season and all time together,
+      kept as one `stats_cache` row per period (`all`, and one per season). If a view
+      passed over only the period it asked for, a member switching between `?season=`
+      values would force a pass on every view.
+    - Write a row for every season, empty ones included. A missing row means "pass
+      again", so a new season with no games and no row would cost a pass on every view
+      until its first game. An `AFTER INSERT ON seasons` trigger clears `stats_cache`,
+      so the next view writes the new season's row: the database clears it, as for
+      games, not app code (changed after S9's fourth review, 2026-12-21).
+    - S10's Elo history rows hold every period for their player, so seasons don't
+      multiply the rows a rebuild writes (added after S9's fifth review, 2026-12-21).
+    - Refuse an unknown or malformed `season` before touching the cache, with a 404 or
+      the default season. There is no index on `games.season_id`, and an unknown id must
+      not cost a pass or write a row.
+    - The pass's output changes, so bump `TALLY_VERSION` and update its pinned output.
+    - The rows-read test covers each period, and switching between them.
   - Depends on: S10
   - Tests: "new season resets elo to 1000", "game submitted in season 1 and confirmed
     in season 2 counts in season 1", "all time spans seasons", "members cannot start
@@ -1242,6 +1412,11 @@ It does not build S1.
       `parseReason` a required mode, so that a blank void reason gets a message rather
       than a 500.
     - Show the reason inside `<bdi>` on the game page, as the dispute reason is shown.
+  - Note from S9 (2026-12-21): migration 9's `games_closed_update` lets a confirmed
+    game's row change only by a void: `status` to `voided`, and `voided_by`, `voided_at`
+    and `void_reason` set, every other column as it was. If the void needs another
+    column (say `updated_at`), widen the trigger in a new migration. The void clears
+    `stats_cache` through `games_confirmed_update`, so S12 writes nothing for it.
   - Depends on: S9
   - Tests: "void requires a reason", "voided game leaves standings", "voiding a
     non-confirmed game is 409", "members cannot void", "void writes an audit row"
@@ -1265,8 +1440,13 @@ It does not build S1.
   material.
   - Depends on: S11, S12
   - Tests: "export includes every listed table", "export contains no passkey,
-    session, invite, challenge, meta, setup_tokens, schema_migrations or user-handle
-    fields" (`setup_tokens` added in S5, 2026-12-19), "members cannot export"
+    session, invite, challenge, meta, setup_tokens, stats_cache, schema_migrations or
+    user-handle fields" (`setup_tokens` added in S5, 2026-12-19; `stats_cache` in S9,
+    2026-12-21), "members cannot export"
+  - Note from S9 (2026-12-21): `stats_cache` (migration 9) is the standings' last pass,
+    derived from the games, so it is never exported (§3.9). It would be useless anyway:
+    the import's first confirmed game clears it, and the first view after the import
+    passes over the games again. It holds only player ids and numbers, no names.
   - Note from S8 (2026-12-20): decide what happens to free-text reasons before they leave
     the system.
     - What exists today:
@@ -1286,6 +1466,22 @@ It does not build S1.
         words.
       - A name inside someone else's reason can't be found reliably. Say so under §4
         "Privacy" rather than promise it.
+  - Note from S9 (2026-12-21), decided with the user after S9's fifth review:
+    anonymizing clears the reasons the player wrote, and a void reason becomes a
+    placeholder.
+    - Their dispute reasons (`dispute_by`) become NULL. Only open, withdrawn or expired
+      games carry one: confirming needs a pending game and an edit clears the reason,
+      so a confirmed or voided game the app wrote never has one. An imported one has
+      none only because S15's validation refuses it; otherwise clearing it would hit
+      `games_closed_update` and roll anonymizing back as a 500.
+    - A void reason they wrote (`voided_by`) can't be NULL (migration 8's CHECK), and
+      migration 9's `games_closed_update` freezes voided rows. So S14 adds a migration
+      that recreates `games_closed_update` to allow one more change: on a voided row,
+      `void_reason` to a fixed placeholder (say "Removed when its author was
+      anonymized."), every other column as it was.
+    - Voided games don't count, so nothing clears `stats_cache` for it.
+    - Tests: anonymizing puts the placeholder in place of the reason, and any other
+      change to a voided row is still refused.
   - Done when: the tests pass, and `e2e.mjs` saves an export against both runtimes.
 
 - [ ] **S15: Import during setup** — on a fresh instance, `/setup` accepts an export,
@@ -1300,12 +1496,13 @@ It does not build S1.
     since SQLite passes a CHECK that evaluates to NULL. If that row became the current
     rules, `/admin` and the game form would 500 with no fix in the app.
     - SQLite can't change a CHECK without rebuilding the table, so add a migration
-      (version 9) with three triggers on `rules`:
+      (version 10; S9 took 9, changed 2026-12-21) with three triggers on `rules`:
       - `BEFORE INSERT` refusing `sink_rule = 'points' AND sink_points IS NULL`;
       - `BEFORE UPDATE` and `BEFORE DELETE` refusing any change, so rows are immutable
         at the database level, not only because no code changes them.
     - Test each trigger. First check that Durable Object SQLite allows
-      `CREATE TRIGGER`.
+      `CREATE TRIGGER`. (S9, 2026-12-21: it does, and `RAISE(ABORT)` too; migration 9
+      uses both.)
   - Note from S7 (2026-12-19), on what the import validates beyond those triggers:
     - Check each `rules` row with `validateRules` (`src/games/validate.ts`), the check
       the app applies to rules it writes. A file with `('points', NULL)` is then refused
@@ -1340,6 +1537,29 @@ It does not build S1.
       - Reasons the app wrote come back unchanged, so the round trip still holds.
     - Tests: one import rejection case each for a confirmed game missing a confirmation,
       a pending game with every confirmation, and a reason with a bidi control.
+  - Note from S9 (2026-12-21): migration 9's triggers on `games` and `game_players`
+    (§3.7) shape how the import writes games.
+    - Insert each confirmed or voided game's row before its players, give it four
+      players, two a side, each once, and never `INSERT OR REPLACE` into `games` or
+      `game_players` or set a `rowid`. The triggers refuse anything else.
+    - Write each game and its four players in one transaction (`transactionSync`; one
+      for the whole import is fine). A confirmed game left with three players makes
+      `/standings` a 500 until its fourth is written (added after S9's fourth review,
+      2026-12-21). Validation refuses a lineup that isn't two a side, with a message:
+      `games_confirmed_lineup` checks a game becoming confirmed, not a confirmed row
+      inserted before its players.
+    - Also refuse, with rejection tests (added after S9's sixth review, 2026-12-21):
+      - `dispute_by` or `dispute_reason` on a game that isn't disputed, withdrawn or
+        expired, which the app never writes. S14's anonymization relies on it.
+      - player or game ids that aren't positive safe integers. JS reads larger ones
+        imprecisely, and S9's standings accept any whole id they are given.
+    - Validation should refuse a file that would break them, with a message. As with
+      migration 8's CHECKs (S6's note), a trigger would roll it back as a 500.
+    - Don't import or write `stats_cache`. Inserting confirmed games clears it, and on a
+      fresh instance clearing an empty table writes nothing, so the import pays no rows
+      written for it. The guards cost a few rows read per `game_players` row.
+    - "Imported standings are identical" can compute standings inside the import's
+      transaction: the kept row rolls back with a failed import.
   - Depends on: S14, S5
   - Tests: "export → import → export round-trips", "imported standings are
     identical", each import rejection case in §5, "a rejected import leaves the

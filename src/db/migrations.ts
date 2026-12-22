@@ -257,6 +257,153 @@ export const MIGRATIONS: readonly Migration[] = [
       FOREIGN KEY (game_id, player_id) REFERENCES game_players (game_id, player_id)
     ) STRICT;`,
   },
+  {
+    version: 9,
+    // S9: the standings read every confirmed game, so the last pass is kept in stats_cache
+    // (one row per period: 'all' until S11 adds seasons) and reused while it stands
+    // (src/stats/standings.ts). In the database rather than the DO's memory, so an evicted
+    // DO doesn't pass over the games again, and a rolled-back transaction takes back what
+    // it kept or cleared.
+    //
+    // The database clears it, so no write path (S8's confirm, S12's void, S15's import)
+    // can forget to: when a confirmed game or a confirmed game's player is inserted, and
+    // when a game becomes or stops being confirmed. Clearing an empty table writes nothing,
+    // so an import pays nothing for it.
+    //
+    // Between those, a confirmed game never changes (CLAUDE.md), and the guards below make
+    // the database refuse it too. A game becomes confirmed only with two players a side. A
+    // confirmed or voided game keeps its id and its four players, and its row changes only
+    // by a void: status and the voided_* columns, nothing else. Durable Object SQLite runs
+    // with recursive_triggers off, so REPLACE deletes rows without firing delete triggers:
+    // inserts are guarded as well, and no insert replaces a game, open or closed (nothing
+    // writes over a game's id, and a REPLACE could confirm one the lineup check never
+    // sees). Setting rowid, _rowid_ or oid doesn't fire UPDATE OF id, so the id guard
+    // watches every update; game_players' key isn't its rowid, so its rowid is guarded on
+    // its own. In a BEFORE INSERT without an explicit rowid, NEW.rowid is -1, so no row may
+    // have a rowid below 1. An import still writes a closed game's row, then its four
+    // players (the foreign key's order), and a closed game left a player short takes only
+    // the missing one; the update guard can't check those, so the import validates its
+    // lineups itself (S15). A stored row's status and game_id are NOT NULL, and the guards
+    // otherwise use EXISTS, IS or IS NOT, so no WHEN here can evaluate to NULL.
+    sql: `CREATE TABLE stats_cache (
+      period TEXT PRIMARY KEY NOT NULL,
+      tally TEXT NOT NULL CHECK (json_valid(tally))
+    ) STRICT;
+
+    CREATE TRIGGER games_confirmed_insert AFTER INSERT ON games
+    WHEN NEW.status IS 'confirmed'
+    BEGIN
+      DELETE FROM stats_cache;
+    END;
+
+    CREATE TRIGGER games_confirmed_update AFTER UPDATE ON games
+    WHEN OLD.status IS 'confirmed' OR NEW.status IS 'confirmed'
+    BEGIN
+      DELETE FROM stats_cache;
+    END;
+
+    CREATE TRIGGER game_players_confirmed_insert AFTER INSERT ON game_players
+    WHEN EXISTS (SELECT 1 FROM games WHERE id = NEW.game_id AND status = 'confirmed')
+    BEGIN
+      DELETE FROM stats_cache;
+    END;
+
+    CREATE TRIGGER games_never_replaced BEFORE INSERT ON games
+    WHEN EXISTS (SELECT 1 FROM games WHERE id = NEW.id)
+    BEGIN
+      SELECT RAISE(ABORT, 'a game is never replaced');
+    END;
+
+    CREATE TRIGGER games_id_fixed BEFORE UPDATE ON games
+    WHEN NEW.id IS NOT OLD.id
+    BEGIN
+      SELECT RAISE(ABORT, 'a game keeps its id');
+    END;
+
+    CREATE TRIGGER games_closed_update BEFORE UPDATE ON games
+    WHEN OLD.status IN ('confirmed', 'voided') AND NOT (
+      OLD.status IS 'confirmed' AND NEW.status IS 'voided'
+      AND NEW.id IS OLD.id AND NEW.revision IS OLD.revision
+      AND NEW.submitted_by IS OLD.submitted_by AND NEW.season_id IS OLD.season_id
+      AND NEW.rules_id IS OLD.rules_id AND NEW.played_at IS OLD.played_at
+      AND NEW.updated_at IS OLD.updated_at AND NEW.expires_at IS OLD.expires_at
+      AND NEW.score_a IS OLD.score_a AND NEW.score_b IS OLD.score_b
+      AND NEW.winner IS OLD.winner AND NEW.dispute_by IS OLD.dispute_by
+      AND NEW.dispute_reason IS OLD.dispute_reason AND NEW.confirmed_at IS OLD.confirmed_at
+    )
+    BEGIN
+      SELECT RAISE(ABORT, 'a confirmed game is never edited');
+    END;
+
+    CREATE TRIGGER games_confirmed_lineup BEFORE UPDATE ON games
+    WHEN NEW.status IS 'confirmed' AND OLD.status IS NOT 'confirmed' AND (
+      (SELECT COUNT(*) FROM game_players WHERE game_id = NEW.id AND team = 'A') IS NOT 2
+      OR (SELECT COUNT(*) FROM game_players WHERE game_id = NEW.id AND team = 'B') IS NOT 2
+    )
+    BEGIN
+      SELECT RAISE(ABORT, 'a confirmed game has two players a side');
+    END;
+
+    CREATE TRIGGER games_closed_delete BEFORE DELETE ON games
+    WHEN OLD.status IN ('confirmed', 'voided')
+    BEGIN
+      SELECT RAISE(ABORT, 'a confirmed game is never deleted');
+    END;
+
+    CREATE TRIGGER game_players_closed_insert BEFORE INSERT ON game_players
+    WHEN EXISTS (
+      SELECT 1 FROM games WHERE id = NEW.game_id AND status IN ('confirmed', 'voided')
+    ) AND (
+      (SELECT COUNT(*) FROM game_players WHERE game_id = NEW.game_id) >= 4
+      OR (
+        SELECT COUNT(*) FROM game_players WHERE game_id = NEW.game_id AND team = NEW.team
+      ) >= 2
+      OR EXISTS (
+        SELECT 1 FROM game_players WHERE game_id = NEW.game_id AND player_id = NEW.player_id
+      )
+    )
+    BEGIN
+      SELECT RAISE(ABORT, 'a confirmed game is never edited');
+    END;
+
+    CREATE TRIGGER game_players_closed_update BEFORE UPDATE ON game_players
+    WHEN EXISTS (
+      SELECT 1 FROM games
+      WHERE id IN (OLD.game_id, NEW.game_id) AND status IN ('confirmed', 'voided')
+    )
+    BEGIN
+      SELECT RAISE(ABORT, 'a confirmed game is never edited');
+    END;
+
+    CREATE TRIGGER game_players_closed_delete BEFORE DELETE ON game_players
+    WHEN EXISTS (
+      SELECT 1 FROM games WHERE id = OLD.game_id AND status IN ('confirmed', 'voided')
+    )
+    BEGIN
+      SELECT RAISE(ABORT, 'a confirmed game is never edited');
+    END;
+
+    CREATE TRIGGER game_players_rowid_fixed BEFORE UPDATE ON game_players
+    WHEN NEW.rowid IS NOT OLD.rowid
+    BEGIN
+      SELECT RAISE(ABORT, 'a game_players row keeps its rowid');
+    END;
+
+    CREATE TRIGGER game_players_rowid_positive AFTER INSERT ON game_players
+    WHEN NEW.rowid < 1
+    BEGIN
+      SELECT RAISE(ABORT, 'a game_players row has a positive rowid');
+    END;
+
+    CREATE TRIGGER game_players_rowid_replace BEFORE INSERT ON game_players
+    WHEN EXISTS (
+      SELECT 1 FROM game_players AS kept JOIN games ON games.id = kept.game_id
+      WHERE kept.rowid = NEW.rowid AND games.status IN ('confirmed', 'voided')
+    )
+    BEGIN
+      SELECT RAISE(ABORT, 'a confirmed game is never edited');
+    END;`,
+  },
 ];
 
 export const LATEST_VERSION = MIGRATIONS.at(-1)?.version ?? 0;
