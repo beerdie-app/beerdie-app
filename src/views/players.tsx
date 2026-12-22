@@ -1,23 +1,142 @@
 import type { Handler } from "hono";
 import { type AppEnv, signedIn } from "../http/context";
+import { parseId } from "../http/form";
 import { listPlayers } from "../players";
+import { type HistoryRow, playerPage } from "../stats/player";
+import { GameList } from "./games";
+import { difference, StandingsTable } from "./standings";
+import { formatTime } from "./time";
 
-// Every active player, for members. Each player's own page (stats, Elo history) arrives
-// with S10.
+export const NO_PLAYER = "There is no such player.";
+
+// Every active player, for members, each linked to their page.
 export const players: Handler<AppEnv> = (c) => {
   const player = signedIn(c);
   return c.render(
     <>
       <h1>Players</h1>
       <ul>
-        {listPlayers(c.var.league.sql).map(({ displayName, isAdmin }) => (
+        {listPlayers(c.var.league.sql).map(({ id, displayName, isAdmin }) => (
           <li>
-            {displayName}
+            <a href={`/players/${id}`}>{displayName}</a>
             {isAdmin && " (admin)"}
           </li>
         ))}
       </ul>
     </>,
     { title: "Players", player },
+  );
+};
+
+function HistoryTable({ history }: { history: readonly HistoryRow[] }) {
+  return (
+    <table id="elo-history">
+      <thead>
+        <tr>
+          <th scope="col">Game</th>
+          <th scope="col">Result</th>
+          <th scope="col">Change</th>
+          <th scope="col">Elo</th>
+        </tr>
+      </thead>
+      <tbody>
+        {history.map((entry) => (
+          <tr>
+            <th scope="row">
+              <a href={`/games/${entry.gameId}`}>{formatTime(entry.playedAt)}</a>
+            </th>
+            <td>{entry.won ? "W" : "L"}</td>
+            <td>{difference(entry.change)}</td>
+            <td>{entry.elo}</td>
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+}
+
+// A table of other players, one per row: the name, then the given counts.
+function PeopleTable<Row extends { name: string }>({
+  id,
+  heading,
+  columns,
+  rows,
+}: {
+  id: string;
+  heading: string;
+  columns: readonly { key: keyof Row & string; label: string; title: string }[];
+  rows: readonly Row[];
+}) {
+  return (
+    <table id={id}>
+      <thead>
+        <tr>
+          <th scope="col">{heading}</th>
+          {columns.map(({ label, title }) => (
+            <th scope="col">
+              <abbr title={title}>{label}</abbr>
+            </th>
+          ))}
+        </tr>
+      </thead>
+      <tbody>
+        {rows.map((row) => (
+          <tr>
+            <th scope="row">{row.name}</th>
+            {columns.map(({ key }) => (
+              <td>{String(row[key])}</td>
+            ))}
+          </tr>
+        ))}
+      </tbody>
+    </table>
+  );
+}
+
+// A player's page (SPEC.md §3.7 "Player page", §3.8), for members: any player, removed
+// ones too, named as history shows them.
+export const playerPageHandler: Handler<AppEnv> = (c) => {
+  const id = parseId(c.req.param("id"));
+  const page = id === null ? null : playerPage(c.var.league, id);
+  if (!page) return c.text(NO_PLAYER, 404);
+  return c.render(
+    <>
+      <h1>{page.name}</h1>
+      {page.row === null ? (
+        <p>No confirmed games yet.</p>
+      ) : (
+        <>
+          <StandingsTable id="player-stats" rows={[page.row]} />
+          <h2>Elo history</h2>
+          <HistoryTable history={page.history} />
+          <h2>Partners</h2>
+          <PeopleTable
+            id="partners"
+            heading="Partner"
+            columns={[
+              { key: "played", label: "GP", title: "Games played together" },
+              { key: "won", label: "W", title: "Won" },
+              { key: "lost", label: "L", title: "Lost" },
+            ]}
+            rows={page.partners}
+          />
+          <h2>Opponents</h2>
+          <PeopleTable
+            id="opponents"
+            heading="Opponent"
+            columns={[
+              { key: "won", label: "W", title: "Won against them" },
+              { key: "lost", label: "L", title: "Lost against them" },
+            ]}
+            rows={page.opponents}
+          />
+        </>
+      )}
+      <section id="games">
+        <h2>Recent games</h2>
+        <GameList games={page.games} empty="No games yet." showStatus />
+      </section>
+    </>,
+    { title: page.name, player: signedIn(c) },
   );
 };

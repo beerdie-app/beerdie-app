@@ -207,10 +207,12 @@ function scoreLine(game: {
   return `${game.teamA.join(" & ")} ${game.scoreA}–${game.scoreB} ${game.teamB.join(" & ")}`;
 }
 
-// One line per game: "Ada & Bo 7–5 Cy & Di · submitted by Ada · <time> UTC", and with
-// `showProgress`, who disputed it or who it still waits for.
-function gameLine(game: GameSummary, showProgress: boolean): string {
+// One line per game: "Ada & Bo 7–5 Cy & Di · submitted by Ada · <time> UTC". With
+// `showProgress`, who disputed it or who it still waits for; with `showStatus`, its status
+// ("· pending", "· voided"), for a list that mixes them.
+function gameLine(game: GameSummary, showProgress: boolean, showStatus: boolean): string {
   const line = `${scoreLine(game)} · submitted by ${game.submittedBy} · ${formatTime(game.playedAt)}`;
+  if (showStatus) return `${line} · ${game.status}`;
   if (!showProgress) return line;
   if (game.status === "disputed" && game.disputedBy !== null) {
     return `${line} · disputed by ${game.disputedBy}`;
@@ -225,17 +227,19 @@ export function GameList({
   games,
   empty,
   showProgress = false,
+  showStatus = false,
 }: {
   games: readonly GameSummary[];
   empty: string;
   showProgress?: boolean;
+  showStatus?: boolean;
 }) {
   if (games.length === 0) return <p>{empty}</p>;
   return (
     <ul>
       {games.map((game) => (
         <li>
-          <a href={`/games/${game.id}`}>{gameLine(game, showProgress)}</a>
+          <a href={`/games/${game.id}`}>{gameLine(game, showProgress, showStatus)}</a>
         </li>
       ))}
     </ul>

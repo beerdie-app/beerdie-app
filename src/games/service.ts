@@ -185,6 +185,33 @@ export const RECENT_PLAYERS_SQL = `SELECT game_players.game_id, game_players.pla
   WHERE game_players.game_id IN (${RECENT_GAME_IDS})
   ORDER BY players.display_name_key, players.id`;
 
+// How many of a player's games their page lists.
+export const PLAYER_GAMES = 20;
+
+// A player's latest games of any status, newest first (§3.7 "Player page"). A player's
+// games pile up for good, and anyone can add to them by recording and withdrawing games
+// that name them, so these walk game_players_player backwards from the newest, with no
+// sort, and stop at 20. CROSS JOIN keeps that order. Each binds the player as ?1, and
+// test/migrations.test.ts checks each plan.
+const PLAYER_GAME_IDS = `SELECT game_id FROM game_players WHERE player_id = ?1
+  ORDER BY game_id DESC LIMIT ${PLAYER_GAMES}`;
+
+export const PLAYER_GAMES_SQL = `SELECT games.id, games.status, games.revision, games.score_a,
+    games.score_b, games.played_at, submitter.display_name AS submitted_by,
+    NULL AS disputed_by
+  FROM game_players AS mine
+  CROSS JOIN games ON games.id = mine.game_id
+  CROSS JOIN players AS submitter ON submitter.id = games.submitted_by
+  WHERE mine.player_id = ?1
+  ORDER BY mine.game_id DESC LIMIT ${PLAYER_GAMES}`;
+
+// Everyone in those games. The list shows each game's status, not who has confirmed it.
+export const PLAYER_GAME_PLAYERS_SQL = `SELECT game_players.game_id, game_players.player_id,
+    game_players.team, players.display_name, NULL AS confirmed_revision
+  FROM game_players JOIN players ON players.id = game_players.player_id
+  WHERE game_players.game_id IN (${PLAYER_GAME_IDS})
+  ORDER BY players.display_name_key, players.id`;
+
 // Which of the chosen players are active. At most four ids, so four placeholders.
 function activeAmong(sql: SqlStorage, ids: readonly number[]): Set<number> {
   if (ids.length === 0) return new Set();
@@ -587,6 +614,14 @@ export function recentResults(sql: SqlStorage): GameSummary[] {
   return summaries(
     sql.exec<SummaryRow>(RECENT_RESULTS_SQL).toArray(),
     sql.exec<ParticipantRow>(RECENT_PLAYERS_SQL),
+  ).map(({ summary }) => summary);
+}
+
+// A player's latest games, every status, newest first, for their page. Expiry has run.
+export function playerGames(sql: SqlStorage, playerId: number): GameSummary[] {
+  return summaries(
+    sql.exec<SummaryRow>(PLAYER_GAMES_SQL, playerId).toArray(),
+    sql.exec<ParticipantRow>(PLAYER_GAME_PLAYERS_SQL, playerId),
   ).map(({ summary }) => summary);
 }
 

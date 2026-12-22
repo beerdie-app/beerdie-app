@@ -15,7 +15,8 @@
 // through the slices built so far (invites: Bo, Cy and Di enroll; admin management: Bo is
 // promoted and demoted, Cy re-enrolls, Eve joins and is removed and anonymized; games: Ada
 // records 7–5, Di rejects it, Ada edits it to 8–6, and the other three confirm it;
-// standings: empty until then, and Ada and Bo on 1016, Cy and Di on 984 after).
+// standings: empty until then, and Ada and Bo on 1016, Cy and Di on 984 after; the pairs
+// table empty, and each player's page with their Elo and the game).
 //
 // The recover phase needs an instance that full has run against with --state, restarted
 // with a new SETUP_TOKEN (given the same way), and the same --state file: Ada recovers
@@ -402,7 +403,7 @@ async function invites({ request, base, cookie }) {
 
   const list = await request("/players", { headers: { Cookie: sessions.Di } });
   check(list.status === 200, `/players: status ${list.status}, expected 200`);
-  const names = [...(await list.text()).matchAll(/<li>([^<]*)<\/li>/g)].map((match) => match[1]);
+  const names = listedPlayers(await list.text());
   const expected = ["Ada (admin)", ...players];
   check(names.join("|") === expected.join("|"), `/players lists ${names.join(", ")}`);
   console.log("ok   members see Ada, Bo, Cy and Di on /players");
@@ -522,7 +523,7 @@ async function adminManagement({ request, base, cookie, postForm, sessions, auth
     "Eve's session after removal",
   );
   const list = await request("/players", { headers: { Cookie: sessions.Di } });
-  const names = [...(await list.text()).matchAll(/<li>([^<]*)<\/li>/g)].map((match) => match[1]);
+  const names = listedPlayers(await list.text());
   check(names.join("|") === "Ada (admin)|Bo|Cy|Di", `/players lists ${names.join(", ")}`);
   console.log("ok   Ada removed Eve with anonymization; Eve's session ended");
 
@@ -735,6 +736,14 @@ function formRevision(html) {
   return /<input type="hidden" name="revision" value="(\d+)"\/>/.exec(html)?.[1];
 }
 
+// The /players list: each name, linked to the player's page (S10), with " (admin)" after
+// an admin's.
+function listedPlayers(html) {
+  return [...html.matchAll(/<li><a href="\/players\/\d+">([^<]*)<\/a>([^<]*)<\/li>/g)].map(
+    ([, name, mark]) => `${name}${mark}`,
+  );
+}
+
 // SPEC.md §3.7: /standings as rank, player and Elo per row; [] when no game has counted
 // yet.
 async function standings(request, cookie) {
@@ -834,6 +843,7 @@ async function lifecycle({ request, base, cookie, postForm, sessions, ids, gameI
   check(table === expected, `standings: ${table}, expected ${expected}`);
   await expectSignInRedirect(await request("/standings"), "anonymous /standings");
   console.log("ok   standings: Ada and Bo 1016, Cy and Di 984; anonymous /standings → /signin");
+  await playerPages({ request, sessions, ids, gameId });
 
   const postJson = jsonPoster(request, base.origin);
   const fayToken = await createInvite({ base, postForm, cookie }, "Fay");
@@ -842,6 +852,47 @@ async function lifecycle({ request, base, cookie, postForm, sessions, ids, gameI
   check(outsider.status === 403, `Fay's confirm: status ${outsider.status}, expected 403`);
   await outsider.arrayBuffer();
   console.log("ok   Fay, who didn't play, gets 403 confirming it");
+}
+
+// SPEC.md §3.7 "Pairs table" and "Player page", after the 8–6: no pair has 3 games, so the
+// pairs table is empty, and each player's page shows their Elo, the game in their Elo
+// history, and the game, confirmed, among their recent games.
+async function playerPages({ request, sessions, ids, gameId }) {
+  const html = await (await request("/standings", { headers: { Cookie: sessions.Di } })).text();
+  check(
+    html.includes("<p>No pair has played 3 games together yet.</p>"),
+    "/standings: the pairs table isn't empty",
+  );
+  for (const [name, result, change, elo] of [
+    ["Ada", "W", "+16", "1016"],
+    ["Bo", "W", "+16", "1016"],
+    ["Cy", "L", "−16", "984"],
+    ["Di", "L", "−16", "984"],
+  ]) {
+    const path = `/players/${ids[name]}`;
+    const response = await request(path, { headers: { Cookie: sessions.Di } });
+    check(response.status === 200, `${path}: status ${response.status}, expected 200`);
+    checkSecurityHeaders(response, path);
+    const page = await response.text();
+    check(page.includes(`<h1>${name}</h1>`), `${path}: not ${name}'s page`);
+    const body = /<table id="elo-history">.*?<tbody>(.*?)<\/tbody>/s.exec(page)?.[1] ?? "";
+    const history = [
+      ...body.matchAll(
+        /<tr><th scope="row"><a href="\/games\/(\d+)">[^<]*<\/a><\/th><td>([WL])<\/td><td>([^<]*)<\/td><td>(\d+)<\/td><\/tr>/g,
+      ),
+    ].map(([, game, won, delta, rating]) => `${game} ${won} ${delta} ${rating}`);
+    const expected = `${gameId} ${result} ${change} ${elo}`;
+    check(
+      history.join(", ") === expected,
+      `${path}: Elo history ${history.join(", ")}, expected ${expected}`,
+    );
+    const games = /<section id="games">(.*?)<\/section>/s.exec(page)?.[1] ?? "";
+    check(
+      new RegExp(`<a href="/games/${gameId}">[^<]* · confirmed</a>`).test(games),
+      `${path}: the 8–6 isn't among the recent games`,
+    );
+  }
+  console.log("ok   the pairs table is empty; each player's page shows their Elo and the 8–6");
 }
 
 // SPEC.md §6 step 4, as far as the slices built so far go.

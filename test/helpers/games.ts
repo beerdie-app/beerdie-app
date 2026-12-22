@@ -1,7 +1,7 @@
 // The game forms and pages as a browser sees them (SPEC.md §3.5, §3.8): what the tests of
 // recording and of the game lifecycle post, and how they read the pages back.
 import { expect } from "vitest";
-import { type FetchInit, formPost, type TestLeague } from "./league";
+import { DAY, type FetchInit, formPost, MINUTE, T0, type TestLeague } from "./league";
 
 // Ada is player 1; Bo, Cy and Di are 2, 3 and 4 (leagueWithPlayers).
 export const IDS = { Ada: "1", Bo: "2", Cy: "3", Di: "4" } as const;
@@ -87,4 +87,87 @@ export function selectOptions(html: string, name: string) {
   return [...select.matchAll(/<option value="([^"]*)"( selected="")?>([^<]*)<\/option>/g)].map(
     ([, value, selected, label]) => ({ value, label, selected: selected !== undefined }),
   );
+}
+
+// The body of the table with this id, cell by cell. Cells come back as their inner HTML,
+// unstripped, so markup turning up where plain text belongs fails a comparison.
+export function tableRows(html: string, id: string): string[][] {
+  const table = new RegExp(`<table id="${id}">(.*?)</table>`, "s").exec(html)?.[1];
+  if (table === undefined) throw new Error(`no table #${id}`);
+  const body = /<tbody>(.*?)<\/tbody>/s.exec(table)?.[1] ?? "";
+  return [...body.matchAll(/<tr>(.*?)<\/tr>/gs)].map(([, row]) =>
+    [...(row ?? "").matchAll(/<t[hd][^>]*>(.*?)<\/t[hd]>/gs)].map(([, cell]) => cell ?? ""),
+  );
+}
+
+// The column headings of the table with this id: each one's text, or its abbreviation's.
+export function tableHeadings(html: string, id: string): string[] {
+  const head = new RegExp(`<table id="${id}">.*?<thead>(.*?)</thead>`, "s").exec(html)?.[1] ?? "";
+  return [...head.matchAll(/<th[^>]*>(.*?)<\/th>/gs)].map(
+    ([, cell = ""]) => /^<abbr title="[^"]*">([^<]*)<\/abbr>$/.exec(cell)?.[1] ?? cell,
+  );
+}
+
+// Confirmed games written straight into the database, as an import (S15) writes them:
+// each among four of players 1..`players`, played (and confirmed) a minute apart, all
+// before T0, unless `times` says otherwise for the game at each index. Returns their ids.
+export function seedConfirmedGames(
+  sql: SqlStorage,
+  games: number,
+  players: number,
+  times: {
+    playedAt?: (index: number) => number;
+    confirmedAt?: (index: number) => number;
+  } = {},
+): number[] {
+  const { season, rules } = sql
+    .exec<{ season: number; rules: number }>(
+      "SELECT (SELECT MAX(id) FROM seasons) AS season, (SELECT MAX(id) FROM rules) AS rules",
+    )
+    .one();
+  const ids: number[] = [];
+  for (let index = 0; index < games; index++) {
+    // Four players in a row from a varying start, paired three different ways.
+    const start = (index * 7) % players;
+    const [p, q, r, s] = [0, 1, 2, 3].map((offset) => ((start + offset) % players) + 1);
+    const lineup =
+      [
+        [p, q, r, s],
+        [p, r, q, s],
+        [p, s, q, r],
+      ][index % 3] ?? [];
+    const winner = index % 5 === 0 ? "B" : "A";
+    const [scoreA, scoreB] = winner === "A" ? [7, 5] : [5, 7];
+    const at = times.playedAt?.(index) ?? T0 - (games - index) * MINUTE;
+    const { id } = sql
+      .exec<{ id: number }>(
+        `INSERT INTO games (status, revision, submitted_by, season_id, rules_id, played_at,
+           updated_at, expires_at, score_a, score_b, winner, confirmed_at)
+         VALUES ('confirmed', 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING id`,
+        lineup[0] ?? 0,
+        season,
+        rules,
+        at,
+        at,
+        at + 7 * DAY,
+        scoreA,
+        scoreB,
+        winner,
+        times.confirmedAt?.(index) ?? at,
+      )
+      .one();
+    lineup.forEach((playerId, slot) => {
+      const score = slot < 2 ? scoreA : scoreB;
+      sql.exec(
+        "INSERT INTO game_players (game_id, player_id, team, points, sinks) VALUES (?, ?, ?, ?, ?)",
+        id,
+        playerId ?? 0,
+        slot < 2 ? "A" : "B",
+        slot % 2 === 0 ? Math.ceil(score / 2) : Math.floor(score / 2),
+        slot === index % 4 ? 1 : 0,
+      );
+    });
+    ids.push(id);
+  }
+  return ids;
 }

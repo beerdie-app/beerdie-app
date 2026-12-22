@@ -404,6 +404,51 @@ export const MIGRATIONS: readonly Migration[] = [
       SELECT RAISE(ABORT, 'a confirmed game is never edited');
     END;`,
   },
+  {
+    version: 10,
+    // S10: the player page. Its last 20 games walk game_players_player backwards from the
+    // player's newest game (game_players' key starts with the game, so without it a
+    // player's games are found by reading every row).
+    //
+    // Each player's Elo history comes from the same pass as stats_cache, kept as one row per
+    // player (src/stats/standings.ts): a view of /players/:id reads one row, and a pass
+    // writes one per player, however many games each has played. Not a row per game: a
+    // clear would delete, and so write, about four rows per confirmed game.
+    //
+    // It is cleared with stats_cache, by the same three triggers, rewritten here with a
+    // second DELETE and their WHENs unchanged: one trigger per change to the confirmed
+    // games, clearing everything a pass wrote. Clearing an empty table writes nothing.
+    sql: `CREATE INDEX game_players_player ON game_players (player_id, game_id);
+
+    CREATE TABLE history_cache (
+      player_id INTEGER PRIMARY KEY NOT NULL,
+      history TEXT NOT NULL CHECK (json_valid(history))
+    ) STRICT;
+
+    DROP TRIGGER games_confirmed_insert;
+    CREATE TRIGGER games_confirmed_insert AFTER INSERT ON games
+    WHEN NEW.status IS 'confirmed'
+    BEGIN
+      DELETE FROM stats_cache;
+      DELETE FROM history_cache;
+    END;
+
+    DROP TRIGGER games_confirmed_update;
+    CREATE TRIGGER games_confirmed_update AFTER UPDATE ON games
+    WHEN OLD.status IS 'confirmed' OR NEW.status IS 'confirmed'
+    BEGIN
+      DELETE FROM stats_cache;
+      DELETE FROM history_cache;
+    END;
+
+    DROP TRIGGER game_players_confirmed_insert;
+    CREATE TRIGGER game_players_confirmed_insert AFTER INSERT ON game_players
+    WHEN EXISTS (SELECT 1 FROM games WHERE id = NEW.game_id AND status = 'confirmed')
+    BEGIN
+      DELETE FROM stats_cache;
+      DELETE FROM history_cache;
+    END;`,
+  },
 ];
 
 export const LATEST_VERSION = MIGRATIONS.at(-1)?.version ?? 0;
