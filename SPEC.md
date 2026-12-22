@@ -1167,7 +1167,9 @@ real container instead.
     `played_at`;
   - added after S11 (2026-12-22): a season name holds a bidi control or is "All time",
     two season names share a key, the file has no season, or a `season:<id>` audit
-    target names no season in the file.
+    target names no season in the file;
+  - added after S12 (2026-12-22): a void reason is only invisible characters, or a
+    `game:<id>` audit target names no game in the file.
 - A rejected import leaves the database empty (transaction rollback).
 
 **Browser (Chromium smoke test, `npm run test:browser`)**
@@ -1205,6 +1207,11 @@ What the API tests can't see, because they choose the headers themselves.
   - added in S11 (2026-12-22): starting a season, a plain form post carrying the page's
     `Origin`; the admin page and the audit log show it, and the season picker, a plain
     GET form, switches `/standings` to "All time";
+  - added in S12 (2026-12-22): voiding the 8–6 from its game page, a plain form post
+    carrying the page's `Origin`. The page then reads "Voided <time> by Ada: <reason>"
+    with no void button, All time is empty, and the audit log shows "voided game <id>".
+    A refused reason isn't posted: Chromium logs the 400 as a console error, which the
+    shared check fails on. `test/void.test.ts` covers it;
   - from S13, the PWA cases listed under "PWA" above.
 
 ## 6. Verification
@@ -1971,6 +1978,21 @@ It does not build S1.
       called "All time", two seasons whose names share a key, a file with no seasons,
       and a `season:<id>` target that names no season in the file. The round-trip test
       covers a league with two seasons.
+  - Note from S12 (2026-12-22): voided games add two checks.
+    - **Void reasons pass `parseReason(value, { required: true })`**, not the optional
+      mode that S8's note uses for `dispute_reason`. A reason of only U+200B passes
+      migration 8's CHECK (1 to 200 characters) and the optional mode unchanged. The game
+      page would then read "Voided <time> by <admin>: " with nothing after it. Required
+      mode refuses a reason that is blank once format and default-ignorable characters
+      are set aside, as the void form does (S12's security review). Refuse such a reason
+      with a message. Reasons the app wrote come back unchanged, so the round trip still
+      holds.
+    - **The audit log.** Accept action `game.void` and target `game:<id>`, which must
+      name a game in the file. Otherwise every export from a league that voided a game is
+      refused, as S7's note says of `rules:<id>`.
+    - **Tests:** one rejection case each for a void reason of only invisible characters
+      and a `game:<id>` target that names no game in the file. The round-trip test
+      covers a league with a voided game, so `game.void` rows are seen to pass.
   - Depends on: S14, S5
   - Tests: "export → import → export round-trips", "imported standings are
     identical", each import rejection case in §5, "a rejected import leaves the
@@ -2014,6 +2036,14 @@ It does not build S1.
       does: it checks that the picker shows the period asked for.
     - §6 steps 4, 5 and 7 say the same (updated after S11, 2026-12-22): step 4 lists the
       season step before the export, and steps 5 and 7 say which periods they compare.
+  - Note from S12 (2026-12-22): `e2e.mjs --phase full` has no void, on purpose, and §6
+    step 4 lists none.
+    - Voiding the 8–6, its one confirmed game, would empty All time and Season 1. The
+      comparisons in `after-restart` and `import` would then pass on empty tables and
+      prove nothing, as S11's note says of comparing only the default.
+    - `test/void.test.ts` and the browser smoke case cover the void.
+    - If a void is wanted in `full`, void an extra game confirmed for it, so the
+      standings the later phases compare stay as they are. Then add it to §6 step 4.
   - Done when: `npm run verify` exits 0 with its output shown, the manual Cloudflare
     Deploy-button run passes, and `e2e.mjs --phase health` passes through each HTTPS
     recipe. That last check is manual, since Tunnel and Serve need accounts. A
