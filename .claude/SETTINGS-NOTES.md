@@ -139,13 +139,15 @@ write outside the working directories in every permission mode, auto included. I
 cover shell commands. With the Bash sandbox off, it is the closest thing to a filesystem
 boundary that travels with the repo.
 
-`blockReadsOutsideWorkingDirectories` is `false`. The managed file turned the read fence
-off on 2026-12-22, and this file mirrors it, so cloud sessions and CI get the same
-policy. When it was on, Claude's file tools and the Bash commands Claude Code recognizes as
-reads refused every path outside the working directories, including the session
-scratchpad under `/tmp` and `~/.claude`. Notes:
+`blockReadsOutsideWorkingDirectories` is `false`. With it on, Claude's file tools and the
+Bash commands Claude Code recognizes as reads refused every path outside the working
+directories, such as the session scratchpad under `/tmp` and `~/.claude`, and that slowed
+development down. It is off on the assumption that Claude Code sessions run in an
+isolated environment, a cloud session or a local VM, with nothing sensitive on it. If
+sessions run on a personal device with sensitive data, keep it `true` (the last note
+says how). Notes:
 
-- Outside the repo, reads are now limited only by the deny rules. These name a few
+- Outside the repo, reads are limited only by the deny rules. These name a few
   paths: `~/.ssh`, `~/.aws`, `~/.config/gh`, `~/.agent-env` and
   `~/.claude/.credentials.json`.
 - The relative patterns (`.env*`, `secrets/**`, `*.pem`, `*.key`, `*.p12`, `id_rsa`,
@@ -158,11 +160,12 @@ scratchpad under `/tmp` and `~/.claude`. Notes:
 - `/tmp` is outside the working directories, so writes there are still refused. If a
   workflow genuinely writes somewhere else, add it with `/add-dir` for one session, or
   `additionalDirectories` in `.claude/settings.local.json`.
-- A lower level can make a fence stricter, never looser. A developer can turn the read
-  fence back on for one machine with `"blockReadsOutsideWorkingDirectories": true` in
-  `.claude/settings.local.json`. To turn it back on everywhere, set it to `true` in the
-  managed file and here, in the same commit. The write fence holds because the managed
-  file sets it; the script says when either is missing there.
+- A lower level can make a fence stricter, never looser. On a personal device with
+  sensitive data, turn the read fence back on with
+  `"blockReadsOutsideWorkingDirectories": true` in `.claude/settings.local.json`. To turn
+  it back on for everyone, set it to `true` here and in the managed file, in the same
+  commit. A developer's own settings can switch a fence off unless the managed file sets
+  it; the script says when either is missing there.
 - The write fence needs Claude Code 2.1.314 or later.
 
 ## What this file genuinely controls
