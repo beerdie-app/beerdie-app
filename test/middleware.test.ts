@@ -43,7 +43,11 @@ it("request log contains the route pattern only", async () => {
   let lines: string[];
   try {
     await exports.default.fetch(`${BASE}/health?token=${marker}`);
+    // A route's parameter (S10's /players/:id): the pattern is logged, not the value. The
+    // fetch follows the guard's redirect, so /signin is logged too.
     await exports.default.fetch(`${BASE}/players/${marker}`);
+    // A path no route matches.
+    await exports.default.fetch(`${BASE}/nowhere/${marker}`);
     await exports.default.fetch(`${BASE}/health`, {
       method: "POST",
       // A matching Origin, so the request passes the CSRF check and reaches routing.
@@ -60,6 +64,14 @@ it("request log contains the route pattern only", async () => {
   expect(lines.join("\n")).not.toContain(marker);
   expect(lines.map((line) => JSON.parse(line))).toEqual([
     { method: "GET", route: "/health", status: 200, ms: expect.any(Number), runtime: "cloudflare" },
+    {
+      method: "GET",
+      route: "/players/:id",
+      status: 303,
+      ms: expect.any(Number),
+      runtime: "cloudflare",
+    },
+    { method: "GET", route: "/signin", status: 200, ms: expect.any(Number), runtime: "cloudflare" },
     { method: "GET", route: "*", status: 404, ms: expect.any(Number), runtime: "cloudflare" },
     { method: "POST", route: "*", status: 404, ms: expect.any(Number), runtime: "cloudflare" },
     { method: "GET", route: "/app.js", status: 200, ms: expect.any(Number), runtime: "cloudflare" },

@@ -8,6 +8,8 @@ import {
   OPEN_GAME_COUNT_SQL,
   OPEN_GAME_PLAYERS_SQL,
   OPEN_GAMES_SQL,
+  PLAYER_GAME_PLAYERS_SQL,
+  PLAYER_GAMES_SQL,
   RECENT_PLAYERS_SQL,
   RECENT_RESULTS_SQL,
   WAITING_COUNT_SQL,
@@ -48,6 +50,7 @@ it("applies migrations to an empty database", async () => {
     expect(appliedVersions(state.storage)).toEqual(ALL_VERSIONS);
     expect(schema(state.storage).map(({ type, name }) => `${type} ${name}`)).toEqual([
       "index challenges_expires",
+      "index game_players_player",
       "index games_status",
       "index games_submitted_by",
       "index invites_created_by",
@@ -61,6 +64,7 @@ it("applies migrations to an empty database", async () => {
       "table confirmations",
       "table game_players",
       "table games",
+      "table history_cache",
       "table invites",
       "table meta",
       "table passkeys",
@@ -252,6 +256,34 @@ it("expiry and recent results read only what they need", async () => {
   });
 });
 
+// S10: a player's page lists their last 20 games of any status. A player's games pile up
+// for good, and anyone can add to them by submitting games that name them and withdrawing
+// them, so the page walks game_players_player backwards from their newest game, without a
+// sort, and reads only those 20.
+it("a player's last 20 games read only those games", async () => {
+  const stub = env.LEAGUE.get(env.LEAGUE.newUniqueId());
+  await runInDurableObject(stub, (_instance, state) => {
+    const { storage } = state;
+    const games = plan(storage, PLAYER_GAMES_SQL, 1);
+    expect(games[0]).toMatch(
+      /^SEARCH mine USING COVERING INDEX game_players_player \(player_id=\?\)/,
+    );
+    expect(games.filter((step) => /^SCAN |TEMP B-TREE/.test(step))).toEqual([]);
+    // Everyone in those games: looked up by game, for the 20 ids the subquery takes from
+    // game_players_player. Sorting at most 80 rows by name is fine.
+    const players = plan(storage, PLAYER_GAME_PLAYERS_SQL, 1);
+    expect(players[0]).toMatch(
+      /^SEARCH game_players USING (COVERING )?INDEX sqlite_autoindex_game_players_\d \(game_id=\?\)/,
+    );
+    expect(players.filter((step) => /^SCAN /.test(step))).toEqual([]);
+    expect(players).toContainEqual(
+      expect.stringMatching(
+        /^SEARCH game_players USING COVERING INDEX game_players_player \(player_id=\?\)/,
+      ),
+    );
+  });
+});
+
 // S6: what S8 and S12 rely on is kept by the database as well as the service, since
 // changing a CHECK or a foreign key later means rebuilding the table. A game has a
 // confirmation time exactly when it was confirmed (voided ones were); a void records who,
@@ -387,12 +419,22 @@ it("a confirmed or voided game keeps its players and is never deleted", async ()
       `INSERT INTO rules (id, target, win_by, sink_rule, created_by, created_at)
        VALUES (1, 7, 2, 'tally', 1, 0), (2, 7, 1, 'tally', 1, 0)`,
     );
-    // A kept pass, and whether it is still there.
-    const keep = () =>
+    // A kept pass with an Elo history (S10), and whether it is still there. The triggers
+    // clear both together, so they are never found apart.
+    const keep = () => {
       sql.exec(
         "INSERT INTO stats_cache (period, tally) VALUES ('all', '{}') ON CONFLICT DO NOTHING",
       );
-    const kept = () => sql.exec("SELECT 1 FROM stats_cache").toArray().length > 0;
+      sql.exec(
+        "INSERT INTO history_cache (player_id, history) VALUES (1, '{}') ON CONFLICT DO NOTHING",
+      );
+    };
+    const kept = () => {
+      const pass = sql.exec("SELECT 1 FROM stats_cache").toArray().length > 0;
+      const history = sql.exec("SELECT 1 FROM history_cache").toArray().length > 0;
+      expect(history, "the Elo history is cleared with the pass").toBe(pass);
+      return pass;
+    };
     const insertGame = (id: number, status: string, verb = "INSERT") =>
       sql.exec(
         `${verb} INTO games (id, status, revision, submitted_by, season_id, rules_id,
@@ -434,6 +476,7 @@ it("a confirmed or voided game keeps its players and is never deleted", async ()
       expect(kept(), `${status} game's players`).toBe(status !== "confirmed");
       insertPlayer(id, last, "B");
       sql.exec("DELETE FROM stats_cache");
+      sql.exec("DELETE FROM history_cache");
     }
     // Game 4 is pending with no players yet, so no foreign key stands in for a guard.
     insertGame(4, "pending");

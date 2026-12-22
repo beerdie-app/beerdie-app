@@ -97,7 +97,7 @@ it("promote and demote admins", async () => {
   expect(after).toContain('action="/admin/players/2/demote"');
   expect(after).not.toContain('action="/admin/players/2/promote"');
   const list = await (await get(league, "/players", players.Cy.cookie)).text();
-  expect(list).toContain("<li>Bo (admin)</li>");
+  expect(list).toContain('<li><a href="/players/2">Bo</a> (admin)</li>');
 
   // Now Bo is an admin too, Ada can step down. She lands on the home page, not on an
   // admin page she can no longer open.
@@ -311,10 +311,11 @@ it("removing a player revokes their sessions", async () => {
 
   // Gone from the lists, and can't be removed, promoted or re-enrolled again.
   const list = await (await get(league, "/players", players.Cy.cookie)).text();
-  expect([...list.matchAll(/<li>([^<]*)<\/li>/g)].map((match) => match[1])).toEqual([
-    "Ada (admin)",
-    "Cy",
-  ]);
+  expect(
+    [...list.matchAll(/<li><a href="\/players\/(\d+)">([^<]*)<\/a>([^<]*)<\/li>/g)].map(
+      ([, id, name, mark]) => `${id} ${name}${mark}`,
+    ),
+  ).toEqual(["1 Ada (admin)", "3 Cy"]);
   // On the admin page, Bo is only under Removed players, where anonymizing is all that's
   // left: no other control names player 2.
   const adminPage = await (await get(league, "/admin", admin.cookie)).text();

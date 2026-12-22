@@ -152,8 +152,9 @@ browser ──HTTPS──▶ Worker entry (src/index.ts)
 | `game_players` | (`game_id`, `player_id`) PK, `team` (`A`/`B`), `points`, `sinks` |
 | `confirmations` | (`game_id`, `player_id`) PK, `revision`, `confirmed_at` |
 | `audit_log` | `id` PK, `at`, `actor_id`, `action`, `target`, `detail` (JSON, no secrets) — added in S5: `actor_id` is NULL for a recovery (the setup-token holder, not a player); `target` is `player:<id>` or `invite:<id>` (or `rules:<id>` for a rules change, added in S7, 2026-12-19); `detail` holds no names, which are looked up when the log is shown, so an anonymized player's never returns |
-| `rate_limits` | `bucket` PK, `window_start`, `count` |
+| `rate_limits` | `bucket` PK, `window_start`, `count` — the global failure limits (`setup`, `invite`) and, added after S10 (2026-12-22), each player's games recorded or edited today (`games:<id>`, `window_start` at midnight UTC; §3.5 "Daily cap") |
 | `stats_cache` | `period` PK (`all`; seasons from S11), `tally` (JSON) — added in S9 (2026-12-21): the standings' last pass over the confirmed games, by player id, with no names, tagged with the version of the code that made it. Triggers clear the table whenever the confirmed games change (§3.7). Derived data: not exported |
+| `history_cache` | `player_id` PK, `history` (JSON) — added in S10 (2026-12-21): each player's Elo after each confirmed game, from the same pass as `stats_cache` and tagged with the same version, one row per player. The same triggers clear it with `stats_cache` (migration 10). Derived data: not exported or imported |
 | `setup_tokens` | `token_hash` BLOB PK — added in S5 (2026-12-19): the hash of every `SETUP_TOKEN` that setup or a recovery has used, so a used token never reopens `/setup` (§3.4). Migration 7 copies in an existing league's `meta.setup_token_hash` |
 
 `season_id` and `rules_id` are fixed when a game is submitted. Edits update `rules_id`
@@ -309,6 +310,27 @@ pending|disputed ──(now ≥ expires_at)──▶ expired
     rules are attached.
 - **Open-game cap.** A submitter can have at most 10 open (`pending` + `disputed`)
   games. The 11th submission gets 429 with a message.
+- **Daily cap** (added after S10, 2026-12-22, at the user's request). A player can record
+  or edit at most 50 games in a UTC day. The 51st submission or edit gets 429, and the
+  form comes back with "You have recorded or edited 50 games today, the most allowed in a
+  day. Try again after midnight UTC."
+  - Why: a game recorded writes 19 rows and an edit 23 (measured after S10). A
+    record-and-withdraw loop could use up the free plan's 100,000 rows written a day,
+    which stops every write in the league until midnight UTC. 50 a day is at most about
+    1,150 rows per player.
+  - Only a write that succeeds counts. A refusal (a stale revision, a closed game, the
+    open-game cap) or a form the rules refuse writes no game and no count, only the
+    expiry every request runs, which writes each game at most once.
+  - The window starts at midnight UTC, when Cloudflare's daily quotas reset. A window
+    from first use could allow 100 in one quota day. The count lives in `rate_limits`,
+    one bucket per player (`games:<id>`).
+  - If the clock ever goes back across midnight, the count carries on rather than
+    restarting: a window that starts after today still counts as today's. The cap fails
+    closed: the player's writes share that window's count until the clock catches up
+    with it, a day for a step back across midnight, longer if the clock ran days ahead.
+  - Withdrawing, confirming and rejecting aren't counted, because those caps bound them:
+    a game is withdrawn once, a repeated confirmation writes nothing, and a reject needs
+    a revision, which only recording or editing a game makes.
 - **Confirming.**
   - Only participants who haven't confirmed yet, and only while the game is `pending`.
   - The request carries `revision`. If it doesn't match, the response is 409 "this game
@@ -451,6 +473,12 @@ and the form re-renders with the errors next to the fields.
       withdrawing and expiry leave the kept pass as it is.
     - Names are not kept. They are read on every view, so an anonymized name is gone from
       the next one.
+    - Added in S10 (2026-12-21): the same pass keeps pairs and opponents in the `all`
+      row, which grows with the players, never the games. Each player's Elo history
+      grows with their games, so it is kept in `history_cache`, one row per player: a
+      pass writes one row per player, and `/players/:id` reads the kept pass and that one
+      row. The triggers clear both tables. The last 20 games are a bounded query
+      (`game_players_player`, LIMIT 20), not part of the pass.
     - In the database, not the DO's memory: a DO evicted between views (a quiet league,
       or a member viewing once every few minutes) doesn't pass over the games again, and
       a rolled-back transaction takes back what it kept or cleared.
@@ -479,6 +507,21 @@ and the form re-renders with the errors next to the fields.
 - **Player page:** the standings row, Elo after each game (a table), partners (GP/W/L
   with each), opponents (W/L against each), and the last 20 games, all statuses
   visible to members.
+  - Settled in S10 (2026-12-21):
+    - The pairs table is on `/standings`, below the standings (it is left out with them
+      when nothing has counted). Each pair is named in name order ("Ada & Bo"). Pairs are
+      ranked by win % compared exactly, then +/-, then games, then name. When no pair has
+      3 games it says "No pair has played 3 games together yet."
+    - The kept pass holds every pair, however few games. The table shows pairs with 3 or
+      more, and a player's partners are the pairs they are in.
+    - Partners are listed by games together, then name. Opponents are listed by games
+      against, then name.
+    - The Elo history is newest first. Each row has the game (linked, with its time), W or
+      L, the change and the Elo after. The change is the difference of the rounded Elos,
+      so the column adds up to the Elo less 1000.
+    - The last 20 games are newest first by id, each with its status. Any player has a
+      page, removed ones included, named as in standings. An unknown id is a 404, "There
+      is no such player." `/players` links each name to the player's page.
 - **Seasons.** An admin starts a new season (name, 1–40 characters). It begins now, and
   new submissions take its id. Pending games keep the season they were submitted in.
   The season picker lists every season plus "All time"; the current season is the
@@ -529,8 +572,9 @@ and the form re-renders with the errors next to the fields.
   game_players, confirmations, audit_log }`.
   - Players are exported without `webauthn_user_id`.
   - Passkeys, sessions, invites, challenges, rate limits, `meta`, `setup_tokens` (added
-    in S5, 2026-12-19), `stats_cache` (added in S9, 2026-12-21: derived from the games)
-    and `schema_migrations` are never exported.
+    in S5, 2026-12-19), `stats_cache` (added in S9, 2026-12-21: derived from the games),
+    `history_cache` (added after S10, 2026-12-22: derived the same way) and
+    `schema_migrations` are never exported.
 - **Import.** Allowed only during `/setup` on an instance with no players, after the
   `SETUP_TOKEN` check.
   - The upload must be ≤ 5 MB with `format` and `version` exactly as expected (a newer
@@ -542,6 +586,10 @@ and the form re-renders with the errors next to the fields.
       game has `confirmed_at` exactly when it is confirmed or voided. A voided game has
       who voided it, when, and a reason. A disputed game has who disputed it. Reasons
       are at most 200 characters. Each confirmation is by one of the game's players.
+    - Added after S10 (2026-12-22): every timestamp is a whole number of ms from 0 to
+      the import time, except a game's `expires_at`, which is its `updated_at` + 7 days
+      as the app writes it. A JS `Date` holds no time past 8.64e15 ms, and a page that
+      formats one gets a 500 (S15's note).
   - Everything is inserted in one transaction, keeping the original ids.
   - The importer then picks which imported active player they are. That player is made
     admin and registers a passkey. Every other player has no passkey until an admin
@@ -771,7 +819,7 @@ device), plaintext tokens.
 | Other headers | `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`, and a `Permissions-Policy` that disables camera, mic and geolocation. `same-origin`, not `no-referrer`: under `no-referrer` browsers send `Origin: null` with a plain form POST, so the CSRF check refused every form (sign-out first); changed in S3, 2026-12-18. |
 | Authorization | Each route declares its access level, enforced and tested by walking the route table (§3.4). Participant, submitter and admin checks happen in the service layer, not only in the UI. |
 | Host confusion | Requests to other hosts get a 308 redirect (GET) or a 403. |
-| Abuse by a member | Open-game cap, body limits, rate limits on setup and invites. Standings read the game history only after the confirmed games change, not on every view, so reloading them doesn't use up the daily rows-read quota; confirming games still costs one pass each (added in S9, §3.7). |
+| Abuse by a member | Open-game cap, a daily cap of 50 games recorded or edited per player (added after S10, 2026-12-22; §3.5), body limits, rate limits on setup and invites. Standings read the game history only after the confirmed games change, not on every view, so reloading them doesn't use up the daily rows-read quota; confirming games still costs one pass each (added in S9, §3.7). |
 | Shared device | The service-worker cache holds member pages; sign-out clears every cache. |
 | Downgrade | A database newer than the code gets 503, never a write. |
 
@@ -928,6 +976,10 @@ real container instead.
 - A game is still pending at exactly `expires_at − 1 ms` and expired at `expires_at`.
 - Confirming an expired game gets 409. So does confirming a withdrawn one.
 - An 11th open game for the same submitter gets 429.
+- Added after S10 (2026-12-22): the 51st game a player records or edits in a UTC day gets
+  429 and writes nothing. A refused request (a form the rules refuse, a stale edit, the
+  open-game cap) doesn't count, the cap is per player, it lifts at midnight UTC and not
+  a millisecond before, and a clock turned back across midnight doesn't restart it.
 - A rules change leaves a pending game with its old `rules_id`. Editing that game
   revalidates it against the new rules.
 - An admin void needs a reason, removes the game from standings, and writes an audit
@@ -961,6 +1013,12 @@ real container instead.
   takes two players a side, a game becomes confirmed only with two a side (each side
   counted), no insert replaces a game, and a void that changes any other column is
   refused, each column tried in turn, as is any change to a voided game's void.
+- Added in S10 (2026-12-21): a repeat view of every member and admin GET route reads a
+  bounded number of rows, `/players/:id` included, and gives what a pass from scratch
+  gives. A pass writes one row per player, and so does the clear a confirmation makes. A
+  player's kept history that isn't what the pass writes for them is passed over again,
+  and one the pass wrote from a time JS reads imprecisely is reused. A player's last 20
+  games are read through `game_players_player`, with no scan or sort.
 
 **PWA**
 
@@ -983,8 +1041,8 @@ real container instead.
 **Export and import**
 
 - The export contains every listed table, and no passkey, session, invite, challenge,
-  `meta`, `setup_tokens`, `stats_cache` (added in S9, 2026-12-21) or `schema_migrations`
-  fields, and no `webauthn_user_id`.
+  `meta`, `setup_tokens`, `stats_cache` (added in S9, 2026-12-21), `history_cache`
+  (added after S10, 2026-12-22) or `schema_migrations` fields, and no `webauthn_user_id`.
 - An export → fresh import → export round trip is equal apart from `exported_at`.
 - Imported standings are identical.
 - Import is rejected when:
@@ -1002,7 +1060,9 @@ real container instead.
   - added after S8 (2026-12-20): a confirmed game lacks a player's confirmation at its
     revision, or a pending game has every player's;
   - added after S8 (2026-12-20): a dispute or void reason holds a bidi control, or
-    isn't as `parseReason` would store it.
+    isn't as `parseReason` would store it;
+  - added after S10 (2026-12-22): a timestamp is past the import time, such as a game's
+    `played_at`.
 - A rejected import leaves the database empty (transaction rollback).
 
 **Browser (Chromium smoke test, `npm run test:browser`)**
@@ -1329,7 +1389,7 @@ It does not build S1.
     - The nav bar links to `/standings`.
   - Done when: the tests pass, and `e2e.mjs` sees 1016/984 against both runtimes.
 
-- [ ] **S10: Player pages and pair standings** — the player page (stats row, Elo
+- [x] **S10: Player pages and pair standings** — the player page (stats row, Elo
   history table, partners, opponents, recent games) and a pairs table for pairs with 3
   or more games.
   - Depends on: S9
@@ -1365,7 +1425,67 @@ It does not build S1.
       `test/routes.test.ts` walks access levels.
   - Tests: "pairs appear only at 3 games", "pair order is irrelevant", "partner and
     opponent tables match the fixture", "elo history lists rating after each game"
+  - Notes from S10 (2026-12-21):
+    - Migration 10 adds `game_players_player (player_id, game_id)` for the last 20 games,
+      and `history_cache`. It recreates migration 9's three clearing triggers, with their
+      WHENs unchanged, so each one deletes from both tables.
+    - `TALLY_VERSION` is 2. The `all` row is `{version, players, pairs, opponents}`, each
+      list in id order. A history row is `{version, games: [{gameId, playedAt, won,
+      rating}]}`, in the order played. The pinned output covers both. Its pairs,
+      opponents and histories were worked out apart from `src/`.
+    - A history row is used only if it agrees with the player's entry in the kept pass:
+      as many games as they played, as many wins as they won, and their rating last.
+      Otherwise the whole pass runs again, since only a pass writes histories.
+    - Measured here with 1,000 games and 4 players:
+      - a pass reads about 10,000 rows and writes 6;
+      - a repeat `/standings` reads 14 rows, and a repeat `/players/1` reads 374 (its
+        last 20 games);
+      - the confirmation that clears the cache writes 12 rows, 5 of them the clear.
+        A trigger's DELETE counts in its statement's `rowsWritten`.
+      - The rows-read test now walks every non-public GET route.
+    - With 5,000 games and 20 players, the first `/standings` took 77 ms and `/players/1`
+      took 12 ms. The largest history row was 80 KB: 1,000 entries of 80 bytes. A test
+      holds an entry under 100 bytes.
+    - Found by S10's security review:
+      - The history check took `playedAt` as a safe integer. `games.played_at` has no
+        bound, and JS reads a value past 2^53 imprecisely, so an imported game could make
+        its players' pages pass over the games on every view. It now takes any whole
+        number. Tested by "a kept history is reused whatever times the games have".
+      - Accepted, not fixed: one history row over Cloudflare's 2 MB row cap would fail
+        `keep()`'s transaction. The kept pass would roll back with it, so every view
+        would pass over the games and answer 500. At 80 bytes an entry, that is about
+        26,000 games for one player, or 13,000 with S11's two entries a game. Compact
+        entries (arrays) would roughly double that.
+    - The index adds a row written per `game_players` row: 4 more per submission, about 8
+      more per edit.
+    - The middleware log test used `/players/<marker>` as a path no route matched. It now
+      checks that the route's pattern is logged, not the value, and `/nowhere/<marker>`
+      covers the unmatched path.
+    - `seedConfirmedGames` moved to `test/helpers/games.ts`, with `tableRows` and
+      `tableHeadings`, for `test/players.test.ts`.
+  - Added after S10 (2026-12-22), at the user's request: the daily cap (§3.5).
+    - S10's review found that nothing limited how often a member records and withdraws
+      games, or edits their own open game. One scripted member could use up the day's
+      rows written, and S10's index made each loop about a third dearer.
+    - `usedToday` and `countToday` in `src/auth/rate-limit.ts` keep the count.
+      `submitGame` and `editGame` check it before validation and count after their
+      writes, in the same transaction.
+    - Tested in `test/games.test.ts`, one behavior a test: the 51st recording and the
+      51st edit are refused, refused requests don't count, the cap is per player, it
+      lifts at midnight, and it carries on when the clock goes back. The edit form helper
+      moved to `test/helpers/games.ts`.
+    - The review found the first version failed open if the clock went back across
+      midnight, restarting the count. `usedToday` now treats a window that starts after
+      today as today's, and `countToday` keeps the later window.
+    - Not covered, and both predate S10: `POST /signin/options` is public and writes a
+      challenge row on every call, with no limit, so an anonymous script could use up the
+      same quota. `POST /invite/options` does the same for anyone holding a valid invite
+      link. Neither is fixed here: tracked in
+      [#18](https://github.com/beerdie-app/beerdie-app/issues/18), which measured about 4
+      rows written per sign-in call.
   - Done when: the tests pass, and the pages render for the e2e league.
+    - Both pass (2026-12-21). `e2e.mjs --phase full` checked the empty pairs table and
+      each player's page against `wrangler dev` and the scratch container.
 
 - [ ] **S11: Seasons** — admins start a named season. Games are tied to the season they
   were submitted in, and standings, pairs and player pages take a season picker with
@@ -1391,6 +1511,28 @@ It does not build S1.
       not cost a pass or write a row.
     - The pass's output changes, so bump `TALLY_VERSION` and update its pinned output.
     - The rows-read test covers each period, and switching between them.
+  - Note from S10 (2026-12-22):
+    - Link every player name to that player's page, keeping the season shown
+      (`/players/:id?season=`). That covers the standings and pairs tables, and the
+      partners and opponents on a player page. S10 left them as plain text so that the
+      season is added to each link once, here. Until then, the only link to a player's
+      page is on `/players`, so a removed player's page is reachable only by URL.
+      - S9's standings tests and `e2e.mjs`'s `standings()` read the name cells as plain
+        text. Move those matchers to the exact link markup, as S10 did for `/players`.
+      - Add the links to §3.8.
+    - The player page's Elo history has no bound: every game in the period. That was
+      about 1,000 rows for a regular in the 5,000-game test, and 12 ms to render.
+      - The current season is the default period (§3.7 "Seasons"), so the default table
+        holds one season's games, and "All time" has to be chosen.
+      - Leave it unpaginated. If it is ever needed, page it as the audit log does, 50 a
+        page.
+    - Have the `AFTER INSERT ON seasons` trigger (S9's note above) clear `history_cache`
+      as well as `stats_cache`, as migration 10's triggers on games clear both.
+      - It isn't needed for correctness: a new season changes no player's history, and
+        `keptStats` reads `stats_cache` first, so the pass that refills it rewrites both.
+      - It is for consistency, so no trigger leaves one cache cleared and the other
+        standing. It costs no extra rows: the next pass's `keep()` would delete those
+        history rows anyway.
   - Depends on: S10
   - Tests: "new season resets elo to 1000", "game submitted in season 1 and confirmed
     in season 2 counts in season 1", "all time spans seasons", "members cannot start
@@ -1440,9 +1582,10 @@ It does not build S1.
   material.
   - Depends on: S11, S12
   - Tests: "export includes every listed table", "export contains no passkey,
-    session, invite, challenge, meta, setup_tokens, stats_cache, schema_migrations or
-    user-handle fields" (`setup_tokens` added in S5, 2026-12-19; `stats_cache` in S9,
-    2026-12-21), "members cannot export"
+    session, invite, challenge, meta, setup_tokens, stats_cache, history_cache,
+    schema_migrations or user-handle fields" (`setup_tokens` added in S5, 2026-12-19;
+    `stats_cache` in S9, 2026-12-21; `history_cache` after S10, 2026-12-22), "members
+    cannot export"
   - Note from S9 (2026-12-21): `stats_cache` (migration 9) is the standings' last pass,
     derived from the games, so it is never exported (§3.9). It would be useless anyway:
     the import's first confirmed game clears it, and the first view after the import
@@ -1496,7 +1639,8 @@ It does not build S1.
     since SQLite passes a CHECK that evaluates to NULL. If that row became the current
     rules, `/admin` and the game form would 500 with no fix in the app.
     - SQLite can't change a CHECK without rebuilding the table, so add a migration
-      (version 10; S9 took 9, changed 2026-12-21) with three triggers on `rules`:
+      (the next free version: S9 took 9 and S10 took 10, and S11 and S14 may add their
+      own first; changed after S10, 2026-12-22) with three triggers on `rules`:
       - `BEFORE INSERT` refusing `sink_rule = 'points' AND sink_points IS NULL`;
       - `BEFORE UPDATE` and `BEFORE DELETE` refusing any change, so rows are immutable
         at the database level, not only because no code changes them.
@@ -1555,11 +1699,22 @@ It does not build S1.
         imprecisely, and S9's standings accept any whole id they are given.
     - Validation should refuse a file that would break them, with a message. As with
       migration 8's CHECKs (S6's note), a trigger would roll it back as a 500.
-    - Don't import or write `stats_cache`. Inserting confirmed games clears it, and on a
-      fresh instance clearing an empty table writes nothing, so the import pays no rows
-      written for it. The guards cost a few rows read per `game_players` row.
+    - Don't import or write `stats_cache`, or S10's `history_cache` (added after S10,
+      2026-12-22). Inserting confirmed games clears both, and on a fresh instance
+      clearing an empty table writes nothing, so the import pays no rows written for
+      them. The guards cost a few rows read per `game_players` row.
     - "Imported standings are identical" can compute standings inside the import's
       transaction: the kept row rolls back with a failed import.
+  - Note from S10 (2026-12-22): the import is the only writer of a timestamp the app
+    didn't take from its own clock, so it checks their range (§3.9).
+    - `formatTime` (`src/views/time.ts`) throws a `RangeError` above 8.64e15 ms, the
+      largest time a JS `Date` holds. A game with a `played_at` past that would make
+      every page that shows it a 500: the game page, the home page lists, and each of
+      its players' pages, whose Elo history shows when every game was played.
+    - So refuse every timestamp outside 0 to the import time, with a message. The
+      exception is `expires_at`, which must be `updated_at` + 7 days, as the app writes
+      it.
+    - Test: one rejection case for a `played_at` past the import time.
   - Depends on: S14, S5
   - Tests: "export → import → export round-trips", "imported standings are
     identical", each import rejection case in §5, "a rejected import leaves the

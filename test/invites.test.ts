@@ -335,10 +335,12 @@ it("members see the player list", async () => {
   const page = await league.fetch("/players", { headers: { Cookie: bo.cookie } });
   expect(page.status).toBe(200);
   const html = await page.text();
-  expect([...html.matchAll(/<li>([^<]*)<\/li>/g)].map((match) => match[1])).toEqual([
-    "Ada (admin)",
-    "bo",
-  ]);
+  // Each name links to the player's page (S10).
+  expect(
+    [...html.matchAll(/<li><a href="\/players\/(\d+)">([^<]*)<\/a>([^<]*)<\/li>/g)].map(
+      ([, id, name, mark]) => `${id} ${name}${mark}`,
+    ),
+  ).toEqual(["1 Ada (admin)", "2 bo"]);
   // Linked from the nav; the admin page only for admins.
   expect(html).toContain('<a href="/players">Players</a>');
   expect(html).not.toContain('href="/admin"');

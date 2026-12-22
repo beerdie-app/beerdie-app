@@ -219,6 +219,11 @@ export const editGameAction: Handler<AppEnv> = async (c) => {
   if (!result.ok && result.status === 400) {
     return renderForm(c, 400, values, result.errors, { gameId: id, revision });
   }
+  // The daily cap (§3.5): the form again, as entered, with why, as for a new game.
+  if (!result.ok && result.status === 429) {
+    const errors = [{ field: "form", message: result.error }];
+    return renderForm(c, 429, values, errors, { gameId: id, revision });
+  }
   return answer(c, id, result);
 };
 

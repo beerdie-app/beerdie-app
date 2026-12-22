@@ -2,6 +2,7 @@
 // and withdrawing it, and expiry. A game counts only once all four players have confirmed
 // its current revision. Also what the home page, the nav bar and a game's page show.
 import type { Actor } from "../admin/access";
+import { countToday, usedToday } from "../auth/rate-limit";
 import { sessionLive } from "../auth/session";
 import type { LeagueContext } from "../http/context";
 import {
@@ -21,6 +22,25 @@ export const GAME_TTL_MS = 7 * 86_400_000;
 // A submitter's open (pending or disputed) games (§3.13 #2).
 export const OPEN_GAME_CAP = 10;
 export const CAP_ERROR = `You have ${OPEN_GAME_CAP} games waiting for confirmation. Record another once one is confirmed, withdrawn or expired.`;
+// The games a player may record or edit in a UTC day (added after S10, 2026-12-22). A game
+// recorded writes 19 rows and an edit 23, and when the free plan's daily rows-written quota
+// runs out every write in the league stops until midnight UTC. Withdrawing, confirming and
+// rejecting are bounded by these: a game is withdrawn once, a confirmation repeated writes
+// nothing, and a reject needs a revision, which only recording or editing a game makes.
+export const DAILY_GAME_WRITES = 50;
+export const DAILY_CAP_ERROR = `You have recorded or edited ${DAILY_GAME_WRITES} games today, the most allowed in a day. Try again after midnight UTC.`;
+
+// The rate_limits bucket counting a player's recorded and edited games.
+function gameWrites(playerId: number): string {
+  return `games:${playerId}`;
+}
+
+// Whether the player has recorded or edited all the games they may today. Only a write
+// that succeeds counts (countToday, after it, in its transaction): a refusal or a form the
+// rules refuse writes no game and no count, only the expiry every request runs.
+function dailyCapReached(sql: SqlStorage, playerId: number, now: number): boolean {
+  return usedToday(sql, gameWrites(playerId), now) >= DAILY_GAME_WRITES;
+}
 
 export type GameStatus = "pending" | "disputed" | "confirmed" | "expired" | "withdrawn" | "voided";
 
@@ -60,7 +80,7 @@ export type SubmitResult =
 export type GameActionResult =
   | { ok: true }
   | { ok: false; status: 400; errors: FieldError[] }
-  | { ok: false; status: 401 | 403 | 404 | 409; error: string };
+  | { ok: false; status: 401 | 403 | 404 | 409 | 429; error: string };
 
 export interface RulesRow extends Record<string, SqlStorageValue> {
   id: number;
@@ -185,6 +205,33 @@ export const RECENT_PLAYERS_SQL = `SELECT game_players.game_id, game_players.pla
   WHERE game_players.game_id IN (${RECENT_GAME_IDS})
   ORDER BY players.display_name_key, players.id`;
 
+// How many of a player's games their page lists.
+export const PLAYER_GAMES = 20;
+
+// A player's latest games of any status, newest first (§3.7 "Player page"). A player's
+// games pile up for good, and anyone can add to them by recording and withdrawing games
+// that name them, so these walk game_players_player backwards from the newest, with no
+// sort, and stop at 20. CROSS JOIN keeps that order. Each binds the player as ?1, and
+// test/migrations.test.ts checks each plan.
+const PLAYER_GAME_IDS = `SELECT game_id FROM game_players WHERE player_id = ?1
+  ORDER BY game_id DESC LIMIT ${PLAYER_GAMES}`;
+
+export const PLAYER_GAMES_SQL = `SELECT games.id, games.status, games.revision, games.score_a,
+    games.score_b, games.played_at, submitter.display_name AS submitted_by,
+    NULL AS disputed_by
+  FROM game_players AS mine
+  CROSS JOIN games ON games.id = mine.game_id
+  CROSS JOIN players AS submitter ON submitter.id = games.submitted_by
+  WHERE mine.player_id = ?1
+  ORDER BY mine.game_id DESC LIMIT ${PLAYER_GAMES}`;
+
+// Everyone in those games. The list shows each game's status, not who has confirmed it.
+export const PLAYER_GAME_PLAYERS_SQL = `SELECT game_players.game_id, game_players.player_id,
+    game_players.team, players.display_name, NULL AS confirmed_revision
+  FROM game_players JOIN players ON players.id = game_players.player_id
+  WHERE game_players.game_id IN (${PLAYER_GAME_IDS})
+  ORDER BY players.display_name_key, players.id`;
+
 // Which of the chosen players are active. At most four ids, so four placeholders.
 function activeAmong(sql: SqlStorage, ids: readonly number[]): Set<number> {
   if (ids.length === 0) return new Set();
@@ -248,6 +295,9 @@ export function submitGame(league: LeagueContext, actor: Actor, input: GameInput
     if (openGameCount(sql, actor.id) >= OPEN_GAME_CAP) {
       return { ok: false, status: 429, error: CAP_ERROR };
     }
+    if (dailyCapReached(sql, actor.id, now)) {
+      return { ok: false, status: 429, error: DAILY_CAP_ERROR };
+    }
     const { id: rulesId, rules } = currentRules(sql);
     const result = validateGame(input, rules, {
       submitterId: actor.id,
@@ -273,6 +323,7 @@ export function submitGame(league: LeagueContext, actor: Actor, input: GameInput
       .one();
     insertLineup(sql, id, input);
     recordConfirmation(sql, id, actor.id, 1, now);
+    countToday(sql, gameWrites(actor.id), now);
     return { ok: true, id };
   });
 }
@@ -440,6 +491,9 @@ export function editGame(
     const closed = closedReason(game.status);
     if (closed !== null) return conflict(closed);
     if (revision !== game.revision) return conflict(STALE);
+    if (dailyCapReached(sql, actor.id, now)) {
+      return { ok: false, status: 429, error: DAILY_CAP_ERROR };
+    }
     const { id: rulesId, rules } = currentRules(sql);
     const result = validateGame(input, rules, {
       submitterId: actor.id,
@@ -467,6 +521,7 @@ export function editGame(
     );
     insertLineup(sql, game.id, input);
     recordConfirmation(sql, game.id, actor.id, next, now);
+    countToday(sql, gameWrites(actor.id), now);
     return { ok: true };
   });
 }
@@ -587,6 +642,14 @@ export function recentResults(sql: SqlStorage): GameSummary[] {
   return summaries(
     sql.exec<SummaryRow>(RECENT_RESULTS_SQL).toArray(),
     sql.exec<ParticipantRow>(RECENT_PLAYERS_SQL),
+  ).map(({ summary }) => summary);
+}
+
+// A player's latest games, every status, newest first, for their page. Expiry has run.
+export function playerGames(sql: SqlStorage, playerId: number): GameSummary[] {
+  return summaries(
+    sql.exec<SummaryRow>(PLAYER_GAMES_SQL, playerId).toArray(),
+    sql.exec<ParticipantRow>(PLAYER_GAME_PLAYERS_SQL, playerId),
   ).map(({ summary }) => summary);
 }
 
