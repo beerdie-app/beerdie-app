@@ -2,7 +2,6 @@ import { type GameDetail, type GameSummary, isOpen } from "../games/service";
 import {
   describeRules,
   type FieldError,
-  MAX_REASON_LENGTH,
   MAX_SCORE,
   MAX_SINKS,
   type Rules,
@@ -379,6 +378,8 @@ export function GamePage({
         </form>
       )}
       {canReject && (
+        // No maxlength, as on the void form below: browsers count UTF-16 units, so it
+        // would refuse 200 emoji the server accepts.
         <form method="post" action={`/games/${game.id}/reject`}>
           <input type="hidden" name="revision" value={revision} />
           <p>
@@ -387,7 +388,6 @@ export function GamePage({
               name="reason"
               id="reason"
               type="text"
-              maxlength={MAX_REASON_LENGTH}
               value={reason}
               aria-invalid={reasonError === undefined ? undefined : "true"}
               aria-describedby={reasonError === undefined ? undefined : "reason-error"}

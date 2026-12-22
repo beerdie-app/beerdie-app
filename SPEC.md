@@ -1760,7 +1760,9 @@ It does not build S1.
       13. The test bounds what the void writes as it bounds a confirmation.
     - The reason box has `required` and no `maxlength`, as S11's season name box: browsers
       count UTF-16 units, so `maxlength="200"` would refuse 200 emoji the server takes.
-      The reject form's box still has `maxlength` (since S8).
+      The reject form's box had `maxlength` from S8 until after S12 (2026-12-22), when it
+      was removed with a test, "the reject reason box takes as long a reason as the
+      server does".
     - S9's "only confirmed games count" and the rows-read test now void through the form.
       `test/players.test.ts` still writes a voided game with SQL, as seeded history. The
       daily-bound tests seed their confirmed games with `seedConfirmedGames`; the voids
