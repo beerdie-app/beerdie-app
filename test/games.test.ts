@@ -5,6 +5,7 @@ import { runInDurableObject } from "cloudflare:test";
 import { expect, it } from "vitest";
 import { submitGame } from "../src/games/service";
 import {
+  edit,
   expectRedirect,
   get,
   IDS,
@@ -12,6 +13,7 @@ import {
   selectOptions,
   submit,
   waitingBadge,
+  withdraw,
 } from "./helpers/games";
 import {
   DAY,
@@ -108,6 +110,138 @@ it("11th open game is 429", async () => {
     { submitted_by: 1, games: 10 },
     { submitted_by: 2, games: 1 },
   ]);
+});
+
+// Added after S10 (2026-12-22): a game recorded writes 19 rows and an edit 23, and when the
+// free plan's daily rows-written quota runs out every write in the league stops until
+// midnight UTC. So a player records or edits at most 50 games a UTC day (§3.5 "Daily cap").
+// Withdrawing, confirming and rejecting are bounded by those.
+const DAILY_CAP =
+  "You have recorded or edited 50 games today, the most allowed in a day. Try again after midnight UTC.";
+
+// Records and edits `count` games (2 to 50) as the player, in a league with no games yet:
+// game 1, edited up to 24 times, then new games, each withdrawn to stay under the
+// open-game cap. Both kinds, so every test of the cap sees them share it.
+async function recordAndEdit(league: TestLeague, cookie: string, count: number) {
+  await expectRedirect(await submit(league, cookie), "/");
+  const edits = Math.min(24, count - 1);
+  for (let revision = 1; revision <= edits; revision++) {
+    await expectRedirect(await edit(league, cookie, 1, revision), "/games/1");
+  }
+  for (let id = 2; id <= count - edits; id++) {
+    await expectRedirect(await submit(league, cookie), "/");
+    await expectRedirect(await withdraw(league, cookie, id), `/games/${id}`);
+  }
+}
+
+// How many games there are, game 1's revision, and what Ada has used of her daily cap.
+function capState(league: TestLeague) {
+  return league.query(
+    `SELECT (SELECT COUNT(*) FROM games) AS games,
+       (SELECT revision FROM games WHERE id = 1) AS revision,
+       (SELECT count FROM rate_limits WHERE bucket = 'games:1') AS used`,
+  );
+}
+
+it("a player's 51st game recorded in a UTC day is 429 and writes nothing", async () => {
+  const { league, admin } = await leagueWithPlayers(["Bo", "Cy", "Di"]);
+  await recordAndEdit(league, admin.cookie, 50);
+  expect(await capState(league)).toEqual([{ games: 26, revision: 25, used: 50 }]);
+
+  const recorded = await submit(league, admin.cookie);
+  expect(recorded.status).toBe(429);
+  expect(await recorded.text()).toContain(DAILY_CAP);
+  expect(await capState(league)).toEqual([{ games: 26, revision: 25, used: 50 }]);
+});
+
+it("a player's 51st edit in a UTC day is 429, on the edit form, and writes nothing", async () => {
+  const { league, admin } = await leagueWithPlayers(["Bo", "Cy", "Di"]);
+  await recordAndEdit(league, admin.cookie, 50);
+
+  const edited = await edit(league, admin.cookie, 1, 25);
+  expect(edited.status).toBe(429);
+  const form = await edited.text();
+  expect(form).toContain(DAILY_CAP);
+  expect(form).toContain('<form method="post" action="/games/1/edit">');
+  expect(await capState(league)).toEqual([{ games: 26, revision: 25, used: 50 }]);
+});
+
+it("a refused recording or edit doesn't count toward the daily cap", async () => {
+  const { league, admin } = await leagueWithPlayers(["Bo", "Cy", "Di"]);
+  const notWonBy2 = { b1Points: "4", scoreB: "6" };
+  await expectRedirect(await submit(league, admin.cookie), "/");
+  // A form the rules refuse, recorded or as an edit.
+  for (const refused of [
+    await submit(league, admin.cookie, notWonBy2),
+    await edit(league, admin.cookie, 1, 1, notWonBy2),
+  ]) {
+    expect(refused.status).toBe(400);
+    await refused.arrayBuffer();
+  }
+  // An edit of a revision that is no longer current.
+  await expectRedirect(await edit(league, admin.cookie, 1, 1), "/games/1");
+  const stale = await edit(league, admin.cookie, 1, 1);
+  expect(stale.status).toBe(409);
+  await stale.arrayBuffer();
+  // A game past the open-game cap.
+  for (let game = 2; game <= 10; game++) {
+    await expectRedirect(await submit(league, admin.cookie), "/");
+  }
+  const eleventh = await submit(league, admin.cookie);
+  expect(eleventh.status).toBe(429);
+  expect(await eleventh.text()).toContain("You have 10 games waiting for confirmation.");
+
+  // Only the 10 games recorded and the one edit count.
+  expect(await capState(league)).toEqual([{ games: 10, revision: 2, used: 11 }]);
+});
+
+it("the daily cap is per player", async () => {
+  const { league, admin, players } = await leagueWithPlayers(["Bo", "Cy", "Di"]);
+  await recordAndEdit(league, admin.cookie, 50);
+
+  await expectRedirect(await submit(league, players.Bo.cookie), "/");
+  expect(
+    await league.query(
+      "SELECT bucket, count FROM rate_limits WHERE bucket LIKE 'games:%' ORDER BY bucket",
+    ),
+  ).toEqual([
+    { bucket: "games:1", count: 50 },
+    { bucket: "games:2", count: 1 },
+  ]);
+});
+
+it("the daily cap lifts at midnight UTC", async () => {
+  const { league, admin } = await leagueWithPlayers(["Bo", "Cy", "Di"]);
+  await recordAndEdit(league, admin.cookie, 50);
+  const midnight = Date.UTC(2026, 11, 18);
+
+  league.clock.now = midnight - 1;
+  const late = await submit(league, admin.cookie);
+  expect(late.status).toBe(429);
+  expect(await late.text()).toContain(DAILY_CAP);
+  league.clock.now = midnight;
+  await expectRedirect(await submit(league, admin.cookie), "/");
+  expect(
+    await league.query("SELECT count, window_start FROM rate_limits WHERE bucket = 'games:1'"),
+  ).toEqual([{ count: 1, window_start: midnight }]);
+});
+
+// The clock is the platform's, but if it ever goes back across midnight the count must
+// carry on rather than restart: a cap that fails open would allow a second 50 in one day.
+it("a clock turned back across midnight UTC carries on the daily count", async () => {
+  const { league, admin } = await leagueWithPlayers(["Bo", "Cy", "Di"]);
+  const midnight = Date.UTC(2026, 11, 18);
+  league.clock.now = midnight + MINUTE;
+  await recordAndEdit(league, admin.cookie, 49);
+
+  league.clock.now = midnight - MINUTE;
+  await expectRedirect(await submit(league, admin.cookie), "/");
+  const after = await submit(league, admin.cookie);
+  expect(after.status).toBe(429);
+  expect(await after.text()).toContain(DAILY_CAP);
+  expect(
+    await league.query("SELECT count, window_start FROM rate_limits WHERE bucket = 'games:1'"),
+  ).toEqual([{ count: 50, window_start: midnight }]);
 });
 
 it("pending game appears in the other three's waiting list and badge", async () => {

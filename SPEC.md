@@ -152,7 +152,7 @@ browser ──HTTPS──▶ Worker entry (src/index.ts)
 | `game_players` | (`game_id`, `player_id`) PK, `team` (`A`/`B`), `points`, `sinks` |
 | `confirmations` | (`game_id`, `player_id`) PK, `revision`, `confirmed_at` |
 | `audit_log` | `id` PK, `at`, `actor_id`, `action`, `target`, `detail` (JSON, no secrets) — added in S5: `actor_id` is NULL for a recovery (the setup-token holder, not a player); `target` is `player:<id>` or `invite:<id>` (or `rules:<id>` for a rules change, added in S7, 2026-12-19); `detail` holds no names, which are looked up when the log is shown, so an anonymized player's never returns |
-| `rate_limits` | `bucket` PK, `window_start`, `count` |
+| `rate_limits` | `bucket` PK, `window_start`, `count` — the global failure limits (`setup`, `invite`) and, added after S10 (2026-12-22), each player's games recorded or edited today (`games:<id>`, `window_start` at midnight UTC; §3.5 "Daily cap") |
 | `stats_cache` | `period` PK (`all`; seasons from S11), `tally` (JSON) — added in S9 (2026-12-21): the standings' last pass over the confirmed games, by player id, with no names, tagged with the version of the code that made it. Triggers clear the table whenever the confirmed games change (§3.7). Derived data: not exported |
 | `history_cache` | `player_id` PK, `history` (JSON) — added in S10 (2026-12-21): each player's Elo after each confirmed game, from the same pass as `stats_cache` and tagged with the same version, one row per player. The same triggers clear it with `stats_cache` (migration 10). Derived data: not exported or imported |
 | `setup_tokens` | `token_hash` BLOB PK — added in S5 (2026-12-19): the hash of every `SETUP_TOKEN` that setup or a recovery has used, so a used token never reopens `/setup` (§3.4). Migration 7 copies in an existing league's `meta.setup_token_hash` |
@@ -310,6 +310,27 @@ pending|disputed ──(now ≥ expires_at)──▶ expired
     rules are attached.
 - **Open-game cap.** A submitter can have at most 10 open (`pending` + `disputed`)
   games. The 11th submission gets 429 with a message.
+- **Daily cap** (added after S10, 2026-12-22, at the user's request). A player can record
+  or edit at most 50 games in a UTC day. The 51st submission or edit gets 429, and the
+  form comes back with "You have recorded or edited 50 games today, the most allowed in a
+  day. Try again after midnight UTC."
+  - Why: a game recorded writes 19 rows and an edit 23 (measured after S10). A
+    record-and-withdraw loop could use up the free plan's 100,000 rows written a day,
+    which stops every write in the league until midnight UTC. 50 a day is at most about
+    1,150 rows per player.
+  - Only a write that succeeds counts. A refusal (a stale revision, a closed game, the
+    open-game cap) or a form the rules refuse writes no game and no count, only the
+    expiry every request runs, which writes each game at most once.
+  - The window starts at midnight UTC, when Cloudflare's daily quotas reset. A window
+    from first use could allow 100 in one quota day. The count lives in `rate_limits`,
+    one bucket per player (`games:<id>`).
+  - If the clock ever goes back across midnight, the count carries on rather than
+    restarting: a window that starts after today still counts as today's. The cap fails
+    closed: the player's writes share that window's count until the clock catches up
+    with it, a day for a step back across midnight, longer if the clock ran days ahead.
+  - Withdrawing, confirming and rejecting aren't counted, because those caps bound them:
+    a game is withdrawn once, a repeated confirmation writes nothing, and a reject needs
+    a revision, which only recording or editing a game makes.
 - **Confirming.**
   - Only participants who haven't confirmed yet, and only while the game is `pending`.
   - The request carries `revision`. If it doesn't match, the response is 409 "this game
@@ -793,7 +814,7 @@ device), plaintext tokens.
 | Other headers | `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`, and a `Permissions-Policy` that disables camera, mic and geolocation. `same-origin`, not `no-referrer`: under `no-referrer` browsers send `Origin: null` with a plain form POST, so the CSRF check refused every form (sign-out first); changed in S3, 2026-12-18. |
 | Authorization | Each route declares its access level, enforced and tested by walking the route table (§3.4). Participant, submitter and admin checks happen in the service layer, not only in the UI. |
 | Host confusion | Requests to other hosts get a 308 redirect (GET) or a 403. |
-| Abuse by a member | Open-game cap, body limits, rate limits on setup and invites. Standings read the game history only after the confirmed games change, not on every view, so reloading them doesn't use up the daily rows-read quota; confirming games still costs one pass each (added in S9, §3.7). |
+| Abuse by a member | Open-game cap, a daily cap of 50 games recorded or edited per player (added after S10, 2026-12-22; §3.5), body limits, rate limits on setup and invites. Standings read the game history only after the confirmed games change, not on every view, so reloading them doesn't use up the daily rows-read quota; confirming games still costs one pass each (added in S9, §3.7). |
 | Shared device | The service-worker cache holds member pages; sign-out clears every cache. |
 | Downgrade | A database newer than the code gets 503, never a write. |
 
@@ -950,6 +971,10 @@ real container instead.
 - A game is still pending at exactly `expires_at − 1 ms` and expired at `expires_at`.
 - Confirming an expired game gets 409. So does confirming a withdrawn one.
 - An 11th open game for the same submitter gets 429.
+- Added after S10 (2026-12-22): the 51st game a player records or edits in a UTC day gets
+  429 and writes nothing. A refused request (a form the rules refuse, a stale edit, the
+  open-game cap) doesn't count, the cap is per player, it lifts at midnight UTC and not
+  a millisecond before, and a clock turned back across midnight doesn't restart it.
 - A rules change leaves a pending game with its old `rules_id`. Editing that game
   revalidates it against the new rules.
 - An admin void needs a reason, removes the game from standings, and writes an audit
@@ -1431,6 +1456,24 @@ It does not build S1.
       covers the unmatched path.
     - `seedConfirmedGames` moved to `test/helpers/games.ts`, with `tableRows` and
       `tableHeadings`, for `test/players.test.ts`.
+  - Added after S10 (2026-12-22), at the user's request: the daily cap (§3.5).
+    - S10's review found that nothing limited how often a member records and withdraws
+      games, or edits their own open game. One scripted member could use up the day's
+      rows written, and S10's index made each loop about a third dearer.
+    - `usedToday` and `countToday` in `src/auth/rate-limit.ts` keep the count.
+      `submitGame` and `editGame` check it before validation and count after their
+      writes, in the same transaction.
+    - Tested in `test/games.test.ts`, one behavior a test: the 51st recording and the
+      51st edit are refused, refused requests don't count, the cap is per player, it
+      lifts at midnight, and it carries on when the clock goes back. The edit form helper
+      moved to `test/helpers/games.ts`.
+    - The review found the first version failed open if the clock went back across
+      midnight, restarting the count. `usedToday` now treats a window that starts after
+      today as today's, and `countToday` keeps the later window.
+    - Not covered, and both predate S10: `POST /signin/options` is public and writes a
+      challenge row on every call, with no limit, so an anonymous script could use up the
+      same quota. `POST /invite/options` does the same for anyone holding a valid invite
+      link. Neither is fixed here.
   - Done when: the tests pass, and the pages render for the e2e league.
     - Both pass (2026-12-21). `e2e.mjs --phase full` checked the empty pairs table and
       each player's page against `wrangler dev` and the scratch container.

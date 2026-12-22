@@ -58,6 +58,20 @@ export function withdraw(league: TestLeague, cookie: string, gameId: number) {
   return league.fetch(`/games/${gameId}/withdraw`, formPost({}, cookie));
 }
 
+// The edit form, as a browser posts it, with the revision it showed.
+export function edit(
+  league: TestLeague,
+  cookie: string,
+  gameId: number,
+  revision: number,
+  fields: Record<string, string> = {},
+) {
+  return league.fetch(
+    `/games/${gameId}/edit`,
+    gameForm({ revision: String(revision), ...fields }, cookie),
+  );
+}
+
 export function get(league: TestLeague, path: string, cookie: string): Promise<Response> {
   return league.fetch(path, { headers: { Cookie: cookie } });
 }

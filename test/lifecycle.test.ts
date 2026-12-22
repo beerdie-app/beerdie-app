@@ -9,8 +9,8 @@ import { confirmGame, editGame, rejectGame, withdrawGame } from "../src/games/se
 import type { GameInput } from "../src/games/validate";
 import {
   confirm,
+  edit,
   expectRedirect,
-  gameForm,
   get,
   reject,
   section,
@@ -56,21 +56,6 @@ const EIGHT_SIX_INPUT: GameInput = {
     b2: { playerId: 4, points: 3, sinks: 0 },
   },
 };
-
-// The edit form, as a browser posts it, with the revision it showed. The confirm, reject
-// and withdraw forms are in ./helpers/games.
-function edit(
-  league: TestLeague,
-  cookie: string,
-  gameId: number,
-  revision: number,
-  fields: Record<string, string> = {},
-) {
-  return league.fetch(
-    `/games/${gameId}/edit`,
-    gameForm({ revision: String(revision), ...fields }, cookie),
-  );
-}
 
 async function gamePage(league: TestLeague, gameId: number, cookie: string): Promise<string> {
   const response = await get(league, `/games/${gameId}`, cookie);
