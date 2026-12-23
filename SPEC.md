@@ -744,14 +744,23 @@ and the form re-renders with the errors next to the fields.
     into the league's own Git account as a new repo, not a fork, and provisions the DO
     from `wrangler.jsonc`, whose `migrations` include `new_sqlite_classes: ["League"]`.
   - It prompts for the secret named in `.dev.vars.example` (`SETUP_TOKEN=`; name only).
-  - To update, follow `docs/self-hosting.md`: `git remote add upstream …`,
-    `git pull --ff-only upstream main`, `git push`. Workers Builds then redeploys.
+  - To update, follow `docs/self-hosting.md`, which moves the copy from release tag to
+    release tag (the same `vX.Y.Z` the Docker image carries), never to `main` as it is.
+    The steps are `git remote add upstream …` once, then for each update
+    `git fetch upstream --tags`, `git merge --ff-only vX.Y.Z` and `git push`, after an
+    export. Workers Builds then redeploys. A fast-forward can't go back, so naming an older
+    release changes nothing. Changed at the user's request, 2026-12-23: S16 had first
+    written the steps with `main`.
   - The Deploy flow's copy shares no history with this repo, so the first update resets
-    the copy to upstream once (`git reset --hard upstream/main`,
-    `git push --force-with-lease origin main`, after an export). Several projects report
-    this; it is still to be confirmed on the manual Deploy run. The reset should be safe,
-    since Cloudflare documents that Workers Builds overrides the Worker name, and the DO
-    keeps no IDs in the repo. Decided with the user in S16 (2026-12-23).
+    it once (`git reset --hard vX.Y.Z`, `git push --force-with-lease origin main`, after
+    an export). Several projects report this; it is still to be confirmed on the manual
+    Deploy run (§6).
+    - The copy is `main` as it was that day, so the reset goes to a release published
+      after it. An older one could find the database newer than itself and refuse to
+      serve; if none is newer yet, the league waits.
+    - The reset should be safe: Cloudflare documents that Workers Builds overrides the
+      Worker name, and the DO keeps no IDs in the repo.
+    - Decided with the user in S16 (2026-12-23).
 - **Docker.**
   - `docker-compose.yml` runs `ghcr.io/<owner>/beerdie-app:<version>` with the `/data`
     volume and the `SETUP_TOKEN` and `PUBLIC_ORIGIN` env vars.
@@ -1441,7 +1450,22 @@ npm run verify        # runs scripts/verify.sh
 
 - Click the Deploy button on a test Cloudflare account. Run
   `node scripts/e2e.mjs --base https://<worker>.<sub>.workers.dev --phase full`
-  yourself, entering the setup token at its prompt.
+  yourself, entering the setup token at its prompt. The same run checks:
+  - that the Deploy page prompts for `SETUP_TOKEN`, with its description from
+    `package.json`;
+  - that the build passes on Workers Builds' default Node 24 and npm 10. If it doesn't,
+    try `.node-version` (or `NODE_VERSION`) set to 26 first;
+  - once a release is tagged, `docs/self-hosting.md`'s Cloudflare updates. The first one
+    resets the copy to a release tag, and a later one fast-forwards it to the next. This
+    confirms the copy shares no history, and that Workers Builds deploys after the reset
+    brings back this repo's Worker name.
+
+  Moved here from S16's Done-when on 2026-12-23, as were the prompt and update checks.
+- Through Cloudflare Tunnel and Tailscale Serve, each set up as `docs/self-hosting.md`
+  says, run `node scripts/e2e.mjs --base https://<the proxy's address> --phase health`.
+  A rewritten `Host` fails it, because `/health` then answers 308. Both need accounts.
+  Caddy was run this way in S16, with `tls internal`. Moved here from S16's Done-when on
+  2026-12-23.
 - Walk through the PWA checklist in `docs/self-hosting.md` on a phone, and its badge
   item where a browser supports one (desktop Chrome or Edge, at least). This run was
   S13's Done-when until 2026-12-23, when it moved here.
@@ -2379,7 +2403,7 @@ It does not build S1.
       from step 4, on a second container with a fresh volume and its own token, as done
       here by hand.
 
-- [ ] **S16: Distribution and end-to-end verification** — `npm run verify` passes. This
+- [x] **S16: Distribution and end-to-end verification** — `npm run verify` passes. This
   slice includes:
   - the README Deploy button;
   - `.dev.vars.example` (added early, 2026-12-22, so the secret rules could point at
@@ -2460,6 +2484,14 @@ It does not build S1.
     Deploy-button run passes, and `e2e.mjs --phase health` passes through each HTTPS
     recipe. That last check is manual, since Tunnel and Serve need accounts. A
     rewritten `Host` fails it, because `/health` then answers 308.
+    - Changed 2026-12-23, at the user's request: the Deploy-button run and the
+      Tunnel and Serve checks moved to §6 "Manual", as S13's phone checklist did. §6
+      already ran the Deploy button before archiving. It now also checks the
+      `SETUP_TOKEN` prompt, the build on Node 24 and the update steps, and runs
+      `--phase health` through Tunnel and Serve. Both need accounts. Caddy, which needs
+      none, passed here.
+    - The rest passes (2026-12-23): `npm run verify` exits 0, its output shown in the
+      session, and `test/distribution.test.ts`.
   - Notes from S16 (2026-12-23):
     - Decided with the user (the "Decide before building `after-restart`" item above):
       - `full` keeps the four session cookies in the state file only when `--base` is
@@ -2479,8 +2511,15 @@ It does not build S1.
       sessions still land on the home page. It compares the standings as S11's note asks
       (`expectFullStandings`, shared with `import`).
     - Decided with the user: the Cloudflare update steps (§3.10). `docs/self-hosting.md`
-      resets the Deploy flow's copy to upstream once, then uses
-      `git pull --ff-only upstream main`.
+      resets the Deploy flow's copy once, to a release published after the deploy. From
+      then on it fast-forwards from release tag to release tag (`git fetch upstream
+      --tags`, `git merge --ff-only vX.Y.Z`), never to `main`; changed to tags at the
+      user's request the same day.
+      - Tried in a scratch repo, with a copy that has no shared history. The first
+        merge refuses ("unrelated histories"); a merge to a fetched annotated tag
+        fast-forwards, with no merge commit; one to an older tag is "Already up to date".
+      - The force push wasn't run: the repo's guard hook blocks every force push, a
+        scratch remote included.
     - `verify.sh`:
       - It builds the image through `docker/compose.scratch.yml` and runs each container
         step as compose project `beerdie-verify` (§6 step 2).
@@ -2528,18 +2567,15 @@ It does not build S1.
         keeps the files' 0644), `--force-with-lease`, an export before the reset, the
         reset's claim hedged until a real run confirms it, and the PWA HTTP item kept off
         the real league.
-    - Left for the user to decide, from that review:
-      - Cloudflare updates take `main` as it is, while Docker takes tagged releases.
-        Following tags (`git merge --ff-only v0.2.0`) would change §3.10.
-      - Build provenance (`actions/attest-build-provenance`) needs `id-token: write`,
-        which `.claude/rules/ci.md` reserves for cloud OIDC.
-    - For the manual Deploy run: Workers Builds defaults to Node 24 and npm 10, not 26
-      and 11, and `engines` doesn't change that. The build should work on 24, since it
-      only runs `scripts/build-assets.mjs` and wrangler. If it fails, try
+    - From that review:
+      - The user decided that Cloudflare leagues follow release tags, as Docker leagues
+        do (the note above).
+      - Still open: build provenance (`actions/attest-build-provenance`) needs
+        `id-token: write`, which `.claude/rules/ci.md` reserves for cloud OIDC.
+    - For the Deploy run in §6 "Manual": Workers Builds defaults to Node 24 and npm 10,
+      not 26 and 11, and `engines` doesn't change that. The build should work on 24,
+      since it only runs `scripts/build-assets.mjs` and wrangler. If it fails, try
       `.node-version` (or `NODE_VERSION`) set to 26 first.
-    - Left open, so the box stays unticked: the manual parts of Done-when. Those are the
-      Deploy-button run (its `SETUP_TOKEN` prompt and the update steps) and
-      `--phase health` through Cloudflare Tunnel and Tailscale Serve.
 
 - [ ] **Final: Verify the spec is fully implemented** — every item in this spec is
   checked against the code, with evidence, and the results recorded below.

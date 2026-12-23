@@ -12,7 +12,9 @@
 # below (the tag is on main, the version is new) catch mistakes, not an attacker.
 #
 # To release: bump the image tag in docker-compose.yml, merge, then tag that merge on main
-# (v0.2.0, say) and push the tag.
+# (v0.2.0, say) and push the tag. Docker leagues run the image tagged 0.2.0, and Cloudflare
+# leagues fast-forward their copy to the tag (docs/self-hosting.md). Each release must be on
+# main so that it is a fast-forward from the one before.
 name: release
 
 on:

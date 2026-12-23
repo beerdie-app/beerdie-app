@@ -35,8 +35,10 @@ exporting it and importing it into a new deployment, and every player enrolls ag
 
 ### Updating
 
-Your copy is a repository of its own. Updates come from this one. Clone your copy, and add
-this repository as a remote once:
+Updates come as releases: tags such as `v0.2.0` on this repository, the same versions as
+the Docker images. The [tags page](https://github.com/beerdie-app/beerdie-app/tags) lists
+them. Your copy is a repository of its own, so clone it and add this repository as a
+remote, once:
 
 ```sh
 git clone <your copy's URL>
@@ -44,32 +46,42 @@ cd <your copy>
 git remote add upstream https://github.com/beerdie-app/beerdie-app.git
 ```
 
-Then, for each update:
+For each update, fetch the releases and see which is the newest:
 
 ```sh
-git pull --ff-only upstream main
+git fetch upstream --tags
+git tag --list 'v*' --sort=-v:refname | head -n 1
+```
+
+Take an export from the admin page. Then move your copy to that release (`v0.2.0` here) and
+push it:
+
+```sh
+git merge --ff-only v0.2.0
 git push
 ```
 
 Workers Builds sees the push and deploys it. The league's data stays: it lives in the
 Durable Object, not in the repository. Database changes apply on the first request after the
-deploy, and there is no going back to an older version afterwards. Take an export from the
-admin page before you update.
+deploy, and there is no going back to an older version afterwards. That's why the export
+comes first. `--ff-only` only moves forward, so naming an older release changes nothing.
 
-**The first time**, `git pull` will probably refuse with "refusing to merge unrelated
-histories" (or "Not possible to fast-forward"). That happens because the Deploy button copies
-the files into a new repository without this one's history. If you haven't changed anything
-in your copy, take an export from the admin page, then give your copy this repository's
-history, once:
+**The first time**, `git merge` will probably refuse with "refusing to merge unrelated
+histories". That happens because the Deploy button copies the files into a new repository,
+without this one's history. It copies `main` as it was that day, not a release.
+
+So the first time, pick a release published *after* the day you clicked Deploy. An older one
+could find the database newer than itself, and refuse to serve until you update again. If no
+release is newer yet, wait for the next one. Then, if you haven't changed anything in your
+copy, take an export and give your copy that release's history, once:
 
 ```sh
-git fetch upstream
-git reset --hard upstream/main
+git reset --hard v0.2.0
 git push --force-with-lease origin main
 ```
 
-From then on, the two update commands above work. The reset discards any changes of your
-own, so if you made some, keep a copy of them first. It also brings back this repository's
+From then on, the update steps above work. The reset discards any changes of your own, so if
+you made some, keep a copy of them first. It also brings back this repository's
 Worker name in `wrangler.jsonc`. Cloudflare's docs say Workers Builds deploys to the Worker
 it's connected to whatever that name is, and the Durable Object needs no IDs from the
 repository. A real Deploy-button league hasn't been through this yet, though. If the build

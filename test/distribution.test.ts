@@ -62,10 +62,16 @@ describe("docs/self-hosting.md", () => {
     }
   });
 
-  // SPEC.md §3.10: Cloudflare updates by pulling upstream into the league's copy, Docker
-  // by bumping the image tag.
-  it("says how to update on both hostings", () => {
-    expect(selfHosting).toContain("git pull --ff-only upstream main");
+  // SPEC.md §3.10 (changed 2026-12-23): a Cloudflare league fast-forwards its copy to a
+  // release tag, as a Docker league runs a tagged image, and never takes main as it is.
+  it("updates a Cloudflare league to a release tag, never to main", () => {
+    expect(selfHosting).toContain("git fetch upstream --tags");
+    expect(selfHosting).toMatch(/^git merge --ff-only v\d+\.\d+\.\d+$/m);
+    expect(selfHosting).not.toMatch(/upstream[ /]main/);
+  });
+
+  it("updates a Docker league by its image tag", () => {
+    expect(selfHosting).toMatch(/ghcr\.io\/beerdie-app\/beerdie-app:\d+\.\d+\.\d+/);
     expect(selfHosting).toContain("docker compose up -d");
   });
 
