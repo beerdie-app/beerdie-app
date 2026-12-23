@@ -1,10 +1,13 @@
 // public/app.js runs the passkey ceremony for forms marked data-webauthn="signin": it
 // posts to the form's action for the options, then the passkey's answer to data-finish.
+import { HttpsNotice } from "./https-notice";
+
 export function SignInPage() {
   return (
     <>
       <h1>Sign in</h1>
       <p>Use the passkey you created when you joined this league. There's no password.</p>
+      <HttpsNotice />
       <form
         method="post"
         action="/signin/options"

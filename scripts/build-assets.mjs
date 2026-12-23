@@ -46,7 +46,9 @@ async function collect() {
     }
     const body = await readFile(join(entry.parentPath, entry.name));
     const isIndex = segments.at(-1) === "index.html";
-    const path = `/${(isIndex ? segments.slice(0, -1).map((s) => `${s}/`) : segments).join("")}`;
+    // public/icons/a.png is /icons/a.png; public/docs/index.html is /docs/.
+    const kept = isIndex ? segments.slice(0, -1) : segments;
+    const path = `/${kept.join("/")}${isIndex && kept.length > 0 ? "/" : ""}`;
     assets.push({
       path,
       type,

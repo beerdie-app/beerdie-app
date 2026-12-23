@@ -3,7 +3,8 @@
   // with the Workers types the root tsconfig uses.
   "compilerOptions": {
     "target": "es2024",
-    "lib": ["es2024"],
+    // dom: page.evaluate() callbacks run in the page.
+    "lib": ["es2024", "dom"],
     "module": "es2022",
     "moduleResolution": "bundler",
     "types": ["node"],

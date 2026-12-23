@@ -712,10 +712,12 @@ src/admin/{access,audit,players,rules,seasons}.ts, src/admin/routes.tsx
 src/views/*.tsx, src/views/time.ts
 src/export/{export,import}.ts  # S14, S15
 src/generated/assets.ts        # build output, gitignored
-public/app.js                  # the passkey ceremonies (no inline script)
-public/{sw.js,manifest.webmanifest,offline.html,icons/}   # S13
+public/app.js                  # the passkey ceremonies, offline banner and forms, badge (no inline script)
+public/{sw.js,sw-policy.js}    # the service worker and its cache policy (pure; added in S13)
+public/{manifest.webmanifest,offline.html,icons/}
 public/styles.css              # planned; no slice names it yet
 scripts/{build-assets.mjs,e2e.mjs,browser-test.sh}
+scripts/build-icons.mjs        # draws public/icons/, run by hand (added in S13)
 scripts/verify.sh              # S16
 test/helpers/soft-authenticator.ts   # WebCrypto authenticator: makes "none" attestations and assertions
 test/helpers/{league,games,headers,schema}.ts
@@ -725,8 +727,8 @@ docs/self-hosting.md, docs/ci/release.yml   # S16
 README.md                      # a title for now; S16 adds the Deploy button
 ```
 
-A file marked with a slice doesn't exist yet (map brought up to date after S11,
-2026-12-22).
+A file marked with a slice doesn't exist yet (map brought up to date in S13,
+2026-12-23).
 
 **Dependencies.**
 
@@ -902,7 +904,7 @@ device), plaintext tokens.
 | Authorization | Each route declares its access level, enforced and tested by walking the route table (§3.4). Participant, submitter and admin checks happen in the service layer, not only in the UI. |
 | Host confusion | Requests to other hosts get a 308 redirect (GET) or a 403. |
 | Abuse by a member | Open-game cap, a daily cap of 50 games recorded or edited per player (added after S10, 2026-12-22; §3.5), one season started per UTC day, league-wide (added in S11, 2026-12-22; §3.7), ten games voided per UTC day, league-wide (added in S12, 2026-12-22; §3.5), body limits, rate limits on setup and invites. Standings read the game history only after the confirmed games change, not on every view, so reloading them doesn't use up the daily rows-read quota; confirming games still costs one pass each (added in S9, §3.7). |
-| Shared device | The service-worker cache holds member pages; sign-out clears every cache. |
+| Shared device | The service-worker cache holds member pages; sign-out clears every cache. Any page rendered without a session (sign-in, invite, setup, and the `/signin` a lapsed or revoked session lands on) clears the kept pages, and only pages the server marks `Cache-Control: private`, without `no-store`, are kept (added after S13's security review, 2026-12-23). |
 | Downgrade | A database newer than the code gets 503, never a write. |
 
 **Privacy.**
@@ -1138,6 +1140,20 @@ real container instead.
   - write forms are disabled offline;
   - sign-out clears every cache;
   - Chrome reports the app installable.
+- Added in S13 (2026-12-23):
+  - The policy's tests, and those of the manifest and `sw.js`, are in `test/pwa.test.ts`.
+    So are "the shell the service worker precaches is all served" and "member pages carry
+    the offline banner with the time they were rendered".
+  - "insecure context shows the passkeys-need-HTTPS page" is a browser case, with
+    `isSecureContext` overridden by an init script. workerd has no DOM, and `localhost`
+    is always secure. `test/pwa.test.ts` checks the hidden notice on the setup,
+    recovery, sign-in and invite pages.
+  - Another browser case, "the app badge shows the waiting count", records what `app.js`
+    asks of the Badging API.
+  - Added after S13's security review:
+    - the browser case "a page without a session clears the kept pages";
+    - in `test/pwa.test.ts`, "cache policy keeps only member pages, as the server marks
+      them" and "public pages aren't marked private, so the worker never keeps them".
 - A manual checklist (in `docs/self-hosting.md`) for what a browser test can't do:
   setup and sign-in with a real platform passkey (iCloud Keychain on iOS, Google
   Password Manager on Android), installing on a phone, the app badge, iOS Safari, and
@@ -1807,6 +1823,94 @@ It does not build S1.
     reports the app installable" (moved from the manual checklist in S3, 2026-12-18)
   - Done when: the tests pass, `npm run test:browser` passes, and the manual PWA
     checklist, now only what a browser test can't do, passes on a phone.
+  - Notes from S13 (2026-12-23):
+    - The cache policy is in `public/sw-policy.js`, a classic script.
+      - `sw.js` loads it with `importScripts`. `test/pwa.test.ts` imports it for its side
+        effect and reads `globalThis.swPolicy`, since a classic script can't export.
+      - A module service worker would have let it export, but it would also leave out
+        browsers without module workers.
+      - Beyond §3.8's four paths, it never caches `/health`, or any path under one of the
+        five. Nor does it cache a path with a percent-escape, since Hono routes the
+        decoded path.
+      - It keeps a page only from a 200 same-origin HTML response that the server marked
+        `Cache-Control: private`. The access guard sets that on every member route, and
+        public pages don't carry it. So a lapsed session's 303 to `/signin` isn't kept,
+        and neither is a public page.
+      - It never keeps a `no-store` response.
+    - Pages and the shell are both fetched network first.
+      - The shell is `app.js`, `offline.html`, the manifest and the icons. It's cached on
+        install, and refilled whenever a page is cached, since sign-out deletes every
+        cache.
+      - A page never opened before gets `offline.html` when offline.
+      - `app.js` registers the worker on every page, public ones included. It caches
+        nothing from those.
+    - The banner is in the layout on member pages only.
+      - It's hidden, and holds the time the DO's clock rendered the page. `app.js` shows
+        it while `navigator.onLine` is false.
+      - If the server is down while the device is online, the kept copy is served with no
+        banner. That's a known limit, and isn't tested.
+    - Write forms: while offline, every `method="post"` form has its buttons disabled and
+      reads "Needs a connection". That includes sign-out, which can't reach the server.
+      GET forms, such as the season picker, stay usable.
+    - Sign-out: `app.js` clears every cache, then lets the form post. It posts even if
+      clearing fails, so the session still ends.
+    - Any page rendered without a session deletes the kept member pages (the `pages`
+      cache). That covers sign-in, invite and setup, and a lapsed or revoked session,
+      whose next page lands on `/signin`.
+    - Badge: `app.js` sets it from the nav's `data-waiting` count. It clears the badge
+      when the count is 0, or when a page has no count because the player is signed out.
+    - The HTTPS notice (`src/views/https-notice.tsx`):
+      - It's rendered hidden on the setup, recovery, sign-in and invite pages.
+      - `app.js` shows it, and hides the passkey form, when `!window.isSecureContext`.
+      - It links to `docs/self-hosting.md#https` on GitHub. That file is S16's, so S16
+        must keep the `#https` anchor.
+    - In this Chromium (Playwright 1.66), `context.setOffline()` blocks every request,
+      the service worker's included, but leaves `navigator.onLine` true. So the browser
+      test also sends CDP's `Network.overrideNetworkState`.
+    - Icons:
+      - `scripts/build-icons.mjs` draws them with Node's `zlib` and no dependency. It's
+        run by hand, and its output is committed.
+      - One image serves as the "any" and "maskable" icon and as the Apple touch icon.
+        The die stays inside the maskable safe zone.
+    - Fixed here: `scripts/build-assets.mjs` dropped the `/` between a subfolder and its
+      file, so `public/icons/a.png` was served at `/iconsa.png`. Nothing was in a
+      subfolder before the icons. `test/pwa.test.ts` fetches the icons by their paths.
+    - Found by S13's security review (2026-12-23), and fixed here:
+      - Medium: kept pages outlived their session. Only a sign-out cleared them, so after
+        a session lapsed or was revoked, or another player signed in on the device, the
+        old player's pages stayed readable offline, admin pages included. `Vary: Cookie`
+        doesn't separate players, since a worker's request carries no cookie. Now any
+        page rendered without a session deletes the kept pages. Tested by the browser
+        case "a page without a session clears the kept pages".
+      - Low: the never-cached paths could be reached percent-encoded: `/%73ignin` routes
+        to `/signin`, but the policy classed it as a page. Paths with an escape are now
+        refused, and a page is kept only if the server marked it private.
+      - Low: the worker ignored `Cache-Control: no-store`. Today only a POST response
+        carries it (the invite link page), and POSTs are never intercepted. A `no-store`
+        response is now never kept.
+      - Low: a page write still in flight could survive the sign-out that deleted the
+        caches. The page-without-a-session rule covers it, since `/signin` loads after
+        the sign-out's 303 and clears again.
+    - Found by the review, and not fixed here:
+      - Going offline while a passkey ceremony is running: the ceremony's `finally`
+        re-enables its button while "Needs a connection" shows. Pressing it offline
+        only shows the network error in the status line. No data is at stake, and a
+        test would have to hold a request mid-flight, so it's left as is.
+      - A device that stays offline keeps its pages until it next loads a page online,
+        a lost phone included. An age limit on kept pages would shorten that, and is
+        left for a decision.
+      - Nothing caps how many pages are kept: each distinct URL, query string included,
+        is one entry. That fills only the device's own storage.
+  - Manual PWA checklist, to run on a phone (S16 moves it to `docs/self-hosting.md`):
+    - setup and sign-in with a real platform passkey: iCloud Keychain on iOS, and Google
+      Password Manager on Android;
+    - installing to the home screen: Chrome on Android, and "Add to Home Screen" in iOS
+      Safari;
+    - the installed app's badge showing the waiting count;
+    - in iOS Safari, a page opened earlier read offline with its "as of" banner, and the
+      write forms disabled;
+    - over plain HTTP on a LAN address, the passkey pages showing "Passkeys need HTTPS".
+    - Not run yet. S13 stays unticked until it passes (decided 2026-12-23).
 
 - [ ] **S14: Export** — admins download a versioned JSON export with no credential
   material.
