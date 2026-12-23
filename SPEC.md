@@ -745,13 +745,20 @@ and the form re-renders with the errors next to the fields.
     from `wrangler.jsonc`, whose `migrations` include `new_sqlite_classes: ["League"]`.
   - It prompts for the secret named in `.dev.vars.example` (`SETUP_TOKEN=`; name only).
   - To update, follow `docs/self-hosting.md`: `git remote add upstream …`,
-    `git pull upstream main`, `git push`. Workers Builds then redeploys.
+    `git pull --ff-only upstream main`, `git push`. Workers Builds then redeploys.
+  - The Deploy flow's copy shares no history with this repo, so the first update resets
+    the copy to upstream once (`git reset --hard upstream/main`,
+    `git push --force-with-lease origin main`, after an export). Several projects report
+    this; it is still to be confirmed on the manual Deploy run. The reset should be safe,
+    since Cloudflare documents that Workers Builds overrides the Worker name, and the DO
+    keeps no IDs in the repo. Decided with the user in S16 (2026-12-23).
 - **Docker.**
   - `docker-compose.yml` runs `ghcr.io/<owner>/beerdie-app:<version>` with the `/data`
     volume and the `SETUP_TOKEN` and `PUBLIC_ORIGIN` env vars.
   - To update, bump the tag and run `docker compose up -d`.
   - The image runs workerd as a non-root user (verified in S1 against the upstream
-    image).
+    image). Since S16 the Dockerfile states it (`USER 65532:65532`), and `verify.sh`
+    checks it in the running container.
 - **HTTPS for Docker** is brought by the league, never bundled. `docs/self-hosting.md`
   has tested recipes for Cloudflare Tunnel, Caddy, and Tailscale Serve.
   - Each recipe forwards the original `Host` header, and says how that proxy does it.
@@ -766,6 +773,9 @@ and the form re-renders with the errors next to the fields.
   - It follows `.claude/rules/ci.md`: actions pinned by SHA, `permissions: {}` at the
     top level, `packages: write` only on the publish job, `persist-credentials: false`,
     the base image pinned by digest, and `zizmor` clean.
+  - Drafted in S16 with GitHub's own actions only. The publish job runs no npm code: it
+    takes the bundle as an artifact, then plain `docker buildx` with BuildKit pinned by
+    digest. It needs no QEMU, since the Dockerfile runs nothing.
 - **Dependabot.** Add the `npm` and `docker` ecosystems with `cooldown: default-days: 7`.
 
 ### 3.11 Files and interfaces
@@ -800,17 +810,17 @@ public/{manifest.webmanifest,offline.html,icons/}
 public/styles.css              # planned; no slice names it yet
 scripts/{build-assets.mjs,e2e.mjs,browser-test.sh}
 scripts/build-icons.mjs        # draws public/icons/, run by hand (added in S13)
-scripts/verify.sh              # S16
+scripts/verify.sh              # npm run verify (§6)
 test/helpers/soft-authenticator.ts   # WebCrypto authenticator: makes "none" attestations and assertions
 test/helpers/{league,games,headers,schema,import}.ts
 test/**/*.test.ts
 test/browser/{smoke,recovery,import}.spec.ts, device.ts, playwright.config.ts, tsconfig.json   # Chromium smoke test (Node); recovery.spec.ts added in S5, import.spec.ts in S15
-docs/self-hosting.md, docs/ci/release.yml   # S16
-README.md                      # a title for now; S16 adds the Deploy button
+docs/self-hosting.md           # Cloudflare and Docker: setup, updates, recovery, HTTPS recipes, PWA checklist
+docs/ci/release.yml            # drafted release workflow, for a person to move into .github/workflows/
+README.md                      # the Deploy button
 ```
 
-A file marked with a slice doesn't exist yet (map brought up to date in S13,
-2026-12-23).
+A file marked "planned" doesn't exist yet (map brought up to date in S16, 2026-12-23).
 
 **Dependencies.**
 
@@ -1384,15 +1394,20 @@ npm run verify        # runs scripts/verify.sh
 
 1. Runs `npm run lint && npm run typecheck && npm test && npm run test:browser`. The
    browser test starts and removes its own container, so it runs before step 3 claims
-   port 8080.
-2. Builds the bundle with `wrangler deploy --dry-run --outdir dist`, then builds the
-   image with `docker build -t beerdie-app:verify .`.
+   port 8080. Then it runs zizmor on each `docs/ci/*.yml` by name: given the directory,
+   zizmor collects no inputs. It uses a pinned image, offline, with the pedantic persona
+   (added in S16, 2026-12-23).
+2. Builds the bundle with `wrangler deploy --dry-run --outdir dist`, then the image
+   through `docker/compose.scratch.yml` (`beerdie-app:scratch`). Every container step
+   runs as compose project `beerdie-verify`, so they run `docker-compose.yml` itself
+   (changed in S16, 2026-12-23, from `docker build -t beerdie-app:verify .`).
 3. Generates a throwaway `SETUP_TOKEN` (random per run, never a real credential). It
    starts the container on a fresh volume with
-   `PUBLIC_ORIGIN=http://localhost:8080`.
+   `PUBLIC_ORIGIN=http://localhost:8080`, and checks it runs as a non-root uid:gid.
 4. Runs `node scripts/e2e.mjs --base http://localhost:8080 --phase full --state <file>`
    (the state file carries `instanceId` and Ada's credential ID to later phases; added
-   in S5, 2026-12-19):
+   in S5, 2026-12-19. Against a loopback `--base` it also carries the four players'
+   sessions, for step 5; added in S16, 2026-12-23):
    - setup as Ada (soft authenticator), then 3 invites; Bo, Cy and Di enroll;
    - Ada submits A(Ada, Bo) 7–5 B(Cy, Di). Bo and Cy confirm, and standings are still
      empty;
@@ -1417,7 +1432,9 @@ npm run verify        # runs scripts/verify.sh
 7. Starts a second container on a fresh volume and runs `--phase import` with the saved
    export: setup with import, pick Ada, and the standings are identical, compared as in
    step 5.
-8. Starts `wrangler dev` on port 8787 and runs `--phase full` against it.
+8. Starts `wrangler dev` on port 8787 on a fresh store and runs `--phase full` against
+   it. Its token comes from a file (`--env-file`, which wins over a `.dev.vars` in the
+   checkout), never from a command line.
 9. Stops everything it started.
 
 **Manual (once, before archiving):**
@@ -2443,6 +2460,86 @@ It does not build S1.
     Deploy-button run passes, and `e2e.mjs --phase health` passes through each HTTPS
     recipe. That last check is manual, since Tunnel and Serve need accounts. A
     rewritten `Host` fails it, because `/health` then answers 308.
+  - Notes from S16 (2026-12-23):
+    - Decided with the user (the "Decide before building `after-restart`" item above):
+      - `full` keeps the four session cookies in the state file only when `--base` is
+        `localhost`, `127.0.0.1` or `[::1]`. Any other host, 127.0.0.2 included, counts
+        as remote.
+      - Otherwise it drops any left by an earlier run.
+      - The state file is written to a new file that only that run can have created
+        (`wx`, mode 0600), then renamed over the old one. In a shared directory the
+        rename fails, rather than replace another user's file.
+      - The sessions' origin goes with them (`sessionsOrigin`). `after-restart` refuses
+        any other `--base`, and any non-loopback one, before it sends a request.
+      - Checked by hand against `wrangler dev` on 127.0.0.2: no sessions kept, a stale
+        one dropped, and `after-restart` refused. A 0644 state file was replaced by a
+        0600 one. Sessions from `localhost:8080` were refused for `127.0.0.1:8080`.
+    - `after-restart` checks `/health` as the health phase does: `instanceId` unchanged,
+      and the embedded asset with its 304. It checks that Ada's, Bo's, Cy's and Di's
+      sessions still land on the home page. It compares the standings as S11's note asks
+      (`expectFullStandings`, shared with `import`).
+    - Decided with the user: the Cloudflare update steps (§3.10). `docs/self-hosting.md`
+      resets the Deploy flow's copy to upstream once, then uses
+      `git pull --ff-only upstream main`.
+    - `verify.sh`:
+      - It builds the image through `docker/compose.scratch.yml` and runs each container
+        step as compose project `beerdie-verify` (§6 step 2).
+      - It runs zizmor on each `docs/ci/*.yml` by name (§6 step 1). Given `docs/ci`,
+        zizmor exits 3 with "no inputs collected".
+      - zizmor found that `actions/setup-node` v7 caches unless
+        `package-manager-cache: false`, a cache-poisoning risk in a release. Fixed, as
+        were its two pedantic findings (a concurrency group, and comments on the
+        permissions).
+    - `release.yml`:
+      - It pins each action by SHA, taken from that action's own repo with `gh api`:
+        checkout v7.0.1, setup-node v7.2.0, upload-artifact v7.0.2 and
+        download-artifact v8.0.2. Each is older than the 7-day cooldown.
+      - The tag must be `v<major>.<minor>.<patch>`, on a commit on `main`, and name a
+        version not yet published. The pushed digest goes in the run's summary, and
+        `docs/self-hosting.md` shows leagues how to pin it.
+      - Its header says a repository tag ruleset must limit `v*` tags to maintainers
+        before it moves in. A tag runs the workflow file in its own commit, so the
+        checks above catch mistakes, not an attacker.
+      - A local build for both platforms with the pinned BuildKit gave amd64 and arm64
+        images, each running as 65532:65532.
+    - `test/distribution.test.ts` holds the files to what readers and builds rely on:
+      - the `## HTTPS` anchor the notice links to;
+      - each recipe saying how it forwards `Host`;
+      - the Deploy button's URL;
+      - `.dev.vars.example` naming `SETUP_TOKEN` alone, with its Deploy-flow
+        description in `package.json` (`cloudflare.bindings`);
+      - the Dockerfile's `USER`;
+      - the parts of `.claude/rules/ci.md` that zizmor doesn't enforce. It accepts
+        `actions/*` pinned by tag.
+    - The HTTPS recipes:
+      - Caddy was tested here, since it needs no account. Caddy with `tls internal` ran
+        in front of a scratch container with `PUBLIC_ORIGIN=https://localhost:8443`, and
+        `--phase health` passed. With `header_up Host {upstream_hostport}` it got a 308
+        back to the same URL.
+      - For Tunnel and Serve, the Host handling was read in their source. cloudflared
+        sets Host only for `httpHostHeader` (`ingress/origin_proxy.go`). Tailscale
+        keeps `r.In.Host`, except for a Unix-socket target (`ipn/ipnlocal/serve.go`).
+    - S16's security review found nothing Critical or High. Fixed here:
+      - the release tag checks and the ruleset note above;
+      - the state file's write and its origin binding;
+      - `verify.sh` failing when anything already answers on 8080 or 8787, or when the
+        scratch wrangler has died;
+      - in `docs/self-hosting.md`, backups made into a 0700 directory (`docker cp`
+        keeps the files' 0644), `--force-with-lease`, an export before the reset, the
+        reset's claim hedged until a real run confirms it, and the PWA HTTP item kept off
+        the real league.
+    - Left for the user to decide, from that review:
+      - Cloudflare updates take `main` as it is, while Docker takes tagged releases.
+        Following tags (`git merge --ff-only v0.2.0`) would change §3.10.
+      - Build provenance (`actions/attest-build-provenance`) needs `id-token: write`,
+        which `.claude/rules/ci.md` reserves for cloud OIDC.
+    - For the manual Deploy run: Workers Builds defaults to Node 24 and npm 10, not 26
+      and 11, and `engines` doesn't change that. The build should work on 24, since it
+      only runs `scripts/build-assets.mjs` and wrangler. If it fails, try
+      `.node-version` (or `NODE_VERSION`) set to 26 first.
+    - Left open, so the box stays unticked: the manual parts of Done-when. Those are the
+      Deploy-button run (its `SETUP_TOKEN` prompt and the update steps) and
+      `--phase health` through Cloudflare Tunnel and Tailscale Serve.
 
 - [ ] **Final: Verify the spec is fully implemented** — every item in this spec is
   checked against the code, with evidence, and the results recorded below.

@@ -4,9 +4,10 @@
 # line, where SETUP_TOKEN would land in your shell history:
 #   SETUP_TOKEN=<32 or more random characters: run `openssl rand -base64 32`>
 #   PUBLIC_ORIGIN=https://league.example
-# then run `docker compose up -d`.
+# then run `docker compose up -d`. docs/self-hosting.md walks through it, and HTTPS.
 #
-# Until the image is published (S16), build it locally first:
+# Until docs/ci/release.yml is moved into .github/workflows/ and a release is tagged, the
+# image isn't published: build it locally first:
 #   npm run build && docker compose up -d --build
 # To update: bump the image tag below and run `docker compose up -d`.
 services:

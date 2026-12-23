@@ -1,0 +1,151 @@
+// SPEC.md §3.10 and S16: the files a league deploys from. Each is read as text at transform
+// time (test/raw.d.ts); the checks here are what a reader or a build would trip over.
+import { describe, expect, it } from "vitest";
+import devVarsExample from "../.dev.vars.example?raw";
+import dockerfile from "../Dockerfile?raw";
+import releaseWorkflow from "../docs/ci/release.yml?raw";
+import selfHosting from "../docs/self-hosting.md?raw";
+import packageJson from "../package.json?raw";
+import readme from "../README.md?raw";
+import { HTTPS_RECIPES } from "../src/views/https-notice";
+
+const REPO = "https://github.com/beerdie-app/beerdie-app";
+
+// Markdown headings outside code fences, as [level, text].
+function headings(markdown: string): [number, string][] {
+  const found: [number, string][] = [];
+  let fenced = false;
+  for (const line of markdown.split("\n")) {
+    if (line.startsWith("```")) fenced = !fenced;
+    const heading = fenced ? null : /^(#{1,6}) (.+?)\s*$/.exec(line);
+    if (heading?.[1] && heading[2]) found.push([heading[1].length, heading[2]]);
+  }
+  return found;
+}
+
+// The anchor GitHub gives a heading: lower case, punctuation dropped, spaces to hyphens.
+function githubAnchor(text: string): string {
+  return text
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s_-]/gu, "")
+    .replace(/\s/g, "-");
+}
+
+// The text under one `### ` heading of the `## HTTPS` section, up to the next heading.
+function recipe(markdown: string, title: string): string {
+  const section = /^## HTTPS\n([\s\S]*?)(?=^## |(?![\s\S]))/m.exec(markdown)?.[1] ?? "";
+  const start = section.indexOf(`\n### ${title}\n`);
+  if (start === -1) return "";
+  const rest = section.slice(start + title.length + 6);
+  const end = rest.search(/^#{2,3} /m);
+  return end === -1 ? rest : rest.slice(0, end);
+}
+
+describe("docs/self-hosting.md", () => {
+  // The notice links to the doc on GitHub; a heading such as "HTTPS for Docker" would
+  // get another anchor, and the link would open at the top of the file (S13's note).
+  it("has the heading the passkeys-need-HTTPS notice links to", () => {
+    const [page, fragment] = HTTPS_RECIPES.split("#");
+    expect(page).toBe(`${REPO}/blob/main/docs/self-hosting.md`);
+    const matching = headings(selfHosting).filter(([, text]) => githubAnchor(text) === fragment);
+    expect(matching).toEqual([[2, "HTTPS"]]);
+  });
+
+  // SPEC.md §3.10: host pinning answers a rewritten Host with a redirect to PUBLIC_ORIGIN,
+  // so every recipe must forward the original one, and say how.
+  it("has the three HTTPS recipes, each saying how it forwards the original Host", () => {
+    for (const title of ["Cloudflare Tunnel", "Caddy", "Tailscale Serve"]) {
+      const text = recipe(selfHosting, title);
+      expect(text, title).not.toBe("");
+      expect(text, title).toMatch(/original `Host`/);
+      expect(text, title).toContain("PUBLIC_ORIGIN=https://");
+    }
+  });
+
+  // SPEC.md §3.10: Cloudflare updates by pulling upstream into the league's copy, Docker
+  // by bumping the image tag.
+  it("says how to update on both hostings", () => {
+    expect(selfHosting).toContain("git pull --ff-only upstream main");
+    expect(selfHosting).toContain("docker compose up -d");
+  });
+
+  // Moved here from S13's Done-when; SPEC.md §6 "Manual" walks through it.
+  it("has the manual PWA checklist", () => {
+    expect(headings(selfHosting).map(([, text]) => text)).toContain("PWA checklist");
+  });
+});
+
+describe("Deploy to Cloudflare", () => {
+  it("the README's button deploys this repository", () => {
+    const button = /\[!\[Deploy to Cloudflare\]\(([^)]+)\)\]\(([^)]+)\)/.exec(readme);
+    expect(button?.[1]).toBe("https://deploy.workers.cloudflare.com/button");
+    expect(button?.[2]).toBe(`https://deploy.workers.cloudflare.com/?url=${REPO}`);
+  });
+
+  // The Deploy flow prompts for each secret named in .dev.vars.example, with the
+  // description from package.json's `cloudflare.bindings` (SPEC.md §3.10).
+  it("prompts for SETUP_TOKEN alone, with no value and a description", () => {
+    const lines = devVarsExample.split("\n").filter((line) => line && !line.startsWith("#"));
+    expect(lines).toEqual(["SETUP_TOKEN="]);
+    const bindings = JSON.parse(packageJson).cloudflare?.bindings ?? {};
+    expect(Object.keys(bindings)).toEqual(["SETUP_TOKEN"]);
+    expect(bindings.SETUP_TOKEN.description).toContain("openssl rand -base64 32");
+  });
+});
+
+// SPEC.md §3.10: the image runs workerd as a non-root user, stated in the Dockerfile
+// rather than inherited, so a base image bump can't change it.
+it("the image runs as a numeric non-root user", () => {
+  const lines = dockerfile.split("\n");
+  const from = lines.findLastIndex((line) => line.startsWith("FROM "));
+  const users = lines.slice(from + 1).filter((line) => line.startsWith("USER "));
+  expect(users).toHaveLength(1);
+  const [uid, gid] = (users[0] ?? "").slice(5).trim().split(":");
+  expect(uid).toMatch(/^[1-9]\d*$/);
+  expect(gid).toMatch(/^[1-9]\d*$/);
+});
+
+// .claude/rules/ci.md, which zizmor doesn't hold it to in full: it accepts actions/* pinned
+// by tag.
+describe("docs/ci/release.yml", () => {
+  // Each job's text, by its id: the keys two spaces in under `jobs:`.
+  const jobs = Object.fromEntries(
+    releaseWorkflow
+      .slice(releaseWorkflow.search(/^jobs:\n/m))
+      .split(/^ {2}(?=[\w-]+:\n)/m)
+      .slice(1)
+      .map((job) => [job.slice(0, job.indexOf(":")), job]),
+  );
+
+  it("runs on a v* tag push, with no permissions at the top level", () => {
+    expect(releaseWorkflow).toMatch(/^on:\n {2}push:\n {4}tags: \["v\*"\]\n/m);
+    expect(releaseWorkflow).toMatch(/^permissions: \{\}\n/m);
+    expect(Object.keys(jobs)).toEqual(["build", "publish"]);
+  });
+
+  it("pins every action to a full commit SHA, with its version in a comment", () => {
+    const uses = [...releaseWorkflow.matchAll(/uses: (.*)/g)].map(([, ref]) => ref);
+    expect(uses.length).toBeGreaterThan(0);
+    for (const ref of uses) expect(ref).toMatch(/^actions\/[\w-]+@[0-9a-f]{40} # v\d+\.\d+\.\d+$/);
+  });
+
+  it("checks out without persisting credentials", () => {
+    const checkouts = releaseWorkflow.match(/uses: actions\/checkout@/g) ?? [];
+    expect(checkouts).toHaveLength(2);
+    expect(releaseWorkflow.match(/persist-credentials: false/g)).toHaveLength(2);
+  });
+
+  it("grants packages: write to the publish job alone", () => {
+    expect(jobs.build).toMatch(/permissions:\n {6}contents: read\n {4}steps:/);
+    // zizmor's pedantic persona wants each permission explained in a comment on its line.
+    expect(jobs.publish).toMatch(
+      /permissions:\n {6}contents: read(?: #[^\n]*)?\n {6}packages: write(?: #[^\n]*)?\n {4}steps:/,
+    );
+    expect(releaseWorkflow.match(/packages: write/g)).toHaveLength(1);
+  });
+
+  it("pins the BuildKit image by digest, and builds for amd64 and arm64", () => {
+    expect(releaseWorkflow).toMatch(/moby\/buildkit:v[\d.]+@sha256:[0-9a-f]{64}\n/);
+    expect(releaseWorkflow).toContain("--platform linux/amd64,linux/arm64");
+  });
+});

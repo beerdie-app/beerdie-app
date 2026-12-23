@@ -20,7 +20,17 @@
 // Season 2, whose table is empty, while All time is unchanged; export: a member is refused,
 // and Ada's export carries both seasons and no credential, and is saved to a new temp
 // directory, readable only by you, its path printed and kept in the state file as
-// `exportFile` for the import phase).
+// `exportFile` for the import phase). Against a loopback --base only, full also keeps the
+// four players' session cookies in the state file, for after-restart: a working session
+// on disk is acceptable for a throwaway local instance, never for a real deployment.
+//
+// The after-restart phase needs an instance that full has run against on loopback with
+// --state, restarted, and the same --state file and --base (it sends the sessions to no
+// other origin): instanceId is unchanged, every saved session still works, and the
+// standings are the ones full left.
+//
+// The state file is written readable only by you, and replaced rather than written into:
+// it can hold sessions. Keep it in a directory only you can write, not straight in /tmp.
 //
 // The recover phase needs an instance that full has run against with --state, restarted
 // with a new SETUP_TOKEN (given the same way), and the same --state file: Ada recovers
@@ -30,7 +40,7 @@
 // way, and the --state file a full run wrote, whose `exportFile` it imports: Ada picks
 // herself, lands signed in as admin with the only passkey, and the standings are the ones
 // full left (All time and Season 1; the default, Season 2, empty).
-import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
@@ -784,6 +794,22 @@ async function standings(request, cookie, season) {
   return rows;
 }
 
+// The standings once the 8–6 is confirmed (§3.7): in All time and Season 1, and in Season 1
+// alone while it is the current season.
+const FULL_STANDINGS = "1 Ada 1016, 1 Bo 1016, 3 Cy 984, 3 Di 984";
+
+// SPEC.md §6 steps 5 and 7: the standings as full left them. All time and Season 1 hold the
+// 8–6, and the default, Season 2, is empty. Comparing the default alone would pass on an
+// empty table and prove nothing (S11's note).
+async function expectFullStandings(request, cookie, label) {
+  for (const season of ["all", "1"]) {
+    const rows = (await standings(request, cookie, season)).join(", ");
+    check(rows === FULL_STANDINGS, `${label} for ${season}: ${rows}, expected ${FULL_STANDINGS}`);
+  }
+  const current = await standings(request, cookie);
+  check(current.length === 0, `${label}, Season 2: ${current.join(", ")}, expected none`);
+}
+
 // SPEC.md §3.5 "Game lifecycle" and §6 step 4: Bo and Cy confirm Ada's 7–5, and Di rejects
 // it, so it is disputed. Ada edits it to 8–6, and a confirm of the 7–5 gets 409. Bo, Cy and
 // Di confirm the 8–6, so it is confirmed. Standings are empty until then; after, Ada and Bo
@@ -923,7 +949,7 @@ async function playerPages({ request, sessions, ids, gameId }) {
 // SPEC.md §3.7 "Seasons", and S11's Done-when: Ada starts Season 2. Its table, now the one
 // shown by default, is empty, while All time and Season 1 still hold the 8–6.
 async function seasons({ request, cookie, postForm, sessions }) {
-  const expected = "1 Ada 1016, 1 Bo 1016, 3 Cy 984, 3 Di 984";
+  const expected = FULL_STANDINGS;
   const allTime = (await standings(request, sessions.Di, "all")).join(", ");
   check(allTime === expected, `All time before Season 2: ${allTime}, expected ${expected}`);
   await expectRedirect(
@@ -1139,13 +1165,7 @@ async function importPhase({ request, base, state }) {
   await admin.arrayBuffer();
   console.log("ok   Ada imported the league and landed signed in as its admin");
 
-  const expected = "1 Ada 1016, 1 Bo 1016, 3 Cy 984, 3 Di 984";
-  for (const season of ["all", "1"]) {
-    const rows = (await standings(request, cookie, season)).join(", ");
-    check(rows === expected, `imported standings for ${season}: ${rows}, expected ${expected}`);
-  }
-  const current = await standings(request, cookie);
-  check(current.length === 0, `imported Season 2: ${current.join(", ")}, expected none`);
+  await expectFullStandings(request, cookie, "imported standings");
   console.log("ok   the standings are full's: All time and Season 1, and Season 2 empty");
 
   const old = await probeOldPasskey({ postJson, base, saved: state.ada });
@@ -1161,6 +1181,30 @@ async function importPhase({ request, base, state }) {
   await signOutAndIn({ request, postJson, base, cookie, authenticator });
 }
 
+// A host that only this machine reaches. A session kept for one belongs to a local instance.
+function isLoopback(base) {
+  return ["localhost", "127.0.0.1", "[::1]"].includes(base.hostname);
+}
+
+// For after-restart, which runs in another process: the sessions full ends with. A session
+// has no stand-in, as Ada's passkey has in its credential ID, so the cookie itself goes in
+// the state file. That is a working credential on disk, so it's kept against a loopback
+// --base only (decided in S16, 2026-12-23), and one left from an earlier run goes. The
+// origin goes with them: after-restart sends them nowhere else.
+function keepSessions({ base, state }, sessions) {
+  if (isLoopback(base)) {
+    state.sessions = sessions;
+    state.sessionsOrigin = base.origin;
+    console.log("ok   the four sessions kept in the state file, for after-restart");
+  } else {
+    delete state.sessions;
+    delete state.sessionsOrigin;
+    console.log(
+      `note sessions not kept: ${base.hostname} isn't loopback (after-restart needs them)`,
+    );
+  }
+}
+
 // SPEC.md §6 step 4, as far as the slices built so far go.
 async function full(context) {
   const cookie = await setup(context);
@@ -1170,9 +1214,60 @@ async function full(context) {
   await lifecycle({ ...context, cookie, postForm: enrolled.postForm, sessions, ...game });
   await seasons({ ...context, cookie, postForm: enrolled.postForm, sessions });
   await exportLeague({ ...context, cookie, sessions });
+  if (context.state) keepSessions(context, { Ada: cookie, ...sessions });
 }
 
-const PHASES = { health, setup, full, recover, import: importPhase };
+// SPEC.md §6 step 5: the instance full ran against, restarted. Same instance, its embedded
+// assets still served, every session full kept still signed in, and the standings as full
+// left them.
+async function afterRestart({ request, base, state }) {
+  check(
+    state?.instanceId && state.sessions,
+    "--phase after-restart needs --state with the file that full wrote against a loopback --base (its sessions)",
+  );
+  // Before any request: the sessions go back only to the loopback origin they came from.
+  check(
+    isLoopback(base) && base.origin === state.sessionsOrigin,
+    `--phase after-restart: the sessions are for ${state.sessionsOrigin}, not ${base.origin}`,
+  );
+  await health({ request, state });
+  const names = Object.keys(state.sessions);
+  check(names.join(", ") === "Ada, Bo, Cy, Di", `state file sessions: ${names.join(", ")}`);
+  for (const [name, cookie] of Object.entries(state.sessions)) {
+    await expectHome(request, cookie, name);
+  }
+  console.log("ok   Ada's, Bo's, Cy's and Di's sessions still work after the restart");
+  await expectFullStandings(request, state.sessions.Ada, "standings after the restart");
+  console.log("ok   the standings are full's: All time and Season 1, and Season 2 empty");
+}
+
+const PHASES = {
+  health,
+  setup,
+  full,
+  "after-restart": afterRestart,
+  recover,
+  import: importPhase,
+};
+
+// The state file, readable only by you: it can hold sessions. Written to a new file that
+// only this run can have created (`wx`, mode 0600), then renamed over the old one. Writing
+// into an existing file would keep its mode, and its owner, for as long as it held them.
+// In a shared directory such as /tmp, the rename fails rather than replace another user's
+// file.
+async function writeState(path, state) {
+  const temporary = `${path}.${process.pid}.tmp`;
+  try {
+    await writeFile(temporary, `${JSON.stringify(state, null, 2)}\n`, {
+      flag: "wx",
+      mode: 0o600,
+    });
+    await rename(temporary, path);
+  } catch (error) {
+    await rm(temporary, { force: true });
+    throw error;
+  }
+}
 
 const USAGE = `usage: node scripts/e2e.mjs --base <url> --phase <${Object.keys(PHASES).join("|")}> [--state <file>]`;
 
@@ -1204,7 +1299,7 @@ async function main() {
   const request = (path, init) => fetch(new URL(path, base), { redirect: "manual", ...init });
   await PHASES[values.phase]({ request, state, base });
 
-  if (values.state) await writeFile(values.state, `${JSON.stringify(state, null, 2)}\n`);
+  if (values.state) await writeState(values.state, state);
   console.log(`e2e ${values.phase}: passed against ${base.origin}`);
 }
 
