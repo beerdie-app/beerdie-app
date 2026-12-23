@@ -729,7 +729,8 @@ and the form re-renders with the errors next to the fields.
         `player.remove`, `{}` for every other action.
     - Every player gets a new random user handle; the importer gets the one their
       passkey was made with. Setup writes no audit row for an import, so an export of
-      the result is the file again.
+      the result is the file again. Nothing records who became admin by importing; the
+      user accepted that after S15's security review raised it (2026-12-23).
     - Invites aren't exported, so the imported league's first new invite takes id 1
       again. The audit page names an invite only for an entry no older than the invite.
       That holds for every entry the app writes (an `invite.create` row is written with
@@ -941,8 +942,8 @@ A file marked with a slice doesn't exist yet (map brought up to date in S13,
     import would fail partway, and fail again each day. The count includes the first
     reads' writes (§3.9); the rest is for setup's own rows and the day's games. That's
     about 3,900 confirmed games, which comes before the 5 MB cap (#17).
-23. An import takes at most 100 seasons (S15, 2026-12-23, from its security review; §3.9).
-    The number is a default for the user to confirm. At 100, a pass over the games keeps
+23. An import takes at most 100 seasons (S15, 2026-12-23, from its security review; §3.9;
+    confirmed by the user the same day). At 100, a pass over the games keeps
     101 periods, about 200 rows written, or ten games' worth. A league that starts a
     season a term would take decades to reach it.
 
