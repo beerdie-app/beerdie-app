@@ -1,5 +1,6 @@
-# Release: on a v* tag, test, build the bundle, and publish the multi-arch image to GHCR
-# (SPEC.md §3.10). docker-compose.yml runs the image this publishes.
+# Release: on a v* tag, test, build the bundle, publish the multi-arch image to GHCR, and
+# sign its build provenance (SPEC.md §3.10). docker-compose.yml runs the image this
+# publishes.
 #
 # Drafted here because agents can't write .github/workflows/. Review it, then move it to
 # .github/workflows/release.yml. Once it's there, Dependabot's github-actions entry keeps the
@@ -69,6 +70,10 @@ jobs:
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 20
+    # For the attest job, which signs what this pushed.
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+      image: ${{ steps.push.outputs.image }}
     permissions:
       contents: read # the checkout: Dockerfile and docker/config.capnp
       packages: write # pushing the image to this repository's GHCR package
@@ -95,6 +100,7 @@ jobs:
       # A published version is never replaced: leagues pull it by tag. The digest goes in
       # the run's summary, for leagues that pin it too (docs/self-hosting.md).
       - name: Build and push
+        id: push
         run: |
           version="${GITHUB_REF_NAME#v}"
           if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
@@ -112,7 +118,31 @@ jobs:
             --metadata-file "$RUNNER_TEMP/build-metadata.json" \
             --tag "$image:$version" --push .
           digest="$(jq -r '."containerimage.digest"' "$RUNNER_TEMP/build-metadata.json")"
+          if [[ ! "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::the build reported no image digest"
+            exit 1
+          fi
           echo "Published \`$image:$version@$digest\`" >>"$GITHUB_STEP_SUMMARY"
+          { echo "image=$image"; echo "digest=$digest"; } >>"$GITHUB_OUTPUT"
       - name: Log out of GHCR
         if: always()
         run: docker logout ghcr.io
+
+  # Signs the image's SLSA build provenance with Sigstore, keyless, and stores the
+  # attestation with this repository rather than in the registry. Leagues check it with
+  # `gh attestation verify` (docs/self-hosting.md). This job's token can get a signing
+  # certificate in this workflow's name, so the job runs one pinned action and nothing
+  # else: no checkout, no run step (.claude/rules/ci.md).
+  attest:
+    name: Sign the build provenance
+    needs: publish
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      id-token: write # a short-lived Sigstore certificate for this workflow, to sign with
+      attestations: write # storing the signed attestation with this repository
+    steps:
+      - uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-name: ${{ needs.publish.outputs.image }}
+          subject-digest: ${{ needs.publish.outputs.digest }}

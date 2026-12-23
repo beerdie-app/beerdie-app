@@ -778,10 +778,25 @@ and the form re-renders with the errors next to the fields.
   write `.github/workflows/`; a person reviews it and moves it there.
   - Trigger: a `v*` tag push.
   - Steps: `npm ci`, the tests, the bundle build, then a buildx multi-arch
-    (amd64/arm64) image pushed to GHCR.
+    (amd64/arm64) image pushed to GHCR. Last, the image's SLSA build provenance is signed
+    (added 2026-12-23, at the user's request).
   - It follows `.claude/rules/ci.md`: actions pinned by SHA, `permissions: {}` at the
     top level, `packages: write` only on the publish job, `persist-credentials: false`,
     the base image pinned by digest, and `zizmor` clean.
+  - Signing:
+    - A third job, `attest`, signs the pushed digest with `actions/attest`, keyless,
+      through Sigstore's public-good instance. The attestation is stored with the
+      repository, not in the registry, so the job needs no `packages: write`.
+    - Its `id-token: write` gets the signing certificate in the workflow's name. The rule
+      in `ci.md` was amended (2026-12-23, at the user's request) to allow that, on a job
+      whose only step is `actions/attest`. So the token never reaches a job that runs
+      `docker buildx` on a downloaded artifact.
+    - A Docker league checks an image with `gh attestation verify` before pinning its
+      digest (`docs/self-hosting.md`). The check covers this repository, the release
+      workflow, the release tag, and GitHub's own runners.
+    - It proves where an image came from, not that the tag was meant: the tag ruleset in
+      the workflow's header still matters. Cloudflare leagues build from the tag
+      themselves, so it doesn't apply to them.
   - Drafted in S16 with GitHub's own actions only. The publish job runs no npm code: it
     takes the bundle as an artifact, then plain `docker buildx` with BuildKit pinned by
     digest. It needs no QEMU, since the Dockerfile runs nothing.
@@ -1003,6 +1018,9 @@ device), plaintext tokens.
    - The `cloudflare/workerd` base image is pinned by digest.
    - npm uses `min-release-age=7`, with a 7-day Dependabot cooldown.
    - Actions are pinned by SHA in the drafted workflow.
+   - Each released image's build provenance is signed (Sigstore, through
+     `actions/attest`), and `docs/self-hosting.md` shows how to verify it before pinning
+     the digest (§3.10; added 2026-12-23).
 
 **New attack surface and mitigations.**
 
@@ -1466,6 +1484,10 @@ npm run verify        # runs scripts/verify.sh
   A rewritten `Host` fails it, because `/health` then answers 308. Both need accounts.
   Caddy was run this way in S16, with `tls internal`. Moved here from S16's Done-when on
   2026-12-23.
+- After the first real release, verify its image as `docs/self-hosting.md` says: read the
+  digest, then run `gh attestation verify` with `--signer-workflow`, `--source-ref` and
+  `--deny-self-hosted-runners`. Signing only happens inside GitHub Actions, so nothing
+  before that release can test it end to end (added 2026-12-23).
 - Walk through the PWA checklist in `docs/self-hosting.md` on a phone, and its badge
   item where a browser supports one (desktop Chrome or Edge, at least). This run was
   S13's Done-when until 2026-12-23, when it moved here.
@@ -2570,8 +2592,18 @@ It does not build S1.
     - From that review:
       - The user decided that Cloudflare leagues follow release tags, as Docker leagues
         do (the note above).
-      - Still open: build provenance (`actions/attest-build-provenance`) needs
-        `id-token: write`, which `.claude/rules/ci.md` reserves for cloud OIDC.
+      - Build provenance, added at the user's request the same day (§3.10 "Signing"):
+        - `.claude/rules/ci.md` now allows `id-token: write` on a job whose only step is
+          `actions/attest`.
+        - `actions/attest` v4.2.2 is pinned by SHA, taken from its own repo. Its README
+          calls `actions/attest-build-provenance` a wrapper for new code to skip.
+        - `artifact-metadata: write` is left out: per the action's README it's only for
+          a storage record, which needs `push-to-registry`, and that is off.
+        - The verify command's flags were checked against `gh attestation verify
+          --help` (gh 2.108.0), and the digest command against a public image.
+        - zizmor (pedantic) is clean. `test/distribution.test.ts` checks that the
+          attest job alone holds `id-token: write`, runs only that action, and signs
+          the digest `publish` pushed.
     - For the Deploy run in §6 "Manual": Workers Builds defaults to Node 24 and npm 10,
       not 26 and 11, and `engines` doesn't change that. The build should work on 24,
       since it only runs `scripts/build-assets.mjs` and wrangler. If it fails, try

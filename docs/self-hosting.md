@@ -139,9 +139,30 @@ apply on start, and an older image refuses to serve a newer database. So take a 
 before you update.
 
 A tag names an image, but the registry could serve a different image under it later. To run
-exactly the image a release built, add its digest after the tag:
-`ghcr.io/beerdie-app/beerdie-app:0.2.0@sha256:<digest>`. The release run's summary on GitHub
-shows the digest.
+exactly the image a release built, check it and pin its digest:
+
+1. Read the digest the tag points at now:
+
+   ```sh
+   docker buildx imagetools inspect ghcr.io/beerdie-app/beerdie-app:0.2.0 --format '{{.Manifest.Digest}}'
+   ```
+
+2. Check that this repository's release workflow built that image from the `v0.2.0` tag, on
+   GitHub's own runners. Each release signs its image's build provenance, and the
+   [GitHub CLI](https://cli.github.com/), signed in, checks the signature:
+
+   ```sh
+   gh attestation verify oci://ghcr.io/beerdie-app/beerdie-app@sha256:<digest> \
+     --repo beerdie-app/beerdie-app \
+     --signer-workflow beerdie-app/beerdie-app/.github/workflows/release.yml \
+     --source-ref refs/tags/v0.2.0 \
+     --deny-self-hosted-runners
+   ```
+
+3. If it passes, put the digest after the tag in `docker-compose.yml`, as
+   `ghcr.io/beerdie-app/beerdie-app:0.2.0@sha256:<digest>`, and run `docker compose up -d`.
+
+The release run's summary on GitHub shows the same digest.
 
 ### Backups
 

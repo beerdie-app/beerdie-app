@@ -75,6 +75,18 @@ describe("docs/self-hosting.md", () => {
     expect(selfHosting).toContain("docker compose up -d");
   });
 
+  // SPEC.md §3.10: the release signs each image's build provenance. A Docker league checks
+  // it against this repository's release workflow and tag before pinning the digest.
+  it("shows how to verify an image's signed provenance before pinning its digest", () => {
+    expect(selfHosting).toContain(
+      "gh attestation verify oci://ghcr.io/beerdie-app/beerdie-app@sha256:",
+    );
+    expect(selfHosting).toContain(
+      "--signer-workflow beerdie-app/beerdie-app/.github/workflows/release.yml",
+    );
+    expect(selfHosting).toMatch(/--source-ref refs\/tags\/v\d+\.\d+\.\d+/);
+  });
+
   // Moved here from S13's Done-when; SPEC.md §6 "Manual" walks through it.
   it("has the manual PWA checklist", () => {
     expect(headings(selfHosting).map(([, text]) => text)).toContain("PWA checklist");
@@ -126,7 +138,7 @@ describe("docs/ci/release.yml", () => {
   it("runs on a v* tag push, with no permissions at the top level", () => {
     expect(releaseWorkflow).toMatch(/^on:\n {2}push:\n {4}tags: \["v\*"\]\n/m);
     expect(releaseWorkflow).toMatch(/^permissions: \{\}\n/m);
-    expect(Object.keys(jobs)).toEqual(["build", "publish"]);
+    expect(Object.keys(jobs)).toEqual(["build", "publish", "attest"]);
   });
 
   it("pins every action to a full commit SHA, with its version in a comment", () => {
@@ -148,6 +160,26 @@ describe("docs/ci/release.yml", () => {
       /permissions:\n {6}contents: read(?: #[^\n]*)?\n {6}packages: write(?: #[^\n]*)?\n {4}steps:/,
     );
     expect(releaseWorkflow.match(/packages: write/g)).toHaveLength(1);
+  });
+
+  // .claude/rules/ci.md (amended 2026-12-23): id-token: write only on a job whose one step
+  // signs attestations, so the token that gets a Sigstore certificate for this workflow
+  // never reaches the job that builds and pushes the image.
+  it("gives id-token: write to the attest job alone, whose only step signs", () => {
+    expect(releaseWorkflow.match(/id-token: write/g)).toHaveLength(1);
+    expect(jobs.attest).toMatch(
+      /permissions:\n {6}id-token: write(?: #[^\n]*)?\n {6}attestations: write(?: #[^\n]*)?\n {4}steps:\n {6}- uses: actions\/attest@[0-9a-f]{40} # v[\d.]+\n/,
+    );
+    expect(jobs.attest?.match(/^ {6}- /gm)).toHaveLength(1);
+    expect(jobs.attest).not.toContain("run:");
+  });
+
+  it("signs the digest the publish job pushed", () => {
+    expect(jobs.attest).toContain("needs: publish");
+    expect(jobs.attest).toMatch(/subject-digest: \$\{\{ needs\.publish\.outputs\.digest \}\}\n/);
+    expect(jobs.publish).toMatch(
+      /outputs:\n {6}digest: \$\{\{ steps\.push\.outputs\.digest \}\}\n/,
+    );
   });
 
   it("pins the BuildKit image by digest, and builds for amd64 and arm64", () => {
