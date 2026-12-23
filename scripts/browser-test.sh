@@ -2,8 +2,9 @@
 # The browser smoke test (SPEC.md §5 "Browser"): Chromium from the Playwright image,
 # pinned by digest, against a fresh container on a scratch volume. Then the recovery pass
 # (SPEC.md §3.4 "Recovery"): the same league, its container recreated with a new
-# SETUP_TOKEN. Needs Docker; leaves nothing running. Extra arguments go to each
-# `playwright test`.
+# SETUP_TOKEN. Then the import pass (SPEC.md §3.9 "Import"): a fresh volume and token, since
+# an import needs an instance where setup hasn't run. Needs Docker; leaves nothing running.
+# Extra arguments go to each `playwright test`.
 #
 #   npm run test:browser
 set -euo pipefail
@@ -84,4 +85,13 @@ curl -s --retry 60 --retry-delay 1 --retry-all-errors -o /dev/null "$BASE_URL/he
 # (a renamed spec) fails instead of passing quietly.
 extra=()
 if (($#)); then extra=(--pass-with-no-tests); fi
+playwright "${extra[@]}" "$@"
+
+# A fresh volume and a new throwaway token: an import needs an instance where setup hasn't
+# run. The image is the one built above.
+SETUP_TOKEN="$(openssl rand -base64 32)"
+BROWSER_PASS=import
+run_quietly "${COMPOSE[@]}" down -v
+run_quietly "${COMPOSE[@]}" up -d --quiet-pull
+curl -s --retry 60 --retry-delay 1 --retry-all-errors -o /dev/null "$BASE_URL/health"
 playwright "${extra[@]}" "$@"

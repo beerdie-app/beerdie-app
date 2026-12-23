@@ -25,9 +25,7 @@
 - `Referrer-Policy` stays `same-origin`. Under `no-referrer` browsers send `Origin: null`
   with a plain form POST, and `originCheck` refuses every form. Changing it is a finding.
 - A new `<form method="post">` without a case in `test/browser/*.spec.ts` is a finding:
-  API tests set their own `Origin` and body encoding, so only a browser shows what the
-  form sends. Most cases go in `smoke.spec.ts`; `recovery.spec.ts` runs after the
-  container restarts with a new `SETUP_TOKEN`.
+  API tests set their own `Origin` and body encoding (CLAUDE.md, Gotchas).
 - `originCheck` skips GET, and `SameSite=Lax` sends the session on another site's
   navigation. A GET that spends a count (the export) refuses `Sec-Fetch-Site` other than
   `same-origin`/`none`, and prefetches (`notFromAdmin`, `src/admin/routes.tsx`).
@@ -44,14 +42,13 @@
 - A member page whose cost grows with league history (standings, pairs, player pages)
   reads a kept result (`stats_cache`, a row per period; `history_cache`, a row per
   player), not every confirmed game on each view. Keep it in SQLite, not DO memory
-  (eviction drops memory). Triggers on the source tables clear it, not app code. It
-  carries a code version (`TALLY_VERSION`) so a deploy never serves an old pass. It
-  holds player ids, never names: anonymizing must not leave the old name behind. Its
-  test counts `rowsRead` on a repeat view through the HTTP route and again after
-  `evictDurableObject`, not only wall time. The check on reading a kept row accepts
-  everything the pass writes from rows the schema allows (an imported player id can be
-  0 or negative, a `played_at` past 2^53), and a test marks a kept row and sees the mark
-  survive the next view: a stricter check silently passes over the games on every view.
+  (eviction drops memory). It holds player ids, never names: anonymizing must not leave
+  the old name behind. Its test counts `rowsRead` on a repeat view through the HTTP route
+  and again after `evictDurableObject`, not only wall time. The check on reading a kept
+  row accepts everything the pass writes from rows the schema allows (an imported player
+  id can be 0 or negative, a `played_at` past 2^53), and a test marks a kept row and sees
+  the mark survive the next view: a stricter check silently passes over the games on
+  every view.
 - A trigger that guards rows against UPDATE or DELETE, or clears a cache on them, also
   needs a BEFORE INSERT counterpart and a test that `INSERT OR REPLACE` and
   `UPDATE OR REPLACE` are refused or caught. DO SQLite runs with `recursive_triggers`
@@ -66,20 +63,24 @@
   writes a game before its players), validate it in the same transaction.
 
 ## Write quotas
-- The free plan stops every write in the league for the rest of the UTC day once 100,000
-  rows are written. So a write any caller can repeat (anonymous, member or admin) needs
-  a bound that holds per UTC day: a per-player daily count (`games:<id>` in
-  `rate_limits`, counted only when the write succeeds, and failing closed if the clock
-  goes back), a global limit (`setup`, `invite`, `seasons`, `voids`), or state that
-  allows it once per row, but only when those rows are themselves bounded per day: a
-  withdraw is once per open game, and open games are capped; a void is once per
-  confirmed game, and confirmed history isn't, so voids have their own count (S12). A
-  write that clears `stats_cache` or `history_cache` also makes the next view pass over
-  the whole history; its bound must allow for that. Its test reaches the bound through
-  real requests and shows the next one refused, before the costly work: a capped read's
-  test counts `rowsRead` on the refusal. A new write path without one is a finding.
-  Known and tracked in #18: `POST /signin/options`, `POST /invite/options`, and the
-  admin rules change, promote and demote, and invite and re-enroll links.
+- A write any caller can repeat (anonymous, member or admin) needs a bound that holds per
+  UTC day: a per-player daily count (`games:<id>` in `rate_limits`, counted only when the
+  write succeeds, and failing closed if the clock goes back), a global limit (`setup`,
+  `invite`, `seasons`, `voids`), or state that allows it once per row, but only when those
+  rows are themselves bounded per day: a withdraw is once per open game, and open games
+  are capped; a void is once per confirmed game, and confirmed history isn't, so voids
+  have their own count (S12). A write that clears `stats_cache` or `history_cache` also
+  makes the next view pass over the whole history; its bound must allow for that. Its
+  test reaches the bound through real requests and shows the next one refused, before
+  the costly work: a capped read's test counts `rowsRead` on the refusal. A new write
+  path without one is a finding. Known and tracked in #18: `POST /signin/options`,
+  `POST /invite/options`, and the admin rules change, promote and demote, and invite and
+  re-enroll links.
+- A daily bound limits how fast rows are written, not how many exist. A path that writes
+  many rows at once (the import, a backfill) skips every daily count, so it bounds each
+  table whose size multiplies a recurring cost (a season: a `stats_cache` row per pass and
+  a picker option, `IMPORT_SEASON_CAP`), and holds each text column to what the app's own
+  parser or writer produces.
 
 ## Authorization
 - Every route in `src/` is registered through the route table in `src/http/routes.ts`
@@ -114,12 +115,8 @@
   bytes compared in code (token hashes, `rpIdHash`, credential ids, user handles) go
   through `equalBytes` (`crypto.subtle.timingSafeEqual`), never `===` or a loop.
 - Hashes, signatures and random values come from `crypto.subtle` and
-  `crypto.getRandomValues`. WebAuthn and CBOR parsing is hand-written by decision
-  (CLAUDE.md). A hand-written cryptographic primitive is a finding.
+  `crypto.getRandomValues`. A hand-written cryptographic primitive is a finding.
 
 ## Dependencies
-- A runtime dependency other than `hono` is a finding, unless the same diff records it in
-  SPEC.md §3.11 "Dependencies", with why and its transitive footprint.
 - A new package with an install script (`hasInstallScript` in `package-lock.json`) is a
-  finding. esbuild, workerd and fsevents (macOS only) already have one; npm 11 skips
-  them and nothing needs them.
+  finding.

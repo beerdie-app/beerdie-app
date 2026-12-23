@@ -90,6 +90,10 @@ it("applies migrations to an empty database", async () => {
       "trigger games_confirmed_update",
       "trigger games_id_fixed",
       "trigger games_never_replaced",
+      "trigger rules_never_deleted",
+      "trigger rules_never_replaced",
+      "trigger rules_never_updated",
+      "trigger rules_sink_points",
       "trigger seasons_insert",
     ]);
     expect(metaRows(state.storage).map(({ key }) => key)).toEqual(["created_at", "instance_id"]);
@@ -395,6 +399,64 @@ it("the games tables refuse rows that break the game lifecycle", async () => {
 // S11: one pass keeps a row for every season, empty ones included, since a missing row means
 // "pass again" (SPEC.md §3.7). So starting a season clears the kept pass, and the Elo
 // histories with it, as the triggers on games do: the next view writes every period's row.
+// S7's note, built in S15: the import is the first writer of rules rows from untrusted
+// input, and migration 2's CHECK passes ('points', NULL), since SQLite passes a CHECK that
+// evaluates to NULL. Such a row as the current rules would make /admin and the game form
+// throw, with no fix in the app. Rows are never changed once written (§3.3), and now the
+// database refuses it too: no update, no delete, and no INSERT OR REPLACE, whose delete half
+// skips delete triggers.
+it("rules rows need points per sink when sinks score points, and never change", async () => {
+  const stub = env.LEAGUE.get(env.LEAGUE.newUniqueId());
+  await runInDurableObject(stub, (_instance, state) => {
+    const { sql } = state.storage;
+    sql.exec(
+      `INSERT INTO players (id, display_name, display_name_key, webauthn_user_id, created_at)
+       VALUES (1, 'P1', 'p1', randomblob(16), 0)`,
+    );
+    const insert = (
+      id: number,
+      sinkRule: string | null,
+      sinkPoints: number | null,
+      verb = "INSERT",
+    ) =>
+      sql.exec(
+        `${verb} INTO rules (id, target, win_by, sink_rule, sink_points, created_by, created_at)
+         VALUES (?, 7, 2, ?, ?, 1, 0)`,
+        id,
+        sinkRule,
+        sinkPoints,
+      );
+    const rows = () => sql.exec("SELECT * FROM rules ORDER BY id").toArray();
+
+    expect(() => insert(1, "points", null)).toThrow("sinks that score need points per sink");
+    // NULL in either column is refused by NOT NULL or the trigger, never let through.
+    expect(() => insert(1, null, null)).toThrow();
+    insert(1, "tally", null);
+    insert(2, "points", 2);
+    insert(3, "ends_game", null);
+    const kept = rows();
+    expect(kept).toHaveLength(3);
+
+    for (const statement of [
+      "UPDATE rules SET target = 9 WHERE id = 1",
+      "UPDATE rules SET sink_points = NULL WHERE id = 2",
+      "UPDATE rules SET created_at = created_at WHERE id = 1",
+      "UPDATE OR REPLACE rules SET id = 3 WHERE id = 1",
+      "UPDATE rules SET rowid = 9 WHERE id = 1",
+      "UPDATE rules SET _rowid_ = 9 WHERE id = 1",
+      "UPDATE rules SET oid = 9 WHERE id = 1",
+    ]) {
+      expect(() => sql.exec(statement), statement).toThrow("rules are never changed");
+    }
+    expect(() => sql.exec("DELETE FROM rules WHERE id = 3")).toThrow("rules are never deleted");
+    for (const verb of ["INSERT OR REPLACE", "REPLACE"]) {
+      expect(() => insert(2, "tally", null, verb), verb).toThrow("rules are never replaced");
+    }
+    expect(() => insert(2, "tally", null)).toThrow("rules are never replaced");
+    expect(rows()).toEqual(kept);
+  });
+});
+
 it("starting a season clears the kept pass and the Elo histories", async () => {
   const stub = env.LEAGUE.get(env.LEAGUE.newUniqueId());
   await runInDurableObject(stub, (_instance, state) => {

@@ -4,8 +4,8 @@
 // SQLite passes a CHECK, and skips a trigger's WHEN, when it evaluates to NULL. A CHECK
 // or WHEN that combines a nullable column with AND, OR or `=` tests that column with
 // IS NULL / IS NOT NULL, as the invites and games CHECKs do (migration 2's
-// rules.sink_points CHECK doesn't, and lets ('points', NULL) through), and gets a test
-// of its NULL case.
+// rules.sink_points CHECK doesn't, and lets ('points', NULL) through, which migration 13's
+// trigger refuses), and gets a test of its NULL case.
 
 export interface Migration {
   version: number;
@@ -512,6 +512,43 @@ export const MIGRATIONS: readonly Migration[] = [
     UPDATE games SET void_reason = 'Removed when its author was anonymized.'
     WHERE status = 'voided' AND void_reason IS NOT 'Removed when its author was anonymized.'
       AND voided_by IN (SELECT id FROM players WHERE anonymized = 1);`,
+  },
+  {
+    version: 13,
+    // S15: the import is the first writer of rules rows from untrusted input (S7's note).
+    // Migration 2's CHECK lets ('points', NULL) through, since SQLite passes a CHECK that
+    // evaluates to NULL, and such a row as the current rules would make /admin and the game
+    // form throw with no fix in the app. The import refuses it with a message first
+    // (src/export/import.ts); this is the database's own refusal. SQLite can't change a CHECK
+    // without rebuilding the table, so it is a trigger.
+    //
+    // Rows were already never changed by the app (§3.3: a rules change adds a row); now the
+    // database refuses it too. Recursive triggers are off, so the delete half of a REPLACE
+    // skips delete triggers: an insert over an existing id is refused as well. Every update
+    // is refused, so setting rowid, _rowid_ or oid is too. In a BEFORE INSERT without an
+    // explicit id, NEW.id is -1, which no row has. Each WHEN uses IS or EXISTS, so none can
+    // evaluate to NULL.
+    sql: `CREATE TRIGGER rules_sink_points BEFORE INSERT ON rules
+    WHEN NEW.sink_rule IS 'points' AND NEW.sink_points IS NULL
+    BEGIN
+      SELECT RAISE(ABORT, 'sinks that score need points per sink');
+    END;
+
+    CREATE TRIGGER rules_never_replaced BEFORE INSERT ON rules
+    WHEN EXISTS (SELECT 1 FROM rules WHERE id = NEW.id)
+    BEGIN
+      SELECT RAISE(ABORT, 'rules are never replaced');
+    END;
+
+    CREATE TRIGGER rules_never_updated BEFORE UPDATE ON rules
+    BEGIN
+      SELECT RAISE(ABORT, 'rules are never changed');
+    END;
+
+    CREATE TRIGGER rules_never_deleted BEFORE DELETE ON rules
+    BEGIN
+      SELECT RAISE(ABORT, 'rules are never deleted');
+    END;`,
   },
 ];
 

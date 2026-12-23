@@ -1,8 +1,9 @@
 // @ts-check
 // The app's one script (SPEC.md §3.8): the passkey ceremonies, registration and sign-in,
-// the invite link's fragment, the service worker and what goes with it (the offline
-// banner, write forms disabled offline, sign-out clearing every cache), and the app
-// badge. Pages work as plain forms otherwise; there is no inline script.
+// the export a setup imports, the invite link's fragment, the service worker and what
+// goes with it (the offline banner, write forms disabled offline, sign-out clearing every
+// cache), and the app badge. Pages work as plain forms otherwise; there is no inline
+// script.
 
 /** @param {ArrayBuffer} buffer */
 function toBase64url(buffer) {
@@ -109,8 +110,29 @@ const CEREMONIES = {
   },
 };
 
+// The form's fields, for posting as JSON. A file input's file is read here and posted parsed,
+// with the other fields: the export, at setup (SPEC.md §3.9). The server checks it in full.
+/** @param {HTMLFormElement} form */
+async function formFields(form) {
+  /** @type {Record<string, unknown>} */
+  const fields = {};
+  for (const [name, value] of new FormData(form)) {
+    if (typeof value === "string") {
+      fields[name] = value;
+      continue;
+    }
+    try {
+      fields[name] = JSON.parse(await value.text());
+    } catch {
+      throw new Error("That file isn't an export: it can't be read as JSON.");
+    }
+  }
+  return fields;
+}
+
 // Posts the form's fields as JSON to its action for options, runs the ceremony, and
-// posts the result to data-finish.
+// posts the result to data-finish. With data-carry, the named field goes with the result
+// as { credential, <field> }: the server keeps nothing between the steps.
 /**
  * @param {HTMLFormElement} form
  * @param {Ceremony} ceremony
@@ -131,10 +153,13 @@ function ceremonyForm(form, ceremony) {
     if (submit) submit.disabled = true;
     try {
       show("Checking…");
-      const options = await postJson(form.action, Object.fromEntries(new FormData(form)));
+      const fields = await formFields(form);
+      const options = await postJson(form.action, fields);
       show(ceremony.prompt);
       const credential = await ceremony.run(options);
-      const reply = await postJson(form.dataset.finish ?? "", credential);
+      const carry = form.dataset.carry;
+      const finished = carry ? { credential, [carry]: fields[carry] } : credential;
+      const reply = await postJson(form.dataset.finish ?? "", finished);
       window.location.assign(reply.redirect);
     } catch (error) {
       show(error instanceof Error ? error.message : String(error));

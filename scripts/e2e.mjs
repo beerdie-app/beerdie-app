@@ -25,6 +25,11 @@
 // The recover phase needs an instance that full has run against with --state, restarted
 // with a new SETUP_TOKEN (given the same way), and the same --state file: Ada recovers
 // admin access with a new passkey, and her old one stops working.
+//
+// The import phase needs a fresh instance (a new volume) and its setup token, given the same
+// way, and the --state file a full run wrote, whose `exportFile` it imports: Ada picks
+// herself, lands signed in as admin with the only passkey, and the standings are the ones
+// full left (All time and Season 1; the default, Season 2, empty).
 import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1064,6 +1069,98 @@ async function exportLeague({ request, cookie, sessions, state }) {
   console.log(`ok   export saved to ${path}`);
 }
 
+// SPEC.md §3.9 "Import" and §6 step 7: setup on a fresh instance from the export full saved.
+// Ada picks herself and registers a new passkey; nobody else has one until they re-enroll,
+// her old one included. The standings are compared as after-restart compares them.
+async function importPhase({ request, base, state }) {
+  check(
+    state?.exportFile && state.ada,
+    "--phase import needs --state with the file that full wrote (exportFile)",
+  );
+  const file = JSON.parse(await readFile(state.exportFile, "utf8"));
+  const token = await setupToken();
+  const postJson = jsonPoster(request, base.origin);
+
+  const { instanceId } = await (await request("/health")).json();
+  check(
+    UUID.test(String(instanceId)) && instanceId !== state.instanceId,
+    `instanceId is ${instanceId}, the instance full ran against (not a fresh volume?)`,
+  );
+  const page = await request("/setup");
+  check(page.status === 200, `/setup: status ${page.status}, expected 200 (is setup done?)`);
+  checkSecurityHeaders(page, "/setup");
+  check((await page.text()).includes('action="/setup/import/options"'), "/setup: no import form");
+  console.log("ok   a fresh instance, with the import form on /setup");
+
+  const crossOrigin = await postJson(
+    "/setup/import/options",
+    { token, displayName: "Ada", file },
+    {},
+  );
+  check(crossOrigin.status === 403, `import without Origin: status ${crossOrigin.status}`);
+  await crossOrigin.arrayBuffer();
+  const wrong = await postJson("/setup/import/options", {
+    token: `${token}-wrong`,
+    displayName: "Ada",
+    file,
+  });
+  check(wrong.status === 403, `import with a wrong token: status ${wrong.status}, expected 403`);
+  await wrong.arrayBuffer();
+  const nobody = await postJson("/setup/import/options", { token, displayName: "Nobody", file });
+  check(nobody.status === 404, `import naming nobody in the file: status ${nobody.status}`);
+  await nobody.arrayBuffer();
+  const eve = await postJson("/setup/import/options", {
+    token,
+    displayName: file.players.find((player) => player.anonymized === 1)?.display_name,
+    file,
+  });
+  check(eve.status === 404, `import as the anonymized player: status ${eve.status}`);
+  await eve.arrayBuffer();
+  console.log("ok   no Origin and a wrong token are 403; nobody, or a removed player, 404");
+
+  const started = await postJson("/setup/import/options", { token, displayName: "Ada", file });
+  const options = await started.json();
+  check(started.status === 200, `/setup/import/options: ${started.status} ${options.error}`);
+  check(options.user?.displayName === "Ada", `import options name ${options.user?.displayName}`);
+  check(options.rp?.id === base.hostname, `RP ID is ${options.rp?.id}, expected ${base.hostname}`);
+  const authenticator = new SoftAuthenticator(-7);
+  const credential = await authenticator.register(options, { origin: base.origin });
+  const registered = await postJson("/setup/import/register", { credential, file });
+  const reply = await registered.json();
+  check(
+    registered.status === 200,
+    `/setup/import/register: status ${registered.status}, ${JSON.stringify(reply)}`,
+  );
+  check(reply.redirect === "/", `/setup/import/register: redirect ${reply.redirect}`);
+  const cookie = sessionCookie(registered, "/setup/import/register");
+  await expectHome(request, cookie);
+  const admin = await request("/admin", { headers: { Cookie: cookie } });
+  check(admin.status === 200, `/admin after the import: status ${admin.status}`);
+  await admin.arrayBuffer();
+  console.log("ok   Ada imported the league and landed signed in as its admin");
+
+  const expected = "1 Ada 1016, 1 Bo 1016, 3 Cy 984, 3 Di 984";
+  for (const season of ["all", "1"]) {
+    const rows = (await standings(request, cookie, season)).join(", ");
+    check(rows === expected, `imported standings for ${season}: ${rows}, expected ${expected}`);
+  }
+  const current = await standings(request, cookie);
+  check(current.length === 0, `imported Season 2: ${current.join(", ")}, expected none`);
+  console.log("ok   the standings are full's: All time and Season 1, and Season 2 empty");
+
+  const old = await probeOldPasskey({ postJson, base, saved: state.ada });
+  check(
+    old.status === 400 && old.error === "unknown credential",
+    `Ada's passkey from the exported league: status ${old.status}, ${old.error}`,
+  );
+  const closed = await request("/setup");
+  check(closed.status === 404, `/setup after the import: status ${closed.status}`);
+  await closed.arrayBuffer();
+  console.log("ok   no passkey came with the file, and /setup is 404 once used");
+
+  await signOutAndIn({ request, postJson, base, cookie, authenticator });
+}
+
 // SPEC.md §6 step 4, as far as the slices built so far go.
 async function full(context) {
   const cookie = await setup(context);
@@ -1075,7 +1172,7 @@ async function full(context) {
   await exportLeague({ ...context, cookie, sessions });
 }
 
-const PHASES = { health, setup, full, recover };
+const PHASES = { health, setup, full, recover, import: importPhase };
 
 const USAGE = `usage: node scripts/e2e.mjs --base <url> --phase <${Object.keys(PHASES).join("|")}> [--state <file>]`;
 

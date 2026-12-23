@@ -1,4 +1,5 @@
 import type { ErrorHandler, MiddlewareHandler } from "hono";
+import { bodyLimit } from "hono/body-limit";
 import { HTTPException } from "hono/http-exception";
 import { routePath } from "hono/route";
 import { ConfigErrorPage } from "../views/config-error";
@@ -83,8 +84,14 @@ export const logError: ErrorHandler = (error, c) => {
   return c.text("Internal Server Error", 500);
 };
 
-// SPEC.md §4: forms and JSON bodies are capped at 16 KB.
+// SPEC.md §4: forms and JSON bodies are capped at 16 KB. Each route applies its limit
+// (mountRoutes, src/http/routes.ts): this one unless it names another, as the import does.
 export const BODY_LIMIT = 16 * 1024;
+
+export const formBodyLimit: MiddlewareHandler = bodyLimit({
+  maxSize: BODY_LIMIT,
+  onError: (c) => c.text("payload too large", 413),
+});
 
 // A misconfigured instance serves only the page that says how to fix it (SPEC.md §3.4).
 export const configError: MiddlewareHandler<AppEnv> = async (c, next) => {
