@@ -1156,9 +1156,11 @@ real container instead.
       them" and "public pages aren't marked private, so the worker never keeps them".
 - A manual checklist (in `docs/self-hosting.md`) for what a browser test can't do:
   setup and sign-in with a real platform passkey (iCloud Keychain on iOS, Google
-  Password Manager on Android), installing on a phone, the app badge, iOS Safari, and
-  the HTTPS warning over plain HTTP on a LAN address (`localhost` counts as secure, so
-  the browser test can't reach it).
+  Password Manager on Android), installing on a phone, the app badge where a browser
+  supports one, iOS Safari, and the HTTPS warning over plain HTTP on a LAN address
+  (`localhost` counts as secure, so the browser test can't reach it). The checklist
+  itself is in S16's notes until S16 writes the doc (moved from S13's Done-when,
+  2026-12-23).
 
 **Export and import**
 
@@ -1288,7 +1290,9 @@ npm run verify        # runs scripts/verify.sh
 - Click the Deploy button on a test Cloudflare account. Run
   `node scripts/e2e.mjs --base https://<worker>.<sub>.workers.dev --phase full`
   yourself, entering the setup token at its prompt.
-- Walk through the PWA checklist in `docs/self-hosting.md` on a phone.
+- Walk through the PWA checklist in `docs/self-hosting.md` on a phone, and its badge
+  item where a browser supports one (desktop Chrome or Edge, at least). This run was
+  S13's Done-when until 2026-12-23, when it moved here.
 
 ## 7. Slices
 
@@ -1810,7 +1814,7 @@ It does not build S1.
   - Done when: the tests pass.
     - They pass (2026-12-22): `test/void.test.ts`, the full suite, and the browser tests.
 
-- [ ] **S13: PWA shell and offline reading** — installable manifest and icons, a
+- [x] **S13: PWA shell and offline reading** — installable manifest and icons, a
   service worker with network-first cached member pages and an "as of" banner, write
   forms disabled offline, sign-out clearing caches, the HTTPS-needed page, and the app
   badge.
@@ -1823,6 +1827,13 @@ It does not build S1.
     reports the app installable" (moved from the manual checklist in S3, 2026-12-18)
   - Done when: the tests pass, `npm run test:browser` passes, and the manual PWA
     checklist, now only what a browser test can't do, passes on a phone.
+    - Changed 2026-12-23, at the user's request: the phone checklist moved to S16's
+      notes. S16 writes `docs/self-hosting.md` and the HTTPS setups, and §6 "Manual"
+      already walks through the checklist before archiving. Passkeys and service workers
+      need a secure context, and a phone can't use `localhost`, so nothing before S16
+      gives a phone the app over HTTPS.
+    - The rest passes (2026-12-23): `test/pwa.test.ts`, the full suite, and
+      `npm run test:browser`.
   - Notes from S13 (2026-12-23):
     - The cache policy is in `public/sw-policy.js`, a classic script.
       - `sw.js` loads it with `importScripts`. `test/pwa.test.ts` imports it for its side
@@ -1901,16 +1912,6 @@ It does not build S1.
         left for a decision.
       - Nothing caps how many pages are kept: each distinct URL, query string included,
         is one entry. That fills only the device's own storage.
-  - Manual PWA checklist, to run on a phone (S16 moves it to `docs/self-hosting.md`):
-    - setup and sign-in with a real platform passkey: iCloud Keychain on iOS, and Google
-      Password Manager on Android;
-    - installing to the home screen: Chrome on Android, and "Add to Home Screen" in iOS
-      Safari;
-    - the installed app's badge showing the waiting count;
-    - in iOS Safari, a page opened earlier read offline with its "as of" banner, and the
-      write forms disabled;
-    - over plain HTTP on a LAN address, the passkey pages showing "Passkeys need HTTPS".
-    - Not run yet. S13 stays unticked until it passes (decided 2026-12-23).
 
 - [ ] **S14: Export** — admins download a versioned JSON export with no credential
   material.
@@ -2177,9 +2178,25 @@ It does not build S1.
         link would open at the top of the file.
       - If the heading or the repo moves, update the constant, and the notice that
         `test/pwa.test.ts` expects.
-    - The manual PWA checklist sits in S13's notes until this slice writes
-      `docs/self-hosting.md`. Move it there, as §5 "PWA" and §6 "Manual" expect, and
-      point S13's notes at it.
+    - The manual PWA checklist, moved here from S13's Done-when (2026-12-23). It goes
+      in `docs/self-hosting.md`, and §6 "Manual" walks through it before archiving:
+      - setup and sign-in with a real platform passkey: iCloud Keychain on iOS, and
+        Google Password Manager on Android;
+      - installing to the home screen: Chrome on Android, and "Add to Home Screen" in
+        iOS Safari;
+      - in iOS Safari, a page opened earlier read offline with its "as of" banner, and
+        the write forms disabled;
+      - over plain HTTP on a LAN address, the passkey pages showing "Passkeys need
+        HTTPS";
+      - the badge showing the waiting count, where a browser supports one (§2 "where
+        supported"). Sources checked on 2026-12-23:
+        - It shows on an app installed from desktop Chrome or Edge on Windows or macOS,
+          but not on Linux.
+        - iOS 16.4+ supports it for installed apps, but MDN ties it there to
+          notification permission. The app never asks for that, since push is out of
+          scope (§2).
+        - Sources disagree on Chrome for Android: Chrome's docs and MDN say no, and
+          caniuse lists it from version 157. Try it, and record what happens.
     - The checklist's HTTPS item needs the app over plain HTTP on a LAN address. Host
       pinning (§3.4) redirects every other host to `PUBLIC_ORIGIN`, so that run sets
       `PUBLIC_ORIGIN` to the LAN address, such as `http://<LAN address>:8080`. Say so in
