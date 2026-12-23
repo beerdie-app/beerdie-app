@@ -731,6 +731,11 @@ A file marked with a slice doesn't exist yet (map brought up to date after S11,
 **Dependencies.**
 
 - Runtime: `hono` only, which has 0 dependencies of its own.
+- `hono` stays on 4.x for now. Dependabot ignores 5.x (set with a comment on #7,
+  2026-12-18, so it isn't in `.github/dependabot.yml`); 4.x releases still come as PRs.
+  Upstream gives v4 security fixes only, until the end of April 2027
+  ([honojs/hono#5707](https://github.com/honojs/hono/issues/5707)), so the move to 5.x
+  has to land before then.
 - Dev: `typescript`, `wrangler`, `vitest`, `@cloudflare/vitest-plugin`,
   `@biomejs/biome`, `@playwright/test`.
 - `@playwright/test` was added in S3 (2026-12-18) for the browser smoke test.
