@@ -28,6 +28,9 @@
   API tests set their own `Origin` and body encoding, so only a browser shows what the
   form sends. Most cases go in `smoke.spec.ts`; `recovery.spec.ts` runs after the
   container restarts with a new `SETUP_TOKEN`.
+- `originCheck` skips GET, and `SameSite=Lax` sends the session on another site's
+  navigation. A GET that spends a count (the export) refuses `Sec-Fetch-Site` other than
+  `same-origin`/`none`, and prefetches (`notFromAdmin`, `src/admin/routes.tsx`).
 
 ## Queries
 - A query that runs on every request, sign-in, setup or invite redemption must cost what
@@ -73,9 +76,10 @@
   confirmed game, and confirmed history isn't, so voids have their own count (S12). A
   write that clears `stats_cache` or `history_cache` also makes the next view pass over
   the whole history; its bound must allow for that. Its test reaches the bound through
-  real requests and shows the next one refused. A new write path without one is a
-  finding. Known and tracked in #18: `POST /signin/options`, `POST /invite/options`, and
-  the admin rules change, promote and demote, and invite and re-enroll links.
+  real requests and shows the next one refused, before the costly work: a capped read's
+  test counts `rowsRead` on the refusal. A new write path without one is a finding.
+  Known and tracked in #18: `POST /signin/options`, `POST /invite/options`, and the
+  admin rules change, promote and demote, and invite and re-enroll links.
 
 ## Authorization
 - Every route in `src/` is registered through the route table in `src/http/routes.ts`
