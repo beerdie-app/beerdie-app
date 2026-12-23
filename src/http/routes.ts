@@ -40,6 +40,7 @@ import {
   gamePage,
   newGamePage,
   rejectGameAction,
+  voidGameAction,
   withdrawGameAction,
 } from "../games/routes";
 import { gameAccess } from "../games/service";
@@ -99,6 +100,8 @@ export const ROUTES: readonly Route[] = [
     access: "submitter",
     handler: withdrawGameAction,
   },
+  // An admin route, not a per-game one: any active admin may void any confirmed game.
+  { method: "POST", path: "/games/:id/void", access: "admin", handler: voidGameAction },
   { method: "GET", path: "/admin", access: "admin", handler: adminPage },
   { method: "POST", path: "/admin/invites", access: "admin", handler: adminCreateInvite },
   {

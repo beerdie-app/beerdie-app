@@ -357,6 +357,18 @@ it("a reject reason is optional, at most 200 characters, and has no control char
   expect(statusLine(await gamePage(league, 2, admin.cookie))).toBe("Disputed by Bo");
 });
 
+// Browsers count maxlength in UTF-16 units, so maxlength="200" would stop a player at 100
+// emoji, where the server takes 200 (the test above). The server's check is the limit.
+it("the reject reason box takes as long a reason as the server does", async () => {
+  const { league, admin, players } = await leagueWithPlayers(["Bo", "Cy", "Di"]);
+  await expectRedirect(await submit(league, admin.cookie), "/");
+
+  const page = await gamePage(league, 1, players.Di.cookie);
+  expect(/<input name="reason" id="reason"[^>]*>/.exec(page)?.[0]).toBe(
+    '<input name="reason" id="reason" type="text" value=""/>',
+  );
+});
+
 it("edit clears confirmations and bumps revision", async () => {
   const { league, admin, players } = await leagueWithPlayers(["Bo", "Cy", "Di"]);
   const [season] = await league.query<{ id: number }>("SELECT id FROM seasons");
@@ -558,7 +570,8 @@ it("a game that doesn't exist is 404", async () => {
     expect(response.status, path).toBe(404);
     expect(await response.text(), path).toBe("There is no such game.");
   }
-  for (const action of ["confirm", "reject", "edit", "withdraw"]) {
+  // Ada is an admin, so the void (S12) reaches its handler too.
+  for (const action of ["confirm", "reject", "edit", "withdraw", "void"]) {
     const response = await league.fetch(`/games/2/${action}`, formPost({}, admin.cookie));
     expect(response.status, action).toBe(404);
     expect(await response.text(), action).toBe("There is no such game.");

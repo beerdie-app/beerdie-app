@@ -51,7 +51,9 @@ reviews of S9, S10 and S11 each found a breach of one that cost a rework.
 - **Invariant:** the free plan stops every write in the league for the rest of the UTC
   day once 100,000 rows are written. So every write a caller can repeat (anonymous,
   member or admin) has a bound that holds per UTC day (`src/auth/rate-limit.ts`).
-  [#18](https://github.com/beerdie-app/beerdie-app/issues/18) tracks the two that don't.
+  [#18](https://github.com/beerdie-app/beerdie-app/issues/18) tracks the ones that don't:
+  `POST /signin/options` and `/invite/options`, and the admin rules change, promote and
+  demote, and invite and re-enroll links. Don't add to that list: bound a new write.
 - **Invariant:** pages whose cost grows with league history read kept results
   (`stats_cache`, `history_cache`). Triggers on the source tables clear them, never app
   code. When the pass's output changes, bump `TALLY_VERSION` (`src/stats/standings.ts`)

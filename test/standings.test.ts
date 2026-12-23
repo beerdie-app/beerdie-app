@@ -18,6 +18,7 @@ import {
   submit,
   tableHeadings,
   tableRows,
+  voidGame,
   withdraw,
 } from "./helpers/games";
 import {
@@ -223,16 +224,12 @@ it("only confirmed games count", async () => {
   // Game 5 is withdrawn.
   await expectRedirect(await submit(league, admin.cookie, withFay), "/");
   await expectRedirect(await withdraw(league, admin.cookie, 5), "/games/5");
-  // Game 6 is confirmed, then voided. Voiding arrives with S12, so it is set here.
+  // Game 6 is confirmed, then voided through the admin's form (S12).
   await expectRedirect(await submit(league, admin.cookie, withFay), "/");
   for (const name of ["Bo", "Cy", "Fay"] as const) {
     await expectRedirect(await confirm(league, players[name].cookie, 6, 1), "/games/6");
   }
-  await league.query(
-    `UPDATE games SET status = 'voided', voided_by = 1, voided_at = ?, void_reason = 'twice'
-     WHERE id = 6`,
-    T0 + DAY,
-  );
+  await expectRedirect(await voidGame(league, admin.cookie, 6, "twice"), "/games/6");
 
   league.clock.now = T0 + 7 * DAY;
   const html = await standingsPage(league, players.Fay.cookie);
@@ -521,13 +518,12 @@ it("standings are recomputed only when the confirmed games change", async () => 
   await expectPassed(HISTORY + 1);
   await expectKept(HISTORY + 1);
 
-  // So does a void (S12's form; set here, as its tests will).
-  await league.query(
-    `UPDATE games SET status = 'voided', voided_by = 1, voided_at = ?, void_reason = 'twice'
-     WHERE id = ?`,
-    league.clock.now,
-    next + 2,
-  );
+  // So does a void, through the admin's form (S12). It writes no more than a confirmation:
+  // the game, its index, the audit row, and the clear.
+  const voided = await counted(() => voidGame(league, admin.cookie, next + 2, "twice"));
+  expect(voided.status).toBe(303);
+  expect(await league.query("SELECT COUNT(*) AS rows FROM history_cache")).toEqual([{ rows: 0 }]);
+  expect(voided.rowsWritten).toBeLessThanOrEqual(rebuildRows(PLAYERS, PERIODS) + CONFIRM_ROWS);
   await expectPassed(HISTORY);
   await expectKept(HISTORY);
 

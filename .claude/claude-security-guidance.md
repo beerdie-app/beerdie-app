@@ -67,10 +67,15 @@
   rows are written. So a write any caller can repeat (anonymous, member or admin) needs
   a bound that holds per UTC day: a per-player daily count (`games:<id>` in
   `rate_limits`, counted only when the write succeeds, and failing closed if the clock
-  goes back), a global limit (`setup`, `invite`, `seasons`), or state that allows it
-  once (a withdraw). Its test reaches the bound through real requests and shows the next
-  one refused. A new write path without one is a finding. Known and tracked in #18:
-  `POST /signin/options` and `POST /invite/options`.
+  goes back), a global limit (`setup`, `invite`, `seasons`, `voids`), or state that
+  allows it once per row, but only when those rows are themselves bounded per day: a
+  withdraw is once per open game, and open games are capped; a void is once per
+  confirmed game, and confirmed history isn't, so voids have their own count (S12). A
+  write that clears `stats_cache` or `history_cache` also makes the next view pass over
+  the whole history; its bound must allow for that. Its test reaches the bound through
+  real requests and shows the next one refused. A new write path without one is a
+  finding. Known and tracked in #18: `POST /signin/options`, `POST /invite/options`, and
+  the admin rules change, promote and demote, and invite and re-enroll links.
 
 ## Authorization
 - Every route in `src/` is registered through the route table in `src/http/routes.ts`

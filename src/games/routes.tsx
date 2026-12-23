@@ -1,8 +1,10 @@
 // Recording a game and its lifecycle (SPEC.md §3.5, §3.8): the form at /games/new, posted
 // to /games, and each game's page, /games/:id, whose forms confirm, reject, edit and
-// withdraw it. Plain forms with POST-redirect-GET: success goes to the game's page (home
-// for a new game); a refusal shows the page or the form again with why.
+// withdraw it, and an admin's form voids a confirmed one. Plain forms with
+// POST-redirect-GET: success goes to the game's page (home for a new game); a refusal
+// shows the page or the form again with why.
 import type { Context, Handler } from "hono";
+import { voidGame } from "../admin/games";
 import type { SessionPlayer } from "../auth/session";
 import { type AppEnv, signedIn } from "../http/context";
 import { formFields, parseId, wholeNumber } from "../http/form";
@@ -127,13 +129,19 @@ export const createGame: Handler<AppEnv> = async (c) => {
 
 function renderGame(
   c: Context<AppEnv>,
-  status: 200 | 400 | 409,
+  status: 200 | 400 | 409 | 429,
   game: GameDetail,
-  extra: { alert?: string; reason?: string; reasonError?: string } = {},
+  extra: {
+    alert?: string;
+    reason?: string;
+    reasonError?: string;
+    voidReason?: string;
+    voidReasonError?: string;
+  } = {},
 ) {
   const player = signedIn(c);
   c.status(status);
-  return c.render(<GamePage game={game} viewerId={player.id} {...extra} />, {
+  return c.render(<GamePage game={game} viewer={player} {...extra} />, {
     title: gameTitle(game),
     player,
   });
@@ -231,4 +239,23 @@ export const withdrawGameAction: Handler<AppEnv> = (c) => {
   const id = pathGameId(c);
   if (id === null) return c.text(NO_GAME, 404);
   return answer(c, id, withdrawGame(c.var.league, signedIn(c), id));
+};
+
+// An admin route: the guard checked the role, and the service checks it again. A refused
+// reason, or the day's bound on voids, shows the page again with the void form as entered
+// and why.
+export const voidGameAction: Handler<AppEnv> = async (c) => {
+  const id = pathGameId(c);
+  if (id === null) return c.text(NO_GAME, 404);
+  const fields = await formFields(c);
+  const reason = typeof fields.reason === "string" ? fields.reason : "";
+  const result = voidGame(c.var.league, signedIn(c), id, reason);
+  if (result.ok || (result.status !== 400 && result.status !== 429)) return answer(c, id, result);
+  const game = gameDetail(c.var.league, id);
+  if (!game) return c.text(NO_GAME, 404);
+  if ("errors" in result) {
+    const voidReasonError = result.errors[0]?.message;
+    return renderGame(c, 400, game, { voidReason: reason, voidReasonError });
+  }
+  return renderGame(c, 429, game, { alert: result.error, voidReason: reason });
 };

@@ -2,7 +2,6 @@ import { type GameDetail, type GameSummary, isOpen } from "../games/service";
 import {
   describeRules,
   type FieldError,
-  MAX_REASON_LENGTH,
   MAX_SCORE,
   MAX_SINKS,
   type Rules,
@@ -258,7 +257,7 @@ export function gameTitle(game: GameDetail): string {
   });
 }
 
-// Where the game stands. A dispute's reason is isolated with <bdi>, which gives
+// Where the game stands. A dispute's or a void's reason is isolated with <bdi>, which gives
 // right-to-left text its own direction; parseReason refuses bidi controls, which could
 // break out of the isolate.
 function GameStatusLine({ game }: { game: GameDetail }) {
@@ -286,35 +285,49 @@ function GameStatusLine({ game }: { game: GameDetail }) {
     case "withdrawn":
       return <>{`Withdrawn by ${game.submitter.name}`}</>;
     case "voided":
-      return <>Voided</>;
+      return game.voided ? (
+        <>
+          {`Voided ${formatTime(game.voided.at)} by ${game.voided.by}: `}
+          <bdi>{game.voided.reason}</bdi>
+        </>
+      ) : (
+        <>Voided</>
+      );
   }
 }
 
 // A game's page (SPEC.md §3.8 "/games/:id"): the score, who played and who has confirmed
 // this revision, and what the reader may do. Only a player who hasn't confirmed this
 // revision can confirm it, any player but the submitter can reject it while it is pending,
-// and only the submitter can edit or withdraw it while it is open. The service checks each
-// of these again; the page only leaves out what would be refused.
+// only the submitter can edit or withdraw it while it is open, and only an admin can void
+// it once it is confirmed. The service checks each of these again; the page only leaves out
+// what would be refused.
 export function GamePage({
   game,
-  viewerId,
+  viewer,
   alert,
   reason = "",
   reasonError,
+  voidReason = "",
+  voidReasonError,
 }: {
   game: GameDetail;
-  viewerId: number;
+  viewer: { id: number; isAdmin: boolean };
   alert?: string;
   // The reason as entered, and why it was refused, after a refused reject.
   reason?: string;
   reasonError?: string;
+  // The same, after a refused void.
+  voidReason?: string;
+  voidReasonError?: string;
 }) {
-  const me = game.players.find(({ id }) => id === viewerId);
-  const isSubmitter = game.submitter.id === viewerId;
+  const me = game.players.find(({ id }) => id === viewer.id);
+  const isSubmitter = game.submitter.id === viewer.id;
   const pending = game.status === "pending";
   const canConfirm = pending && me !== undefined && !me.confirmed;
   const canReject = pending && me !== undefined && !isSubmitter;
   const canChange = isOpen(game.status) && isSubmitter;
+  const canVoid = game.status === "confirmed" && viewer.isAdmin;
   const revision = String(game.revision);
   const winners = game.players.filter(({ team }) => team === game.winner).map(({ name }) => name);
   return (
@@ -365,6 +378,8 @@ export function GamePage({
         </form>
       )}
       {canReject && (
+        // No maxlength, as on the void form below: browsers count UTF-16 units, so it
+        // would refuse 200 emoji the server accepts.
         <form method="post" action={`/games/${game.id}/reject`}>
           <input type="hidden" name="revision" value={revision} />
           <p>
@@ -373,7 +388,6 @@ export function GamePage({
               name="reason"
               id="reason"
               type="text"
-              maxlength={MAX_REASON_LENGTH}
               value={reason}
               aria-invalid={reasonError === undefined ? undefined : "true"}
               aria-describedby={reasonError === undefined ? undefined : "reason-error"}
@@ -392,6 +406,30 @@ export function GamePage({
             <button type="submit">Withdraw</button>
           </form>
         </>
+      )}
+      {canVoid && (
+        // No maxlength: browsers count UTF-16 units, so it would refuse 200 emoji the
+        // server accepts (S11's season name box does the same).
+        <form method="post" action={`/games/${game.id}/void`}>
+          <p>
+            Voiding takes this game out of every standing and stat. It can't be undone: to correct a
+            result, void it and record it again.
+          </p>
+          <p>
+            <label for="void-reason">Reason for voiding</label>{" "}
+            <input
+              name="reason"
+              id="void-reason"
+              type="text"
+              required
+              value={voidReason}
+              aria-invalid={voidReasonError === undefined ? undefined : "true"}
+              aria-describedby={voidReasonError === undefined ? undefined : "void-reason-error"}
+            />
+            <FieldMessage field="void-reason" message={voidReasonError} />
+          </p>
+          <button type="submit">Void game</button>
+        </form>
       )}
     </>
   );

@@ -15,13 +15,15 @@ export type AuditAction =
   | "player.reenrolled"
   | "admin.recover"
   | "rules.change"
-  | "season.start";
+  | "season.start"
+  | "game.void";
 
 export type AuditTarget =
   | `player:${number}`
   | `invite:${number}`
   | `rules:${number}`
-  | `season:${number}`;
+  | `season:${number}`
+  | `game:${number}`;
 
 export interface AuditRecord {
   at: number;
@@ -77,8 +79,8 @@ interface InviteName {
   name: string;
 }
 
-const TARGET = /^(player|invite|rules|season):([1-9][0-9]*)$/;
-type TargetTable = "player" | "invite" | "rules" | "season";
+const TARGET = /^(player|invite|rules|season|game):([1-9][0-9]*)$/;
+type TargetTable = "player" | "invite" | "rules" | "season" | "game";
 
 function parseTarget(target: string): { table: TargetTable; id: number } | null {
   const match = TARGET.exec(target);
@@ -176,6 +178,8 @@ export function listAudit(
     else if (target?.table === "invite") name = invite?.name ?? row.target;
     else if (target?.table === "rules") name = rules.get(target.id) ?? row.target;
     else if (target?.table === "season") name = seasons.get(target.id) ?? row.target;
+    // A void reads as the game's number: its page, /games/:id, shows the rest (S12).
+    else if (target?.table === "game") name = `game ${target.id}`;
     return {
       id: row.id,
       at: row.at,
@@ -218,6 +222,8 @@ function describe(
       return `changed the rules to ${name}`;
     case "season.start":
       return `started the season ${name}`;
+    case "game.void":
+      return `voided ${name}`;
     default:
       return `${action} ${name}`;
   }

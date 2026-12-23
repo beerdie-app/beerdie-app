@@ -51,10 +51,11 @@ export const PLAYERS_ONLY = "Only the game's players can do that.";
 export const SUBMITTER_ONLY = "Only the player who recorded the game can do that.";
 export const STALE = "This game changed — review it again.";
 export const SUBMITTER_REJECTS = "You recorded this game: edit it or withdraw it instead.";
+export const CONFIRMED_ONLY = "Only a confirmed game can be voided.";
 
 // Why nothing more can happen to a game in this state; for confirming and rejecting, which
 // need a pending game, disputed too.
-const NOT_PENDING: Record<Exclude<GameStatus, "pending">, string> = {
+export const NOT_PENDING: Record<Exclude<GameStatus, "pending">, string> = {
   disputed: "This game is disputed: the player who recorded it can edit or withdraw it.",
   confirmed: "This game is already confirmed.",
   expired: "This game has expired.",
@@ -670,6 +671,8 @@ export interface GameDetail {
   // The rules it was recorded (or last edited) under; null if this version can't read them.
   rules: Rules | null;
   dispute: { by: string; reason: string | null } | null;
+  // Who voided it, when and why, if it is voided (S12).
+  voided: { by: string; at: number; reason: string } | null;
   // Team A, then team B, each alphabetically.
   players: GamePlayer[];
 }
@@ -689,6 +692,9 @@ interface DetailRow extends Record<string, SqlStorageValue> {
   rules_id: number;
   dispute_reason: string | null;
   disputer_name: string | null;
+  voided_at: number | null;
+  void_reason: string | null;
+  voider_name: string | null;
 }
 
 interface DetailPlayerRow extends Record<string, SqlStorageValue> {
@@ -709,10 +715,12 @@ export function gameDetail(league: LeagueContext, gameId: number): GameDetail | 
       `SELECT games.id, games.status, games.revision, games.score_a, games.score_b,
          games.winner, games.submitted_by, submitter.display_name AS submitter_name,
          games.played_at, games.expires_at, games.confirmed_at, games.rules_id,
-         games.dispute_reason, disputer.display_name AS disputer_name
+         games.dispute_reason, disputer.display_name AS disputer_name, games.voided_at,
+         games.void_reason, voider.display_name AS voider_name
        FROM games
        JOIN players AS submitter ON submitter.id = games.submitted_by
        LEFT JOIN players AS disputer ON disputer.id = games.dispute_by
+       LEFT JOIN players AS voider ON voider.id = games.voided_by
        WHERE games.id = ?`,
       gameId,
     )
@@ -749,6 +757,14 @@ export function gameDetail(league: LeagueContext, gameId: number): GameDetail | 
     dispute:
       game.status === "disputed" && game.disputer_name !== null
         ? { by: game.disputer_name, reason: game.dispute_reason }
+        : null,
+    // Migration 8's CHECK sets all three on a voided game, and none on any other.
+    voided:
+      game.status === "voided" &&
+      game.voider_name !== null &&
+      game.voided_at !== null &&
+      game.void_reason !== null
+        ? { by: game.voider_name, at: game.voided_at, reason: game.void_reason }
         : null,
     players: players.map((row) => ({
       id: row.player_id,
