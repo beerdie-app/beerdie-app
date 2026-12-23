@@ -1965,6 +1965,18 @@ It does not build S1.
     - The export's `seasons` and `audit_log` then include Season 2 and its
       `season.start` row, with target `season:<id>`. As elsewhere in the log, `detail`
       holds no name: the season's name is in `seasons`.
+  - Note from S13 (2026-12-23): the service worker never keeps the export.
+    - `/admin/export`, and any path under it, is on the never-cached list in
+      `public/sw-policy.js`.
+    - The worker also keeps only HTML that the server marked `Cache-Control: private`,
+      without `no-store`. So a JSON attachment wouldn't be kept even if it weren't on
+      the list.
+    - If the export is served at another path, add that path to the list, and to the
+      "cache policy rejects setup, invite, signin, export and non-GET" case in
+      `test/pwa.test.ts`.
+    - Offline, `app.js` disables only POST forms. A download link or GET form for the
+      export stays enabled. The worker leaves the request alone, so offline the browser
+      shows its own network error.
   - Done when: the tests pass, and `e2e.mjs` saves an export against both runtimes.
 
 - [ ] **S15: Import during setup** — on a fresh instance, `/setup` accepts an export,
@@ -2155,6 +2167,23 @@ It does not build S1.
     - `test/void.test.ts` and the browser smoke case cover the void.
     - If a void is wanted in `full`, void an extra game confirmed for it, so the
       standings the later phases compare stay as they are. Then add it to §6 step 4.
+  - Note from S13 (2026-12-23):
+    - The "Passkeys need HTTPS" notice on the setup, sign-in and invite pages links to
+      `https://github.com/beerdie-app/beerdie-app/blob/main/docs/self-hosting.md#https`.
+      The link is `HTTPS_RECIPES` in `src/views/https-notice.tsx`.
+      - So `docs/self-hosting.md` needs a heading whose GitHub anchor is `https`: plain
+        `## HTTPS`, with the three recipes under it.
+      - A heading such as "HTTPS for Docker" gets the anchor `#https-for-docker`, and the
+        link would open at the top of the file.
+      - If the heading or the repo moves, update the constant, and the notice that
+        `test/pwa.test.ts` expects.
+    - The manual PWA checklist sits in S13's notes until this slice writes
+      `docs/self-hosting.md`. Move it there, as §5 "PWA" and §6 "Manual" expect, and
+      point S13's notes at it.
+    - The checklist's HTTPS item needs the app over plain HTTP on a LAN address. Host
+      pinning (§3.4) redirects every other host to `PUBLIC_ORIGIN`, so that run sets
+      `PUBLIC_ORIGIN` to the LAN address, such as `http://<LAN address>:8080`. Say so in
+      the checklist.
   - Done when: `npm run verify` exits 0 with its output shown, the manual Cloudflare
     Deploy-button run passes, and `e2e.mjs --phase health` passes through each HTTPS
     recipe. That last check is manual, since Tunnel and Serve need accounts. A
