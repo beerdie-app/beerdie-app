@@ -1902,16 +1902,19 @@ It does not build S1.
       - Low: a page write still in flight could survive the sign-out that deleted the
         caches. The page-without-a-session rule covers it, since `/signin` loads after
         the sign-out's 303 and clears again.
-    - Found by the review, and not fixed here:
+    - Found by the review, and not fixed in v1 (decided with the user, 2026-12-23):
       - Going offline while a passkey ceremony is running: the ceremony's `finally`
         re-enables its button while "Needs a connection" shows. Pressing it offline
         only shows the network error in the status line. No data is at stake, and a
-        test would have to hold a request mid-flight, so it's left as is.
+        test would have to hold a request mid-flight.
       - A device that stays offline keeps its pages until it next loads a page online,
-        a lost phone included. An age limit on kept pages would shorten that, and is
-        left for a decision.
+        a lost phone included. An age limit on kept pages would shorten that. It helps
+        only in a narrow case: a session that's still valid shows the same data live,
+        and a revoked one clears the pages the first time the app loads a page online.
+        What's left is a revoked device that stays offline longer than the limit.
       - Nothing caps how many pages are kept: each distinct URL, query string included,
-        is one entry. That fills only the device's own storage.
+        is one entry. That fills only the device's own storage, which the browser
+        evicts under storage pressure.
 
 - [ ] **S14: Export** — admins download a versioned JSON export with no credential
   material.
