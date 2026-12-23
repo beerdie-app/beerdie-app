@@ -1,8 +1,9 @@
 // @ts-check
 // The app's one script (SPEC.md §3.8): the passkey ceremonies, registration and sign-in,
-// the export a setup imports, the invite link's fragment, the service worker and what goes with it (the offline
-// banner, write forms disabled offline, sign-out clearing every cache), and the app
-// badge. Pages work as plain forms otherwise; there is no inline script.
+// the export a setup imports, the invite link's fragment, the service worker and what
+// goes with it (the offline banner, write forms disabled offline, sign-out clearing every
+// cache), and the app badge. Pages work as plain forms otherwise; there is no inline
+// script.
 
 /** @param {ArrayBuffer} buffer */
 function toBase64url(buffer) {
