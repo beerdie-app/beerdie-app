@@ -85,6 +85,9 @@
   the route guard or the UI.
 - Responses from non-public routes carry `Cache-Control: private` and `Vary: Cookie`
   (set by the guard), so no shared cache replays one member's page to someone else.
+  The service worker keeps only pages marked `private` without `no-store`
+  (`public/sw-policy.js`), so a GET page that shows a credential sets `no-store`. Any
+  page rendered without a session clears kept pages, not only sign-out.
 - An open link (invite or re-enroll) has the power of the account it reaches and of the
   admin who issued it, as they are when it is used. When either changes, revoke the
   affected links in the same transaction (`src/admin/access.ts`):
