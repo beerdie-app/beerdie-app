@@ -194,8 +194,9 @@ it("a session cookie that matches no session counts as anonymous", async () => {
 // Pages built from the session cookie must not be stored by a shared cache (a CDN or a
 // caching proxy in front of Docker) and replayed to someone else. A page that shows a new
 // invite link carries a credential, so nothing may store it at all. Of those, only the
-// re-enroll link needs no form fields, so the admin's empty post here creates one (S5).
-const SHOWS_A_LINK = new Set(["POST /admin/players/:id/reenroll"]);
+// re-enroll link needs no form fields, so the admin's empty post here creates one (S5). Nor
+// may anything store the export, which holds the whole league's names and results (S14).
+const NO_STORE = new Set(["POST /admin/players/:id/reenroll", "GET /admin/export"]);
 
 it("responses from non-public routes are private to the session", async () => {
   const { league, cookie } = await leagueWithCallers();
@@ -209,9 +210,9 @@ it("responses from non-public routes are private to the session", async () => {
         headers,
       });
       await response.arrayBuffer();
-      const showsLink = caller === "admin" && SHOWS_A_LINK.has(`${route.method} ${route.path}`);
+      const noStore = caller === "admin" && NO_STORE.has(`${route.method} ${route.path}`);
       expect(response.headers.get("cache-control"), label).toBe(
-        showsLink ? "private, no-store" : "private",
+        noStore ? "private, no-store" : "private",
       );
       expect(response.headers.get("vary"), label).toBe("Cookie");
     }

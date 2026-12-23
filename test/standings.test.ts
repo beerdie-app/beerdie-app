@@ -4,6 +4,7 @@
 // and both players gain or lose the same amount. Only confirmed games count.
 import { evictDurableObject, runInDurableObject } from "cloudflare:test";
 import { expect, it } from "vitest";
+import { EXPORTS_PER_DAY } from "../src/export/export";
 import { ROUTES } from "../src/http/routes";
 import type { League } from "../src/league";
 import { applyGame, type EloGame, eloChange } from "../src/stats/elo";
@@ -478,11 +479,21 @@ it("standings are recomputed only when the confirmed games change", async () => 
 
   // Every page a member or an admin can view, viewed again, reads a bounded number of rows:
   // none reads the history on its own. Walked as Ada, the admin, who plays in every game.
+  // The export (S14) is the history, so each one reads every row, and the league may make
+  // only EXPORTS_PER_DAY a UTC day ("exports are capped per UTC day, league-wide" in
+  // test/export.test.ts). Those are made first. What a script can repeat is the refusal
+  // after them, so that is walked: it must refuse before reading the history.
+  for (let index = 0; index < EXPORTS_PER_DAY; index++) {
+    const { status, rowsRead } = await counted(() => get(league, "/admin/export", admin.cookie));
+    expect(status).toBe(200);
+    expect(rowsRead).toBeGreaterThan(4 * HISTORY);
+  }
   for (const route of ROUTES) {
     if (route.method !== "GET" || route.access === "public") continue;
     const path = route.path.replaceAll(/:[A-Za-z]+/g, "1");
     await counted(() => get(league, path, admin.cookie));
-    const { rowsRead } = await counted(() => get(league, path, admin.cookie));
+    const { status, rowsRead } = await counted(() => get(league, path, admin.cookie));
+    if (path === "/admin/export") expect(status).toBe(429);
     expect(rowsRead, path).toBeLessThan(PAGE_ROWS);
   }
 

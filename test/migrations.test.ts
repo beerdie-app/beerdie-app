@@ -735,6 +735,189 @@ it("a confirmed or voided game keeps its players and is never deleted", async ()
   });
 });
 
+// S14 (decided with the user after S9's fifth review): anonymizing a player takes their words
+// out of the games, and a voided game can't lose its void reason (migration 8's CHECK). So
+// migration 12 lets a voided row take one more change: its reason to a fixed placeholder,
+// once the admin who voided it is anonymized, and every other column as it was.
+it("a voided game's reason changes only to the placeholder, once its author is anonymized", async () => {
+  const PLACEHOLDER = "Removed when its author was anonymized.";
+  const edited = /a confirmed game is never edited/;
+  const stub = env.LEAGUE.get(env.LEAGUE.newUniqueId());
+  await runInDurableObject(stub, (_instance, state) => {
+    const { sql } = state.storage;
+    for (const id of [1, 2, 3, 4]) {
+      sql.exec(
+        `INSERT INTO players (id, display_name, display_name_key, webauthn_user_id, created_at)
+         VALUES (?, ?, ?, randomblob(16), 0)`,
+        id,
+        `P${id}`,
+        `p${id}`,
+      );
+    }
+    sql.exec(
+      `INSERT INTO seasons (id, name, started_at, started_by)
+       VALUES (1, 'Season 1', 0, 1), (2, 'Season 2', 1, 1)`,
+    );
+    sql.exec(
+      `INSERT INTO rules (id, target, win_by, sink_rule, created_by, created_at)
+       VALUES (1, 7, 2, 'tally', 1, 0), (2, 7, 1, 'tally', 1, 0)`,
+    );
+    // Game 1 voided by player 2, game 2 by player 1, game 3 confirmed.
+    for (const [id, status, voidedBy] of [
+      [1, "voided", 2],
+      [2, "voided", 1],
+      [3, "confirmed", null],
+    ] as const) {
+      sql.exec(
+        `INSERT INTO games (id, status, revision, submitted_by, season_id, rules_id,
+           played_at, updated_at, expires_at, score_a, score_b, winner, confirmed_at,
+           voided_by, voided_at, void_reason)
+         VALUES (?, ?, 1, 1, 1, 1, 0, 0, 1, 7, 5, 'A', 0, ?, ?, ?)`,
+        id,
+        status,
+        voidedBy,
+        voidedBy === null ? null : 0,
+        voidedBy === null ? null : `Voided by P${voidedBy}`,
+      );
+      for (const [player, team] of [
+        [1, "A"],
+        [2, "A"],
+        [3, "B"],
+        [4, "B"],
+      ] as const) {
+        sql.exec(
+          `INSERT INTO game_players (game_id, player_id, team, points, sinks)
+           VALUES (?, ?, ?, 0, 0)`,
+          id,
+          player,
+          team,
+        );
+      }
+    }
+    const row = (id: number) => sql.exec("SELECT * FROM games WHERE id = ?", id).one();
+    const before = row(1);
+    const placeholder = (id: number, more = "", verb = "UPDATE") =>
+      sql.exec(`${verb} games SET void_reason = ?${more} WHERE id = ?`, PLACEHOLDER, id);
+
+    // Not while its author keeps their name.
+    expect(() => placeholder(1)).toThrow(edited);
+    sql.exec("UPDATE players SET anonymized = 1, status = 'removed' WHERE id = 2");
+    // Then only the placeholder, and nothing else with it: each other column in turn, to a
+    // value its CHECKs allow, status and the rest of the void included.
+    expect(() => sql.exec("UPDATE games SET void_reason = 'Something else' WHERE id = 1")).toThrow(
+      edited,
+    );
+    for (const change of [
+      "revision = 2",
+      "submitted_by = 2",
+      "season_id = 2",
+      "rules_id = 2",
+      "played_at = 1",
+      "updated_at = 1",
+      "expires_at = 2",
+      "score_a = 6",
+      "score_b = 4",
+      "winner = 'B'",
+      "dispute_by = 2",
+      "dispute_reason = 'x'",
+      "confirmed_at = 1",
+      "voided_by = 1",
+      "voided_at = 1",
+      "status = 'confirmed', voided_by = NULL, voided_at = NULL",
+    ]) {
+      expect(() => placeholder(1, `, ${change}`), change).toThrow(edited);
+    }
+    expect(() => placeholder(1, ", score_a = 6", "UPDATE OR REPLACE")).toThrow(edited);
+    // Nor on a game someone else voided, nor on a confirmed game, which takes a void only.
+    expect(() => placeholder(2)).toThrow(edited);
+    expect(() => placeholder(3)).toThrow(edited);
+    expect(row(1)).toEqual(before);
+
+    // A voided game doesn't count, so the change leaves the kept pass standing.
+    sql.exec("INSERT INTO stats_cache (period, tally) VALUES ('all', '{}')");
+    placeholder(1);
+    expect(row(1)).toEqual({ ...before, void_reason: PLACEHOLDER });
+    expect(sql.exec("SELECT period FROM stats_cache").toArray()).toEqual([{ period: "all" }]);
+    expect(row(2).void_reason).toBe("Voided by P1");
+  });
+});
+
+// S14's security review: a player anonymized before migration 12 can't be anonymized again,
+// so the migration takes their words out itself, as anonymizing now does.
+it("migration 12 takes out the reasons of players anonymized before it", async () => {
+  const PLACEHOLDER = "Removed when its author was anonymized.";
+  const stub = env.LEAGUE.get(env.LEAGUE.newUniqueId());
+  await runInDurableObject(stub, (_instance, state) => {
+    const { sql } = state.storage;
+    for (const { name } of schema(state.storage).filter(({ type }) => type === "table")) {
+      sql.exec(`DROP TABLE ${name}`);
+    }
+    expect(migrate(state.storage, MIGRATIONS.slice(0, 11))).toEqual({ ok: true, version: 11 });
+    // Players 1 and 3 were anonymized; 2 and 4 keep their names.
+    for (const id of [1, 2, 3, 4]) {
+      sql.exec(
+        `INSERT INTO players (id, display_name, display_name_key, webauthn_user_id, anonymized,
+           created_at)
+         VALUES (?, ?, ?, randomblob(16), ?, 0)`,
+        id,
+        `P${id}`,
+        `p${id}`,
+        id % 2,
+      );
+    }
+    sql.exec("INSERT INTO seasons (id, name, started_at, started_by) VALUES (1, 'Season 1', 0, 2)");
+    sql.exec(
+      `INSERT INTO rules (id, target, win_by, sink_rule, created_by, created_at)
+       VALUES (1, 7, 2, 'tally', 2, 0)`,
+    );
+    const game = (
+      id: number,
+      status: string,
+      dispute: [number, string] | null,
+      voided: [number, string] | null,
+    ) =>
+      sql.exec(
+        `INSERT INTO games (id, status, revision, submitted_by, season_id, rules_id,
+           played_at, updated_at, expires_at, score_a, score_b, winner, dispute_by,
+           dispute_reason, confirmed_at, voided_by, voided_at, void_reason)
+         VALUES (?, ?, 1, 2, 1, 1, 0, 0, 1, 7, 5, 'A', ?, ?, ?, ?, ?, ?)`,
+        id,
+        status,
+        dispute?.[0] ?? null,
+        dispute?.[1] ?? null,
+        status === "confirmed" || status === "voided" ? 0 : null,
+        voided?.[0] ?? null,
+        voided ? 0 : null,
+        voided?.[1] ?? null,
+      );
+    game(1, "disputed", [3, "P3 disputes"], null);
+    game(2, "withdrawn", [3, "P3 again"], null);
+    game(3, "expired", [1, "P1 disputes"], null);
+    game(4, "disputed", [2, "P2 disputes"], null);
+    game(5, "voided", null, [1, "P1 voided"]);
+    game(6, "voided", null, [4, "P4 voided"]);
+    // A closed game holding a dispute reason, which the app never writes: the migration must
+    // not fail on it, since games_closed_update freezes the row and a failed migration would
+    // keep the league from starting.
+    game(7, "confirmed", [3, "P3 on a confirmed game"], null);
+
+    expect(migrate(state.storage, MIGRATIONS.slice(0, 12))).toEqual({ ok: true, version: 12 });
+    expect(
+      sql
+        .exec("SELECT id, dispute_by, dispute_reason, void_reason FROM games ORDER BY id")
+        .toArray(),
+    ).toEqual([
+      { id: 1, dispute_by: 3, dispute_reason: null, void_reason: null },
+      { id: 2, dispute_by: 3, dispute_reason: null, void_reason: null },
+      { id: 3, dispute_by: 1, dispute_reason: null, void_reason: null },
+      { id: 4, dispute_by: 2, dispute_reason: "P2 disputes", void_reason: null },
+      { id: 5, dispute_by: null, dispute_reason: null, void_reason: PLACEHOLDER },
+      { id: 6, dispute_by: null, dispute_reason: null, void_reason: "P4 voided" },
+      { id: 7, dispute_by: 3, dispute_reason: "P3 on a confirmed game", void_reason: null },
+    ]);
+  });
+});
+
 // S5: a token setup used must never reopen setup, so migration 7 records the one an
 // existing league was set up with.
 it("migration 7 records the setup token an existing league used", async () => {

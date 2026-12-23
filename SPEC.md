@@ -630,6 +630,25 @@ and the form re-renders with the errors next to the fields.
     in S5, 2026-12-19), `stats_cache` (added in S9, 2026-12-21: derived from the games),
     `history_cache` (added after S10, 2026-12-22: derived the same way) and
     `schema_migrations` are never exported.
+  - Settled in S14 (2026-12-23):
+    - Each table's columns are named one by one in `src/export/export.ts`
+      (`EXPORTED_TABLES`): every column but `players.webauthn_user_id`. A column a later
+      migration adds stays out of the file until it is named there.
+    - Rows go out as stored, ordered by key. `audit_log.detail` stays its JSON text, and
+      `exported_at` is the DO clock's ms. The date in the file name is UTC.
+    - Expiry runs first, as on every read of games, so the file shows the games as any
+      page would.
+    - The response is `Cache-Control: private, no-store`: the file holds every player's
+      name and results.
+    - At most 3 exports per UTC day, league-wide (§3.13 #21; decided with the user,
+      2026-12-23). Each one reads the whole history. The 4th gets 429 on the admin page.
+    - An export writes no audit row (decided with the user, 2026-12-23).
+    - A request that another site opened, or a prefetch, gets 403 "Open the export from
+      the admin page." (added after S14's security review). That means `Sec-Fetch-Site`
+      other than `same-origin` or `none`, or `prefetch` in `Sec-Purpose` or `Purpose`.
+      The session cookie is `SameSite=Lax`, so another site's navigation would carry it.
+      Each one would download the league and use up one of the day's exports. A client
+      that sends no fetch metadata is let through.
 - **Import.** Allowed only during `/setup` on an instance with no players, after the
   `SETUP_TOKEN` check.
   - The upload must be ≤ 5 MB with `format` and `version` exactly as expected (a newer
@@ -710,7 +729,8 @@ src/games/{validate,service}.ts, src/games/routes.tsx
 src/stats/{elo,standings,player}.ts   # standings.ts keeps the pass (stats_cache, history_cache)
 src/admin/{access,audit,players,rules,seasons}.ts, src/admin/routes.tsx
 src/views/*.tsx, src/views/time.ts
-src/export/{export,import}.ts  # S14, S15
+src/export/export.ts           # the export (S14)
+src/export/import.ts           # S15
 src/generated/assets.ts        # build output, gitignored
 public/app.js                  # the passkey ceremonies, offline banner and forms, badge (no inline script)
 public/{sw.js,sw-policy.js}    # the service worker and its cache policy (pure; added in S13)
@@ -850,6 +870,11 @@ A file marked with a slice doesn't exist yet (map brought up to date in S13,
 20. At most 10 games voided per UTC day, league-wide (S12, 2026-12-22; §3.5). Enough to
     clear a batch of duplicates in a day; each void costs about one pass over the
     games.
+21. At most 3 exports per UTC day, league-wide (S14, 2026-12-23, decided with the user;
+    §3.9). Each export reads every player, game, game player, confirmation and audit row.
+    Without a cap, a scripted admin session could use up the free plan's daily rows read
+    and stop every query in the league until midnight UTC. It's counted in `rate_limits`
+    (`exports`), and only when an export succeeds.
 
 ## 4. Security & privacy
 
@@ -903,7 +928,7 @@ device), plaintext tokens.
 | Other headers | `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`, and a `Permissions-Policy` that disables camera, mic and geolocation. `same-origin`, not `no-referrer`: under `no-referrer` browsers send `Origin: null` with a plain form POST, so the CSRF check refused every form (sign-out first); changed in S3, 2026-12-18. |
 | Authorization | Each route declares its access level, enforced and tested by walking the route table (§3.4). Participant, submitter and admin checks happen in the service layer, not only in the UI. |
 | Host confusion | Requests to other hosts get a 308 redirect (GET) or a 403. |
-| Abuse by a member | Open-game cap, a daily cap of 50 games recorded or edited per player (added after S10, 2026-12-22; §3.5), one season started per UTC day, league-wide (added in S11, 2026-12-22; §3.7), ten games voided per UTC day, league-wide (added in S12, 2026-12-22; §3.5), body limits, rate limits on setup and invites. Standings read the game history only after the confirmed games change, not on every view, so reloading them doesn't use up the daily rows-read quota; confirming games still costs one pass each (added in S9, §3.7). |
+| Abuse by a member | Open-game cap, a daily cap of 50 games recorded or edited per player (added after S10, 2026-12-22; §3.5), one season started per UTC day, league-wide (added in S11, 2026-12-22; §3.7), ten games voided per UTC day, league-wide (added in S12, 2026-12-22; §3.5), three exports per UTC day, league-wide (added in S14, 2026-12-23; §3.9), body limits, rate limits on setup and invites. Standings read the game history only after the confirmed games change, not on every view, so reloading them doesn't use up the daily rows-read quota; confirming games still costs one pass each (added in S9, §3.7). |
 | Shared device | The service-worker cache holds member pages; sign-out clears every cache. Any page rendered without a session (sign-in, invite, setup, and the `/signin` a lapsed or revoked session lands on) clears the kept pages, and only pages the server marks `Cache-Control: private`, without `no-store`, are kept (added after S13's security review, 2026-12-23). |
 | Downgrade | A database newer than the code gets 503, never a write. |
 
@@ -914,6 +939,12 @@ device), plaintext tokens.
   everything.
 - Removing a player can anonymize their display name, at removal or later (S5,
   2026-12-19). Their results stay, so other players' standings stay correct.
+  - Added in S14 (2026-12-23): anonymizing also removes the player's own words.
+    - Their dispute reasons are cleared.
+    - A void reason they wrote becomes "Removed when its author was anonymized.", since
+      a voided game must keep one.
+    - A name inside someone else's reason can't be found reliably, so it stays. The app
+      doesn't promise to remove it.
 
 **Logged.** One JSON line per request:
 `{ method, route (pattern, e.g. /games/:id), status, ms, runtime }`.
@@ -1016,6 +1047,10 @@ real container instead.
   Anonymizing a removed player later does the same (S5, 2026-12-19).
   A display name of that form is rejected, and anonymizing never collides with an
   existing or invited name.
+- Added in S14 (2026-12-23): anonymizing clears the dispute reasons the player wrote, and
+  puts the placeholder in place of their void reasons. Everyone else's reasons stay. The
+  database allows that change to a voided game only once its author is anonymized, and
+  still refuses any other change to a voided row, each column tried in turn.
 - A display name that differs from an existing one only in case (non-ASCII too),
   width or composed form is rejected. So is one containing zero-width or bidi
   characters.
@@ -1167,6 +1202,9 @@ real container instead.
 - The export contains every listed table, and no passkey, session, invite, challenge,
   `meta`, `setup_tokens`, `stats_cache` (added in S9, 2026-12-21), `history_cache`
   (added after S10, 2026-12-22) or `schema_migrations` fields, and no `webauthn_user_id`.
+- Added in S14 (2026-12-23): only admins can export, in the route and in the service. The
+  4th export in a UTC day gets 429, from any admin, and a new day starts a new count.
+  The download is an attachment named for its UTC date, marked `private, no-store`.
 - An export → fresh import → export round trip is equal apart from `exported_at`.
 - Imported standings are identical, for All time and each season (added after S11,
   2026-12-22).
@@ -1235,7 +1273,10 @@ What the API tests can't see, because they choose the headers themselves.
     with no void button, All time is empty, and the audit log shows "voided game <id>".
     A refused reason isn't posted: Chromium logs the 400 as a console error, which the
     shared check fails on. `test/void.test.ts` covers it;
-  - from S13, the PWA cases listed under "PWA" above.
+  - from S13, the PWA cases listed under "PWA" above;
+  - added in S14 (2026-12-23): the admin downloads the export from the admin page's link.
+    The request carries `Sec-Fetch-Site: same-origin`, the download is named for its
+    date, and the file holds the season and the voided game from the steps before.
 
 ## 6. Verification
 
@@ -1916,7 +1957,7 @@ It does not build S1.
         is one entry. That fills only the device's own storage, which the browser
         evicts under storage pressure.
 
-- [ ] **S14: Export** — admins download a versioned JSON export with no credential
+- [x] **S14: Export** — admins download a versioned JSON export with no credential
   material.
   - Depends on: S11, S12
   - Tests: "export includes every listed table", "export contains no passkey,
@@ -1981,7 +2022,63 @@ It does not build S1.
     - Offline, `app.js` disables only POST forms. A download link or GET form for the
       export stays enabled. The worker leaves the request alone, so offline the browser
       shows its own network error.
+  - Notes from S14 (2026-12-23):
+    - The export is `exportLeague` in `src/export/export.ts`. It runs in one transaction:
+      `isAdmin`, expiry, the day's count (429), the reads, then the count. The handler
+      is `adminExport` in `src/admin/routes.tsx`, and the admin page links to it under
+      "Export".
+    - Decided with the user (2026-12-23):
+      - At most 3 exports per UTC day, league-wide (§3.13 #21). Each export reads the
+        whole history. `test/standings.test.ts`'s rows-read walk makes the day's 3, then
+        walks the refused 4th, which must read no more than any other page. Moving the
+        cap check after the reads fails it (tried: 5,037 rows read).
+      - No audit row for an export.
+    - The columns are an allow-list, `EXPORTED_TABLES`. "export includes every listed
+      table" compares each table with `pragma_table_info`, so a column added to a listed
+      table fails it until the export names the column or leaves it out on purpose.
+    - Migration 12 recreates `games_closed_update` as S9's note asks. Anonymizing
+      (`anonymizePlayer`, `src/admin/players.ts`) sets `anonymized = 1` first, then:
+      - clears the player's dispute reasons;
+      - puts `ANONYMIZED_VOID_REASON` in place of their void reasons, the literal the
+        trigger allows.
+      - The remove and anonymize pages say so.
+    - `e2e.mjs --phase full` ends with `exportLeague` (§6 step 4).
+      - A member gets 403. Ada's file has exactly the listed keys and columns, both
+        seasons, Season 2's `season.start` row, the 8–6, Eve only as a former player,
+        and no session token or passkey identifier.
+      - It's saved under a new `mkdtemp` directory (0700) as a 0600 file. The path is
+        printed and kept in the state file as `exportFile`.
+    - For S15:
+      - Size: an empty league's export is about 2.2 KB. Each confirmed game with its four
+        players and four confirmations adds about 868 bytes (measured here with 2,000
+        games). So the 5 MB import cap takes about 6,000 confirmed games, and an export
+        past that can't be imported.
+      - `players.display_name_key` is exported. The import should check that it equals
+        `displayNameKey(display_name)`, or recompute it.
+      - `audit_log.detail` is exported as stored: JSON text, not an object.
+      - The placeholder void reason passes `parseReason(value, { required: true })`
+        unchanged, so a league that anonymized a voiding admin round-trips.
+      - An exported dispute reason may belong to a since-anonymized player only if it was
+        written before migration 12, which clears those.
+    - Found by S14's security review (2026-12-23), all Low, fixed here:
+      - Another site could use up the day's exports: `SameSite=Lax` sends the session
+        with a cross-site navigation, and each one downloaded the league to the admin's
+        device. Now refused by fetch metadata (§3.9). Tested by "an export another site
+        opens, or a prefetch, is refused and counts for nothing", and by the browser case
+        that the admin page's link is let through.
+      - The rows-read walk skipped `/admin/export` at first, so nothing checked that the
+        refused request stays cheap. It now walks the refusal, as above.
+      - Players anonymized before migration 12 kept their reasons, since a player is
+        anonymized only once. Migration 12 now clears them too. Dispute reasons are
+        cleared on open, withdrawn and expired games only, so a closed row holding one
+        (which the app never writes) can't fail the migration. Tested by "migration 12
+        takes out the reasons of players anonymized before it".
   - Done when: the tests pass, and `e2e.mjs` saves an export against both runtimes.
+    - Both done (2026-12-23):
+      - `test/export.test.ts` and the full suite pass (321 tests), as does
+        `npm run test:browser` (26 cases).
+      - `e2e.mjs --phase full` passes, saving an export, against `wrangler dev` and
+        against a scratch Docker container.
 
 - [ ] **S15: Import during setup** — on a fresh instance, `/setup` accepts an export,
   validates and imports it in one transaction, and the importer picks which player

@@ -1,5 +1,6 @@
 import type { AuditEntry } from "../admin/audit";
 import type { OpenInvite } from "../auth/invites";
+import { EXPORTS_PER_DAY } from "../export/export";
 import {
   describeRules,
   type FieldError,
@@ -332,6 +333,15 @@ export function AdminPage({
       <p>
         <a href="/admin/audit">Audit log</a>
       </p>
+      <h2>Export</h2>
+      <p>
+        Download the league as a file, to keep a copy or to move it to a new instance. It holds
+        every player's name and every game, but no passkeys or links. It's personal data: keep it
+        private. The league can be exported {EXPORTS_PER_DAY} times a day.
+      </p>
+      <p>
+        <a href="/admin/export">Download the export</a>
+      </p>
     </>
   );
 }
@@ -388,7 +398,8 @@ export function RemovePlayerPage({ id, displayName }: { id: number; displayName:
         <p>
           <label>
             <input type="checkbox" name="anonymize" value="1" /> Also anonymize: show them as Former
-            player {id} from now on, everywhere
+            player {id} from now on, everywhere, and remove the reasons they gave for disputing or
+            voiding games
           </label>
         </p>
         <p>
@@ -409,7 +420,8 @@ export function AnonymizePlayerPage({ id, displayName }: { id: number; displayNa
       <h1>Anonymize {displayName}?</h1>
       <p>
         {displayName} was removed but still shows by name. From now on they show as Former player{" "}
-        {id} everywhere: in history, standings and the audit log. This can't be undone.
+        {id} everywhere: in history, standings and the audit log. The reasons they gave for
+        disputing or voiding games are removed. This can't be undone.
       </p>
       <form method="post" action={`/admin/players/${id}/anonymize`}>
         <p>

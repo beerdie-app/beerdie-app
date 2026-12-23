@@ -464,6 +464,55 @@ export const MIGRATIONS: readonly Migration[] = [
       DELETE FROM history_cache;
     END;`,
   },
+  {
+    version: 12,
+    // S14: anonymizing a player takes their own words out of the games (decided with the
+    // user after S9's fifth review). Their dispute reasons become NULL; no closed game the
+    // app writes has one. A voided game must keep a void reason (migration 8's CHECK), so the
+    // one they wrote becomes a fixed placeholder, and games_closed_update, which freezes
+    // voided rows, is recreated to allow that one change: on a voided row, void_reason to the
+    // placeholder, every other column as it was, and only once the admin who voided it is
+    // anonymized (src/admin/players.ts sets that first, in the same transaction). A confirmed
+    // row still changes only by a void, as in migration 9. A voided game doesn't count, so
+    // nothing clears stats_cache for it. Every term is IS, EXISTS, or IN on the NOT NULL
+    // status, so the WHEN never evaluates to NULL.
+    //
+    // A player anonymized before this migration can't be anonymized again, so it takes their
+    // words out itself, as anonymizing now does (S14's security review). Their dispute reasons
+    // are cleared on open, withdrawn and expired games only: no closed game the app wrote has
+    // one, and games_closed_update would refuse the change, so one written by hand would
+    // fail the migration and keep the league from starting.
+    sql: `DROP TRIGGER games_closed_update;
+    CREATE TRIGGER games_closed_update BEFORE UPDATE ON games
+    WHEN OLD.status IN ('confirmed', 'voided') AND NOT (
+      NEW.id IS OLD.id AND NEW.revision IS OLD.revision
+      AND NEW.submitted_by IS OLD.submitted_by AND NEW.season_id IS OLD.season_id
+      AND NEW.rules_id IS OLD.rules_id AND NEW.played_at IS OLD.played_at
+      AND NEW.updated_at IS OLD.updated_at AND NEW.expires_at IS OLD.expires_at
+      AND NEW.score_a IS OLD.score_a AND NEW.score_b IS OLD.score_b
+      AND NEW.winner IS OLD.winner AND NEW.dispute_by IS OLD.dispute_by
+      AND NEW.dispute_reason IS OLD.dispute_reason AND NEW.confirmed_at IS OLD.confirmed_at
+      AND (
+        (OLD.status IS 'confirmed' AND NEW.status IS 'voided')
+        OR (
+          OLD.status IS 'voided' AND NEW.status IS 'voided'
+          AND NEW.voided_by IS OLD.voided_by AND NEW.voided_at IS OLD.voided_at
+          AND NEW.void_reason IS 'Removed when its author was anonymized.'
+          AND EXISTS (SELECT 1 FROM players WHERE id = OLD.voided_by AND anonymized = 1)
+        )
+      )
+    )
+    BEGIN
+      SELECT RAISE(ABORT, 'a confirmed game is never edited');
+    END;
+
+    UPDATE games SET dispute_reason = NULL
+    WHERE dispute_reason IS NOT NULL AND status NOT IN ('confirmed', 'voided')
+      AND dispute_by IN (SELECT id FROM players WHERE anonymized = 1);
+    UPDATE games SET void_reason = 'Removed when its author was anonymized.'
+    WHERE status = 'voided' AND void_reason IS NOT 'Removed when its author was anonymized.'
+      AND voided_by IN (SELECT id FROM players WHERE anonymized = 1);`,
+  },
 ];
 
 export const LATEST_VERSION = MIGRATIONS.at(-1)?.version ?? 0;

@@ -2,6 +2,8 @@
 // drive every ceremony with the soft authenticator, but they choose the headers
 // themselves; here Chromium does, with its virtual authenticator standing in for a
 // device. The steps share one page and run in order, as a player would go.
+
+import { readFile } from "node:fs/promises";
 import { type CDPSession, expect, type Page, type Request, test } from "@playwright/test";
 import { deviceWithPasskeys } from "./device";
 
@@ -467,6 +469,27 @@ test("an admin voids a confirmed game, and it leaves the standings", async () =>
   await expect(
     page.getByRole("cell", { name: `voided game ${game.split("/").at(-1)}`, exact: true }),
   ).toBeVisible();
+});
+
+// S14: the export is a plain link on the admin page. The server refuses one that another
+// site opens, by the Sec-Fetch-Site header, which only a browser sets, so this checks that
+// the link's own request is let through and saved as a download.
+test("an admin downloads the export from the admin page", async () => {
+  await page.goto("/admin");
+  const request = nextRequest(page, "/admin/export");
+  const download = page.waitForEvent("download");
+  await page.getByRole("link", { name: "Download the export" }).click();
+  expect((await (await request).allHeaders())["sec-fetch-site"]).toBe("same-origin");
+  const saved = await download;
+  expect(saved.suggestedFilename()).toMatch(/^beerdie-export-\d{4}-\d{2}-\d{2}\.json$/);
+  const path = await saved.path();
+  const file = JSON.parse(await readFile(path, "utf8"));
+  await saved.delete();
+  expect(file.format).toBe("beerdie-export");
+  expect(file.seasons.map((season: { name: string }) => season.name)).toContain("Spring");
+  expect(file.games.map((game: { status: string }) => game.status)).toContain("voided");
+  // The page stays where it was: a download doesn't navigate.
+  await expect(page).toHaveURL("/admin");
 });
 
 // S13 (SPEC.md §3.8 "Service worker", §5 "PWA"): app.js registered the service worker on

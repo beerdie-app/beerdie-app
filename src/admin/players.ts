@@ -214,12 +214,33 @@ function anonymousName(sql: SqlStorage, playerId: number, now: number): string {
   }
 }
 
+// What a void reason the player wrote becomes when they are anonymized. A voided game must
+// keep a reason (migration 8's CHECK), and migration 12's games_closed_update allows this
+// text alone, written out there as well, since a migration never calls code that may change.
+export const ANONYMIZED_VOID_REASON = "Removed when its author was anonymized.";
+
 function anonymizePlayer(sql: SqlStorage, target: TargetRow, now: number): void {
   const name = anonymousName(sql, target.id, now);
   sql.exec(
     "UPDATE players SET display_name = ?, display_name_key = ?, anonymized = 1 WHERE id = ?",
     name,
     displayNameKey(name),
+    target.id,
+  );
+  // The reasons they wrote are their own words, so they go too (S9's note, decided with the
+  // user). Their dispute reasons: only an open, withdrawn or expired game has one, since an
+  // edit clears it and only a pending game is confirmed. Their void reasons: the
+  // placeholder, which games_closed_update allows now that they are anonymized (above). A
+  // name inside someone else's reason can't be found reliably, so it stays (SPEC.md §4).
+  // Each runs once per player, so neither needs an index on who wrote it.
+  sql.exec(
+    "UPDATE games SET dispute_reason = NULL WHERE dispute_by = ? AND dispute_reason IS NOT NULL",
+    target.id,
+  );
+  sql.exec(
+    `UPDATE games SET void_reason = ?1
+     WHERE voided_by = ?2 AND status = 'voided' AND void_reason IS NOT ?1`,
+    ANONYMIZED_VOID_REASON,
     target.id,
   );
   // The new-player invites that carried the old name: the one the player joined with, and

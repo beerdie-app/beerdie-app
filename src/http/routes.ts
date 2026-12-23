@@ -10,6 +10,7 @@ import {
   adminChangeRules,
   adminCreateInvite,
   adminDemote,
+  adminExport,
   adminPage,
   adminPromote,
   adminReenroll,
@@ -130,6 +131,7 @@ export const ROUTES: readonly Route[] = [
   { method: "POST", path: "/admin/rules", access: "admin", handler: adminChangeRules },
   { method: "POST", path: "/admin/seasons", access: "admin", handler: adminStartSeason },
   { method: "GET", path: "/admin/audit", access: "admin", handler: adminAudit },
+  { method: "GET", path: "/admin/export", access: "admin", handler: adminExport },
 ];
 
 function guard(access: Access): MiddlewareHandler<AppEnv> {
