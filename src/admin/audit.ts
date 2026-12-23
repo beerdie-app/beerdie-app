@@ -77,6 +77,7 @@ interface AuditRow extends Record<string, SqlStorageValue> {
 interface InviteName {
   kind: string;
   name: string;
+  createdAt: number;
 }
 
 const TARGET = /^(player|invite|rules|season|game):([1-9][0-9]*)$/;
@@ -133,15 +134,15 @@ export function listAudit(
   const inviteIds = targetIds(shown, "invite");
   const invites = new Map<number, InviteName>(
     sql
-      .exec<{ id: number; kind: string; name: string | null }>(
-        `SELECT invites.id, invites.kind,
+      .exec<{ id: number; kind: string; name: string | null; created_at: number }>(
+        `SELECT invites.id, invites.kind, invites.created_at,
                 COALESCE(invites.display_name, players.display_name) AS name
          FROM invites LEFT JOIN players ON players.id = invites.player_id
          WHERE invites.id IN (SELECT value FROM json_each(?))`,
         JSON.stringify(inviteIds),
       )
       .toArray()
-      .map((row) => [row.id, { kind: row.kind, name: row.name ?? "?" }]),
+      .map((row) => [row.id, { kind: row.kind, name: row.name ?? "?", createdAt: row.created_at }]),
   );
 
   // A rules change reads as the rules it set.
@@ -172,7 +173,11 @@ export function listAudit(
   const playerName = (id: number) => players.get(id) ?? `player ${id}`;
   const entries = shown.map((row): AuditEntry => {
     const target = parseTarget(row.target);
-    const invite = target?.table === "invite" ? invites.get(target.id) : undefined;
+    // An invite's row is written with its invite.create entry, at the same time, so an entry
+    // older than the invite is about another: one from an imported league, whose invites
+    // weren't exported and whose ids new invites take again (S15's security review).
+    const found = target?.table === "invite" ? invites.get(target.id) : undefined;
+    const invite = found && found.createdAt <= row.at ? found : undefined;
     let name = row.target;
     if (target?.table === "player") name = playerName(target.id);
     else if (target?.table === "invite") name = invite?.name ?? row.target;

@@ -1,11 +1,9 @@
 import { DurableObject } from "cloudflare:workers";
 import { Hono } from "hono";
-import { bodyLimit } from "hono/body-limit";
 import { type Config, readConfig } from "./config";
 import { migrate, type SchemaStatus } from "./db/migrate";
 import type { AppEnv, LeagueContext } from "./http/context";
 import {
-  BODY_LIMIT,
   configError,
   hostPinning,
   logError,
@@ -74,10 +72,7 @@ export class League extends DurableObject<Env> {
     app.use("*", configError);
     app.use("*", hostPinning);
     app.use("*", originCheck);
-    app.use(
-      "*",
-      bodyLimit({ maxSize: BODY_LIMIT, onError: (c) => c.text("payload too large", 413) }),
-    );
+    // Each route applies its own body limit (mountRoutes).
     mountRoutes(app, ROUTES);
     app.onError(logError);
     return app;

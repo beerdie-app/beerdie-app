@@ -88,9 +88,11 @@ async function expectPageOrigin(request: Promise<Request>) {
 
 test("setup registers a passkey and lands signed in", async () => {
   await page.goto("/setup");
-  await page.getByLabel("Setup token").fill(SETUP_TOKEN);
-  await page.getByLabel("Display name").fill("Ada");
-  await page.getByRole("button", { name: "Create admin passkey" }).click();
+  // The page's other form starts from an export (S15; import.spec.ts).
+  const form = page.getByRole("form", { name: "A new league" });
+  await form.getByLabel("Setup token").fill(SETUP_TOKEN);
+  await form.getByLabel("Display name").fill("Ada");
+  await form.getByRole("button", { name: "Create admin passkey" }).click();
 
   await expect(page).toHaveURL("/");
   await expect(page.getByText("Signed in as Ada (admin).")).toBeVisible();

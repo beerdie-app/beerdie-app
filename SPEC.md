@@ -674,6 +674,67 @@ and the form re-renders with the errors next to the fields.
     admin and registers a passkey. Every other player has no passkey until an admin
     sends them a `reenroll` invite.
   - Pending games keep their timestamps and may expire immediately. This is expected.
+  - Settled in S15 (2026-12-23):
+    - The setup page has a second form, "Start from an export": the token, the file, and
+      the importer's display name. They name themselves as in recovery (§3.4), matched on
+      `display_name_key` among the file's active players.
+    - Two steps, as for setup: `POST /setup/import/options` (`{ token, displayName,
+      file }`) and `POST /setup/import/register` (`{ credential, file }`). `public/app.js`
+      reads the file on the device and posts it parsed, with both steps. The server keeps
+      nothing between them (a DO SQLite row holds about 2 MB). So the challenge holds the
+      SHA-256 of the file the first step checked, and the second step must send the same
+      file ("the export changed since the first step") and is checked again. Neither
+      setup form takes a challenge the other started. The second step weighs and hashes
+      the file, then finds its challenge and compares the hash, and only then checks the
+      file again, so only the token's holder can have the server check one.
+    - The 5 MB is the file as the export wrote it: the parsed file, serialized again,
+      gives the same bytes. Those two routes take a request of 5 MB + 16 KB; every other
+      route keeps 16 KB (each route applies its own limit, `mountRoutes`).
+    - Setup's states hold: closed is 404, a weak token 503, and recovery 409 ("This
+      league already has players"). The transaction that writes checks again that setup
+      is open (404) and that there are no players (409).
+    - At most 90,000 rows written (§3.13 #22; decided with the user). The import counts
+      the rows it would write before writing any, and refuses a file over that, with a
+      message. A confirmed game writes 23 (the game 3, its four players 3 each, its four
+      confirmations 2 each), so the limit falls at about 3,900 confirmed games, about
+      3.4 MB. Without it, a larger import would fail partway on the free plan, take the
+      rest of the day's writes with it, and fail again the next day.
+      - The count includes what the first reads after the import write (added after
+        S15's security review): 3 per open game, which a member page expires once its
+        week is up, and the first pass over the games, 2 per period (all time and each
+        season) and 1 per player with a confirmed game.
+    - At most 100 seasons (§3.13 #23; added after S15's security review). Each season
+      adds a row to every pass over the games and an option to every picker, for good,
+      which is why the app starts at most one a day. A file's times can be anything up to
+      the import, so that daily limit can't bound it.
+    - Beyond the checks above, a file is refused unless it is as the app writes it, so
+      nothing a page or a query relies on is broken:
+      - display names as `parseDisplayName` stores them, but an anonymized player's
+        exactly as anonymizing writes it: "Former player N", N the player's id, with or
+        without a " (k)" suffix, k from 2 and a safe integer. That can run past 24
+        characters, but not far. Keys as `displayNameKey` gives them and distinct,
+        `removed_at` set exactly when removed, no removed admin, and only removed players
+        anonymized. At least one active player.
+      - rules as `validateRules` accepts and the app stores them; at least one row.
+      - dispute columns only on disputed, withdrawn or expired games, a dispute reason
+        only with `dispute_by`, the submitter among the game's players, and at most 10
+        open games per submitter (`OPEN_GAME_CAP`, which bounds what every member page
+        reads).
+      - none of an anonymized player's own words, since anonymizing can't run on them
+        again: no dispute reason where they are `dispute_by`, and the placeholder void
+        reason where they are `voided_by`.
+      - audit actions the app records, each target of the kind its action names, an
+        actor exactly when the action isn't `admin.recover`, and `detail` byte for byte
+        as `recordAudit` writes it: `{"anonymized":true}` or `{"anonymized":false}` for
+        `player.remove`, `{}` for every other action.
+    - Every player gets a new random user handle; the importer gets the one their
+      passkey was made with. Setup writes no audit row for an import, so an export of
+      the result is the file again.
+    - Invites aren't exported, so the imported league's first new invite takes id 1
+      again. The audit page names an invite only for an entry no older than the invite.
+      That holds for every entry the app writes (an `invite.create` row is written with
+      its invite, at the same time), so the file's `invite:<id>` entries show as they
+      are.
 
 ### 3.10 Distribution and updates
 
@@ -730,7 +791,7 @@ src/stats/{elo,standings,player}.ts   # standings.ts keeps the pass (stats_cache
 src/admin/{access,audit,players,rules,seasons}.ts, src/admin/routes.tsx
 src/views/*.tsx, src/views/time.ts
 src/export/export.ts           # the export (S14)
-src/export/import.ts           # S15
+src/export/import.ts           # the import's checks and writes (S15)
 src/generated/assets.ts        # build output, gitignored
 public/app.js                  # the passkey ceremonies, offline banner and forms, badge (no inline script)
 public/{sw.js,sw-policy.js}    # the service worker and its cache policy (pure; added in S13)
@@ -740,9 +801,9 @@ scripts/{build-assets.mjs,e2e.mjs,browser-test.sh}
 scripts/build-icons.mjs        # draws public/icons/, run by hand (added in S13)
 scripts/verify.sh              # S16
 test/helpers/soft-authenticator.ts   # WebCrypto authenticator: makes "none" attestations and assertions
-test/helpers/{league,games,headers,schema}.ts
+test/helpers/{league,games,headers,schema,import}.ts
 test/**/*.test.ts
-test/browser/{smoke,recovery}.spec.ts, device.ts, playwright.config.ts, tsconfig.json   # Chromium smoke test (Node); recovery.spec.ts added in S5
+test/browser/{smoke,recovery,import}.spec.ts, device.ts, playwright.config.ts, tsconfig.json   # Chromium smoke test (Node); recovery.spec.ts added in S5, import.spec.ts in S15
 docs/self-hosting.md, docs/ci/release.yml   # S16
 README.md                      # a title for now; S16 adds the Deploy button
 ```
@@ -875,6 +936,15 @@ A file marked with a slice doesn't exist yet (map brought up to date in S13,
     Without a cap, a scripted admin session could use up the free plan's daily rows read
     and stop every query in the league until midnight UTC. It's counted in `rate_limits`
     (`exports`), and only when an export succeeds.
+22. An import writes at most 90,000 rows (S15, 2026-12-23, decided with the user; §3.9).
+    The free plan stops every write for the rest of the UTC day at 100,000, so a larger
+    import would fail partway, and fail again each day. The count includes the first
+    reads' writes (§3.9); the rest is for setup's own rows and the day's games. That's
+    about 3,900 confirmed games, which comes before the 5 MB cap (#17).
+23. An import takes at most 100 seasons (S15, 2026-12-23, from its security review; §3.9).
+    The number is a default for the user to confirm. At 100, a pass over the games keeps
+    101 periods, about 200 rows written, or ten games' worth. A league that starts a
+    season a term would take decades to reach it.
 
 ## 4. Security & privacy
 
@@ -1230,8 +1300,24 @@ real container instead.
     two season names share a key, the file has no season, or a `season:<id>` audit
     target names no season in the file;
   - added after S12 (2026-12-22): a void reason is only invisible characters, or a
-    `game:<id>` audit target names no game in the file.
+    `game:<id>` audit target names no game in the file;
+  - added in S15 (2026-12-23): the import would write more than 90,000 rows; a rules row
+    the app can't apply (`('points', NULL)`); an id that isn't a positive safe integer,
+    or repeats; dispute columns on a game that isn't disputed, withdrawn or expired; a
+    display name, player status or audit row not as the app writes them; a submitter
+    with more than 10 open games; the file changed between the two steps;
+  - added after S15's security review (2026-12-23): more than 100 seasons; an
+    anonymized name other than the player's own "Former player N"; an anonymized
+    player's dispute or void reason; an audit `detail` not byte for byte as the app
+    writes it.
 - A rejected import leaves the database empty (transaction rollback).
+- Added in S15 (2026-12-23): the import writes the rows it counts, table by table, as
+  `rowsWritten` measures them, and counts what the first reads after it write (expiry
+  and the first pass). The second step finds its challenge before it checks the file.
+  After an import, the audit log's old `invite:<id>` entries don't name new invites.
+  Every POST route but the import's two refuses a body over 16 KB. The database refuses a `rules` row with points per sink
+  missing, and any change to a `rules` row (update, delete, `INSERT OR REPLACE`, the rowid
+  aliases).
 
 **Browser (Chromium smoke test, `npm run test:browser`)**
 
@@ -1242,6 +1328,8 @@ What the API tests can't see, because they choose the headers themselves.
   - Then a recovery pass (added in S5, 2026-12-19): the container is recreated on the
     same volume with a new throwaway token, and `recovery.spec.ts` runs against the
     league the first pass set up.
+  - Then an import pass (added in S15, 2026-12-23): a fresh volume and token, since an
+    import needs an instance where setup hasn't run.
 - **What it can't touch.**
   - The scratch instance is built under its own image name
     (`docker/compose.scratch.yml`), never the release tag.
@@ -1277,6 +1365,11 @@ What the API tests can't see, because they choose the headers themselves.
   - added in S14 (2026-12-23): the admin downloads the export from the admin page's link.
     The request carries `Sec-Fetch-Site: same-origin`, the download is named for its
     date, and the file holds the season and the voided game from the steps before.
+  - the import pass (added in S15, 2026-12-23), last, on a fresh volume with a new
+    throwaway token (`import.spec.ts`): a file that isn't JSON is refused on the device;
+    a small export, chosen in the "Start from an export" form, is posted parsed with both
+    steps, each carrying the page's `Origin`; Ada lands signed in as admin, the game is
+    in the standings, and `/setup` is 404.
 
 ## 6. Verification
 
@@ -2080,7 +2173,7 @@ It does not build S1.
       - `e2e.mjs --phase full` passes, saving an export, against `wrangler dev` and
         against a scratch Docker container.
 
-- [ ] **S15: Import during setup** — on a fresh instance, `/setup` accepts an export,
+- [x] **S15: Import during setup** — on a fresh instance, `/setup` accepts an export,
   validates and imports it in one transaction, and the importer picks which player
   they are. Others re-enroll through invites.
   - Note from S6 (2026-12-19): migration 8's CHECKs on `games` and its foreign key from
@@ -2223,6 +2316,50 @@ It does not build S1.
     database empty"
   - Done when: the tests pass, and `e2e.mjs --phase import` passes in a fresh
     container.
+    - Both done (2026-12-23):
+      - `test/import.test.ts` and the full suite pass (365 tests), as does
+        `npm run test:browser` (24 smoke, 2 recovery and 3 import cases).
+      - `e2e.mjs --phase full --state <file>` passed against one scratch container.
+        `--phase import` then passed against a second on a fresh volume, with the file
+        `full` saved.
+  - Notes from S15 (2026-12-23):
+    - The import is `src/export/import.ts`. `parseImport` is pure: every check, no SQL.
+      `readImport` adds the size and the file's hash. `writeImport` writes a checked
+      file, synchronously, inside `finishImport`'s transaction (`src/auth/setup.ts`).
+      The handlers are `setupImportOptions` and `setupImportRegister` in
+      `src/auth/routes.tsx`. §3.9 "Settled in S15" has the flow and what is checked.
+    - Decided with the user: an import writes at most 90,000 rows (§3.13 #22). Measured
+      here: a player writes 4 rows, a rules or seasons or audit row 1, a game 3, a game
+      player 3, a confirmation 2 (`IMPORT_ROW_COSTS`). So a confirmed game writes 23, as
+      S10's count of 19 for a game recorded led us to expect. "the import writes the
+      rows it counts" measures each table with `rowsWritten`.
+    - Migration 13 adds the three triggers S7's note asks for, and a fourth,
+      `rules_never_replaced`: a BEFORE INSERT refusing an existing id, since the delete
+      half of an `INSERT OR REPLACE` skips delete triggers. Tested with each statement,
+      the NULL case and the rowid aliases.
+    - Each route now applies its own body limit (`Route.bodyLimit`, default
+      `formBodyLimit`), in place of one middleware for every route, so the import routes
+      can take 5 MB + 16 KB.
+    - The tests' export is written out by hand (`validExport`, `test/helpers/import.ts`),
+      not built from `src/export`, so the importer isn't checked against the exporter's
+      own idea of a file. Each rejection test changes one thing in it and checks the
+      message and that every table is still empty.
+    - `e2e.mjs --phase import` needs `--state` with the `exportFile` and Ada's credential
+      ID that `full` wrote. It checks the instance is a new one (another `instanceId`),
+      compares All time and Season 1 with `full`'s and checks the default is Season 2's
+      empty table. Ada's old passkey is then an unknown credential.
+    - The setup page's two forms each take their name from their heading
+      (`aria-labelledby`), so the browser tests can tell the two "Setup token" fields
+      apart. `smoke.spec.ts`'s setup step now uses the "A new league" form.
+    - S15's security review found a crafted file could leave a league that works but
+      can't be afforded: unbounded seasons (each one more row in every pass), and
+      anonymized names and audit details of any length. It also found that the row count
+      missed what the first reads write, and that old invite entries in the audit log
+      named new invites. Fixed here, each with a test that failed first. §3.9 and §3.13
+      #23 record the rules.
+    - For S16: `scripts/verify.sh` step 7 can run `--phase import` with the state file
+      from step 4, on a second container with a fresh volume and its own token, as done
+      here by hand.
 
 - [ ] **S16: Distribution and end-to-end verification** — `npm run verify` passes. This
   slice includes:

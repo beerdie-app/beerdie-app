@@ -1,10 +1,12 @@
 // First-admin setup and recovery (SPEC.md §3.4): whoever holds SETUP_TOKEN registers the
 // league's first admin passkey. Once that has run, rotating the token reopens setup once,
-// to register a new passkey for an active player and make them admin. Import during setup
-// is S15.
+// to register a new passkey for an active player and make them admin. On a fresh instance,
+// setup can start from an export instead (S15, SPEC.md §3.9): the importer names the active
+// player in the file they are, and that player becomes admin.
 import { revokeLinksBy, revokeLinksFor } from "../admin/access";
 import { recordAudit } from "../admin/audit";
 import { getMeta, setMeta } from "../db/meta";
+import { IMPORT_NOT_FRESH, parseImport, writeImport } from "../export/import";
 import type { LeagueContext } from "../http/context";
 import {
   type ActivePlayer,
@@ -21,6 +23,7 @@ import {
   decodeClientData,
   equalBytes,
   fromBase64url,
+  type RegisteredCredential,
   type RegistrationJSON,
   randomBytes,
   sha256,
@@ -102,13 +105,16 @@ export async function checkSetupToken(
 }
 
 // Stored with the challenge, so registration needs nothing from the client but the
-// credential. A recovery names the player it is for.
+// credential. A recovery names the player it is for. An import names the player in the file
+// who is importing it, and the SHA-256 of the file the first step checked: the file isn't
+// kept between the steps, so the second sends it again and must send the same one.
 interface SetupContext {
   origin: string;
   displayName: string;
   userId: string;
   tokenHash: string;
   playerId?: number;
+  import?: { hash: string; playerId: number };
 }
 
 function issueChallenge(league: LeagueContext, context: SetupContext, userId: Uint8Array) {
@@ -166,15 +172,47 @@ export function startRecovery(
   );
 }
 
-// Verifies the admin's passkey, then creates the league or, for a recovery, replaces the
-// player's passkeys and sessions with the new passkey and makes them admin. Returns the new
-// session's token, or null if another setup or recovery finished first, or the player was
-// removed since. Throws WebAuthnError when a check fails.
-export async function finishSetup(
+// Creation options for the importer's passkey, after the token check and the file's: a new
+// user handle, since none is exported, and the name the file gives the player.
+export function startImport(
+  league: LeagueContext,
+  origin: string,
+  tokenHash: Uint8Array,
+  importer: { id: number; displayName: string },
+  fileHash: Uint8Array,
+) {
+  const userId = randomBytes(16);
+  return issueChallenge(
+    league,
+    {
+      origin,
+      displayName: importer.displayName,
+      userId: toBase64url(userId),
+      tokenHash: toBase64url(tokenHash),
+      import: { hash: toBase64url(fileHash), playerId: importer.id },
+    },
+    userId,
+  );
+}
+
+interface CheckedRegistration {
+  context: SetupContext;
+  registered: RegisteredCredential;
+  tokenHash: Uint8Array;
+  currentToken: string | null;
+  currentHash: Uint8Array;
+}
+
+// The checks before setup, a recovery or an import writes: the challenge (used once, even
+// after a failure), the origin it was issued for, the flow it was started in, the setup token
+// it was started with, and the passkey. `fileHash` is the import's file; null for the others.
+// Throws WebAuthnError when a check fails.
+async function checkRegistration(
   league: LeagueContext,
   origin: string,
   credential: RegistrationJSON,
-): Promise<string | null> {
+  fileHash: Uint8Array | null,
+): Promise<CheckedRegistration> {
   const { sql } = league;
   const clientData = decodeClientData(credential.response.clientDataJSON);
   // Deleted on first use, so a challenge never gets a second try, even after a failure.
@@ -189,17 +227,48 @@ export async function finishSetup(
   const context = JSON.parse(challenge.context) as SetupContext;
   // Started on one host, finished on another: the origin the challenge was issued for.
   if (context.origin !== origin) throw new WebAuthnError("unexpected origin");
+  if (fileHash === null && context.import) {
+    throw new WebAuthnError("this setup started from an export");
+  }
+  if (fileHash !== null && !context.import) {
+    throw new WebAuthnError("this setup didn't start from an export");
+  }
   const tokenHash = fromBase64url(context.tokenHash) ?? new Uint8Array();
   const currentToken = league.config.setupToken;
   const currentHash = await sha256(currentToken ?? "");
   if (!equalBytes(tokenHash, currentHash)) {
     throw new WebAuthnError("setup token changed");
   }
+  if (fileHash !== null && context.import) {
+    const checked = fromBase64url(context.import.hash) ?? new Uint8Array();
+    if (!equalBytes(checked, fileHash)) {
+      throw new WebAuthnError("the export changed since the first step");
+    }
+  }
 
   const registered = await verifyRegistration(credential, clientData, {
     origin: context.origin,
     rpId: new URL(context.origin).hostname,
   });
+  return { context, registered, tokenHash, currentToken, currentHash };
+}
+
+// Verifies the admin's passkey, then creates the league or, for a recovery, replaces the
+// player's passkeys and sessions with the new passkey and makes them admin. Returns the new
+// session's token, or null if another setup or recovery finished first, or the player was
+// removed since. Throws WebAuthnError when a check fails.
+export async function finishSetup(
+  league: LeagueContext,
+  origin: string,
+  credential: RegistrationJSON,
+): Promise<string | null> {
+  const { sql } = league;
+  const { context, registered, tokenHash, currentToken, currentHash } = await checkRegistration(
+    league,
+    origin,
+    credential,
+    null,
+  );
   const session = await newSession();
 
   // No await from here: the check and the writes run as one, and commit together.
@@ -252,5 +321,57 @@ export async function finishSetup(
     if (league.config.publicOrigin === null) setMeta(sql, "origin", context.origin);
     insertSession(sql, session, id, now);
     return session.token;
+  });
+}
+
+export type ImportResult =
+  | { ok: true; token: string }
+  | { ok: false; status: 404 }
+  | { ok: false; status: 400 | 409; error: string };
+
+// Verifies the importer's passkey, then writes the file's rows, the passkey and a session in
+// one transaction, as setup creates a league: no Season 1 and no default rules, since the
+// file brings its own (§3.4), and no audit row, so an export of the result is the file again.
+// `file` is the second step's, with its hash (hashImport). The challenge is found and the hash
+// compared before the file is checked again, so only the setup token's holder can have the
+// server check one (S15's security review). 400 if the file is refused now; 404 if setup
+// closed meanwhile; 409 if the league has players. Throws WebAuthnError when a check fails.
+export async function finishImport(
+  league: LeagueContext,
+  origin: string,
+  credential: RegistrationJSON,
+  file: { file: unknown; hash: Uint8Array },
+): Promise<ImportResult> {
+  const { sql } = league;
+  const { context, registered, tokenHash, currentToken, currentHash } = await checkRegistration(
+    league,
+    origin,
+    credential,
+    file.hash,
+  );
+  const importerId = context.import?.playerId;
+  if (importerId === undefined) throw new WebAuthnError("this setup didn't start from an export");
+  const parsed = parseImport(file.file, league.now());
+  if (!parsed.ok) return { ok: false, status: 400, error: parsed.error };
+  const session = await newSession();
+
+  // No await from here: the checks and the writes run as one, and commit together, or a
+  // failure takes all of them back.
+  return league.storage.transactionSync((): ImportResult => {
+    const state = setupStateFor(league, currentToken === null ? null : currentHash);
+    if (state !== "open") return { ok: false, status: 404 };
+    if (sql.exec("SELECT 1 FROM players LIMIT 1").toArray().length > 0) {
+      return { ok: false, status: 409, error: IMPORT_NOT_FRESH };
+    }
+    const now = league.now();
+    writeImport(sql, parsed.rows, {
+      importerId,
+      importerHandle: fromBase64url(context.userId) ?? new Uint8Array(),
+    });
+    insertPasskey(sql, importerId, registered, now);
+    useToken(sql, tokenHash);
+    if (league.config.publicOrigin === null) setMeta(sql, "origin", context.origin);
+    insertSession(sql, session, importerId, now);
+    return { ok: true, token: session.token };
   });
 }

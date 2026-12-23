@@ -7,6 +7,7 @@ import { Hono } from "hono";
 import { expect, it } from "vitest";
 import { insertSession, newSession } from "../src/auth/session";
 import type { AppEnv } from "../src/http/context";
+import { BODY_LIMIT } from "../src/http/middleware";
 import { ACCESS_LEVELS, mountRoutes, ROUTES, type Route } from "../src/http/routes";
 import { freshLeague, randomToken, setupAdmin, type TestLeague } from "./helpers/league";
 
@@ -215,6 +216,33 @@ it("responses from non-public routes are private to the session", async () => {
         noStore ? "private, no-store" : "private",
       );
       expect(response.headers.get("vary"), label).toBe("Cookie");
+    }
+  }
+});
+
+// Each route applies its own body limit, ahead of its access check (mountRoutes, S15): 16 KB,
+// except the import's two routes, which take the export too (SPEC.md §3.9).
+const IMPORT_ROUTES = new Set(["/setup/import/options", "/setup/import/register"]);
+
+it("every POST route refuses a body over 16 KB, except the import's", async () => {
+  const { league } = await leagueWithCallers();
+  const posts = ROUTES.filter(({ method }) => method === "POST");
+  expect(posts.filter(({ path }) => IMPORT_ROUTES.has(path))).toHaveLength(IMPORT_ROUTES.size);
+  for (const route of posts) {
+    const label = `${route.method} ${route.path}`;
+    const response = await league.fetch(concretePath(route.path), {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: `a=${"x".repeat(BODY_LIMIT)}`,
+    });
+    const text = await response.text();
+    if (IMPORT_ROUTES.has(route.path)) {
+      expect(response.status, label).not.toBe(413);
+    } else {
+      expect({ status: response.status, text }, label).toEqual({
+        status: 413,
+        text: "payload too large",
+      });
     }
   }
 });

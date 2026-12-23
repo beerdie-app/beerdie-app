@@ -7,11 +7,15 @@ import { defineConfig, devices } from "@playwright/test";
 // rather than in the script, so it holds however the tests are run.
 process.env.PLAYWRIGHT_NO_COPY_PROMPT = "1";
 
+// BROWSER_PASS picks the spec: smoke.spec.ts unless it names another pass.
+const PASSES = ["smoke", "recovery", "import"];
+
 export default defineConfig({
   testDir: ".",
   // scripts/browser-test.sh runs the smoke pass, then recreates the container with a new
   // SETUP_TOKEN and runs the recovery pass, which needs the league the first one set up.
-  testMatch: process.env.BROWSER_PASS === "recovery" ? "recovery.spec.ts" : "smoke.spec.ts",
+  // Last, the import pass (S15), on a fresh volume, since an import needs a fresh instance.
+  testMatch: `${PASSES.includes(process.env.BROWSER_PASS ?? "") ? process.env.BROWSER_PASS : "smoke"}.spec.ts`,
   outputDir: "../../test-results/browser",
   forbidOnly: true,
   retries: 0,

@@ -20,9 +20,12 @@ import {
   adminStartSeason,
 } from "../admin/routes";
 import {
+  importBodyLimit,
   inviteOptions,
   invitePage,
   inviteRegister,
+  setupImportOptions,
+  setupImportRegister,
   setupOptions,
   setupPage,
   setupRegister,
@@ -50,6 +53,7 @@ import { playerPageHandler, players } from "../views/players";
 import { standingsPage } from "../views/standings";
 import type { AppEnv } from "./context";
 import { parseId } from "./form";
+import { formBodyLimit } from "./middleware";
 
 export const ACCESS_LEVELS = ["public", "member", "participant", "submitter", "admin"] as const;
 export type Access = (typeof ACCESS_LEVELS)[number];
@@ -59,6 +63,8 @@ export interface Route {
   path: string;
   access: Access;
   handler: Handler<AppEnv>;
+  // The request body's limit: 16 KB (formBodyLimit) unless the route says otherwise.
+  bodyLimit?: MiddlewareHandler<AppEnv>;
 }
 
 const health: Handler<AppEnv> = (c) => {
@@ -71,6 +77,20 @@ export const ROUTES: readonly Route[] = [
   { method: "GET", path: "/setup", access: "public", handler: setupPage },
   { method: "POST", path: "/setup/options", access: "public", handler: setupOptions },
   { method: "POST", path: "/setup/register", access: "public", handler: setupRegister },
+  {
+    method: "POST",
+    path: "/setup/import/options",
+    access: "public",
+    handler: setupImportOptions,
+    bodyLimit: importBodyLimit,
+  },
+  {
+    method: "POST",
+    path: "/setup/import/register",
+    access: "public",
+    handler: setupImportRegister,
+    bodyLimit: importBodyLimit,
+  },
   { method: "GET", path: "/signin", access: "public", handler: signinPage },
   { method: "POST", path: "/signin/options", access: "public", handler: signinOptions },
   { method: "POST", path: "/signin/verify", access: "public", handler: signinVerify },
@@ -164,6 +184,13 @@ export function mountRoutes(app: Hono<AppEnv>, routes: readonly Route[]): void {
     if (!(ACCESS_LEVELS as readonly unknown[]).includes(route.access)) {
       throw new Error(`${route.method} ${route.path} has no valid access level`);
     }
-    app.on(route.method, route.path, guard(route.access), route.handler);
+    // The body's limit first: a request too large is refused before anything reads it.
+    app.on(
+      route.method,
+      route.path,
+      route.bodyLimit ?? formBodyLimit,
+      guard(route.access),
+      route.handler,
+    );
   }
 }
