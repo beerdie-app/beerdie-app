@@ -2,6 +2,8 @@
 // never sends: public/app.js copies it into the hidden field, then runs the passkey
 // ceremony as for setup, posting the fields to the form's action and the passkey to
 // data-finish.
+import { HttpsNotice } from "./https-notice";
+
 export function InvitePage() {
   return (
     <>
@@ -14,6 +16,7 @@ export function InvitePage() {
         If an admin sent you this link because you lost your device, the passkey you create here
         replaces your old ones, which stop working.
       </p>
+      <HttpsNotice />
       <form
         method="post"
         action="/invite/options"

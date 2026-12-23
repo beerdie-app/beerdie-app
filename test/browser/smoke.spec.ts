@@ -468,3 +468,213 @@ test("an admin voids a confirmed game, and it leaves the standings", async () =>
     page.getByRole("cell", { name: `voided game ${game.split("/").at(-1)}`, exact: true }),
   ).toBeVisible();
 });
+
+// S13 (SPEC.md §3.8 "Service worker", §5 "PWA"): app.js registered the service worker on
+// the first page of this run, and it has kept a copy of each member page Ada opened since.
+
+// What this page's caches hold, as "<cache> <path>" for each entry.
+async function cachedEntries(on: Page): Promise<string[]> {
+  return on.evaluate(async () => {
+    const entries: string[] = [];
+    for (const name of await caches.keys()) {
+      for (const request of await (await caches.open(name)).keys()) {
+        const { pathname, search } = new URL(request.url);
+        entries.push(`${name} ${pathname}${search}`);
+      }
+    }
+    return entries.sort();
+  });
+}
+
+// Takes Ada's device off the network, or puts it back. context.setOffline() blocks every
+// request, the service worker's included, but in this Chromium it leaves
+// navigator.onLine, which app.js reads, true: CDP's Network.overrideNetworkState sets
+// that (its replacement for the deprecated Network.emulateNetworkConditions).
+async function setOffline(offline: boolean) {
+  await page.context().setOffline(offline);
+  await cdp.send("Network.overrideNetworkState", {
+    offline,
+    latency: 0,
+    downloadThroughput: -1,
+    uploadThroughput: -1,
+  });
+}
+
+// 11–9 under the rules Ada set above (first to 11, win by 1).
+const ELEVEN_NINE: Entries = [
+  ["Team A, player 1", null, "6"],
+  ["Team A, player 2", "Cy", "5"],
+  ["Team B, player 1", "Eve", "5"],
+  ["Team B, player 2", "Fay", "4"],
+];
+
+test("Chrome reports the app installable", async () => {
+  await page.goto("/");
+  const origin = new URL(BASE_URL).origin;
+  // Registered from /sw.js with the whole site in scope.
+  const scope = await page.evaluate(async () => (await navigator.serviceWorker.ready).scope);
+  expect(scope).toBe(`${origin}/`);
+  const manifest = await cdp.send("Page.getAppManifest");
+  expect(manifest.url).toBe(`${origin}/manifest.webmanifest`);
+  expect(manifest.errors).toEqual([]);
+  const { installabilityErrors } = await cdp.send("Page.getInstallabilityErrors");
+  expect(installabilityErrors).toEqual([]);
+});
+
+test("the app badge shows the waiting count", async () => {
+  const cy = deviceOf("Cy");
+  // Records what app.js asks of the Badging API: a browser test has no home screen to see.
+  await cy.context().addInitScript(() => {
+    const calls: number[] = [];
+    Object.defineProperty(window, "badgeCalls", { value: calls });
+    navigator.setAppBadge = async (count = 0) => {
+      calls.push(count);
+    };
+    navigator.clearAppBadge = async () => {
+      calls.push(0);
+    };
+  });
+  const badgeCalls = () => cy.evaluate(() => Reflect.get(window, "badgeCalls") as number[]);
+
+  await page.goto("/games/new");
+  await fillPlaces(ELEVEN_NINE);
+  await page.getByLabel("Team A score").fill("11");
+  await page.getByLabel("Team B score").fill("9");
+  await page.getByRole("button", { name: "Record game" }).click();
+  await expect(page).toHaveURL("/");
+  await cy.goto("/");
+  await expect(cy.getByRole("link", { name: "1 waiting" })).toBeVisible();
+  expect(await badgeCalls()).toEqual([1]);
+
+  await page.locator("#open").getByRole("link").click();
+  await page.getByRole("button", { name: "Withdraw" }).click();
+  await expect(page.locator("#status")).toHaveText("Withdrawn by Ada");
+  await cy.goto("/");
+  await expect(cy.getByRole("link", { name: "0 waiting" })).toBeVisible();
+  expect(await badgeCalls()).toEqual([0]);
+});
+
+// S13's security review: kept pages mustn't outlive the session that fetched them. A
+// session that lapses (or is revoked) sends its next page to /signin, and every sign-in,
+// invite and setup starts on a page with no session; such a page clears them.
+test("a page without a session clears the kept pages", async () => {
+  const cy = deviceOf("Cy");
+  await cy.goto("/standings");
+  expect(await cachedEntries(cy)).toEqual(expect.arrayContaining(["pages /", "pages /standings"]));
+
+  // As if the session had lapsed: the browser no longer sends it.
+  await cy.context().clearCookies();
+  await cy.goto("/standings");
+  await expect(cy).toHaveURL("/signin");
+  await expect(cy.getByRole("button", { name: "Sign in with a passkey" })).toBeVisible();
+  await expect
+    .poll(async () => (await cachedEntries(cy)).filter((entry) => !entry.startsWith("shell ")))
+    .toEqual([]);
+});
+
+test("offline, a cached member page shows the 'as of' banner", async () => {
+  await page.goto("/standings");
+  const banner = page.locator("#offline");
+  await expect(banner).toBeHidden();
+  const renderedAt = (await banner.locator("time").getAttribute("datetime")) ?? "";
+  expect(renderedAt).toMatch(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d\.\d{3}Z$/);
+
+  await setOffline(true);
+  try {
+    await page.goto("/standings");
+    await expect(page.getByRole("heading", { name: "Standings" })).toBeVisible();
+    await expect(banner).toBeVisible();
+    await expect(banner).toHaveText(/^Offline — showing data as of \d{4}-\d\d-\d\d \d\d:\d\d UTC$/);
+    // The copy kept when the page was last opened, not a new one.
+    await expect(banner.locator("time")).toHaveAttribute("datetime", renderedAt);
+
+    // A page never opened here has no copy, so the offline page answers.
+    await page.goto("/players/999");
+    await expect(page.getByRole("heading", { name: "You're offline" })).toBeVisible();
+  } finally {
+    await setOffline(false);
+  }
+});
+
+test("write forms are disabled offline", async () => {
+  await page.goto("/standings");
+  await setOffline(true);
+  try {
+    // The cached copy, opened offline: its one write form, sign-out, is disabled.
+    await page.goto("/standings");
+    await expect(page.getByRole("button", { name: "Sign out" })).toBeDisabled();
+    await expect(page.getByText("Needs a connection")).toBeVisible();
+    // The season picker only reads (a GET form), so it stays usable.
+    await expect(page.getByRole("button", { name: "Show" })).toBeEnabled();
+  } finally {
+    await setOffline(false);
+  }
+  await expect(page.getByRole("button", { name: "Sign out" })).toBeEnabled();
+  await expect(page.getByText("Needs a connection")).toHaveCount(0);
+
+  // Losing the connection with a form open disables it until the connection is back.
+  await page.goto("/games/new");
+  const record = page.getByRole("button", { name: "Record game" });
+  const form = page.locator('form[action="/games"]');
+  await expect(record).toBeEnabled();
+  await setOffline(true);
+  try {
+    await expect(record).toBeDisabled();
+    await expect(form.getByText("Needs a connection")).toBeVisible();
+  } finally {
+    await setOffline(false);
+  }
+  await expect(record).toBeEnabled();
+  await expect(form.getByText("Needs a connection")).toHaveCount(0);
+});
+
+test("sign-out clears every cache", async () => {
+  await page.goto("/standings");
+  const before = await cachedEntries(page);
+  expect(before).toEqual(
+    expect.arrayContaining(["pages /", "pages /standings", "shell /offline.html"]),
+  );
+
+  const signOut = nextRequest(page, "/signout");
+  await page.getByRole("button", { name: "Sign out" }).click();
+  await expectPageOrigin(signOut);
+  await expect(page).toHaveURL("/signin");
+  await expect(page.getByRole("button", { name: "Sign in with a passkey" })).toBeVisible();
+
+  // No member page is left. The shell cache went too: the sign-in page put back only the
+  // files it loaded itself, and the offline page isn't one of them.
+  const after = await cachedEntries(page);
+  expect(after.filter((entry) => !entry.startsWith("shell "))).toEqual([]);
+  expect(after).not.toContain("shell /offline.html");
+});
+
+test("insecure context shows the passkeys-need-HTTPS page", async ({ browser }) => {
+  // localhost is always a secure context, so the override stands in for plain HTTP on a
+  // LAN address; the manual checklist covers the real thing.
+  const device = await deviceWithPasskeys(browser, BASE_URL, errors);
+  try {
+    await device.page.addInitScript(() => {
+      Object.defineProperty(window, "isSecureContext", { value: false });
+    });
+    for (const path of ["/signin", "/invite"]) {
+      await device.page.goto(path);
+      await expect(
+        device.page.getByRole("heading", { name: "Passkeys need HTTPS" }),
+        path,
+      ).toBeVisible();
+      await expect(
+        device.page.getByRole("link", { name: "the HTTPS recipes" }),
+        path,
+      ).toHaveAttribute("href", /\/docs\/self-hosting\.md#https$/);
+      // The passkey form is hidden: it can't work here.
+      await expect(device.page.getByRole("button"), path).toHaveCount(0);
+    }
+  } finally {
+    await device.page.context().close();
+  }
+
+  // A secure context never shows it. Ada signed out above.
+  await page.goto("/signin");
+  await expect(page.getByRole("heading", { name: "Passkeys need HTTPS" })).toBeHidden();
+  await expect(page.getByRole("button", { name: "Sign in with a passkey" })).toBeVisible();
+});

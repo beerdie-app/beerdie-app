@@ -1,4 +1,5 @@
 import { MIN_SETUP_TOKEN_DISTINCT, MIN_SETUP_TOKEN_LENGTH } from "../auth/setup";
+import { HttpsNotice } from "./https-notice";
 
 // public/app.js runs the passkey ceremony for forms marked data-webauthn="register":
 // it posts the fields as JSON to the form's action, then the credential to data-finish.
@@ -11,6 +12,7 @@ export function SetupPage() {
         will see (a nickname is fine). Then create a passkey on this device: you become the league's
         first admin.
       </p>
+      <HttpsNotice />
       <form
         method="post"
         action="/setup/options"
@@ -58,6 +60,7 @@ export function RecoveryPage() {
         should become admin. They create a new passkey on this device, and their old passkeys and
         sessions stop working.
       </p>
+      <HttpsNotice />
       <form
         method="post"
         action="/setup/options"

@@ -1,7 +1,8 @@
 // @ts-check
 // The app's one script (SPEC.md §3.8): the passkey ceremonies, registration and sign-in,
-// and the invite link's fragment. Pages work as plain forms otherwise; there is no inline
-// script.
+// the invite link's fragment, the service worker and what goes with it (the offline
+// banner, write forms disabled offline, sign-out clearing every cache), and the app
+// badge. Pages work as plain forms otherwise; there is no inline script.
 
 /** @param {ArrayBuffer} buffer */
 function toBase64url(buffer) {
@@ -155,4 +156,89 @@ for (const form of document.querySelectorAll("form[data-webauthn]")) {
     ? CEREMONIES[element.dataset.webauthn ?? ""]
     : undefined;
   if (ceremony) ceremonyForm(element, ceremony);
+}
+
+// Passkeys need a secure context (HTTPS, or localhost). Without one, the pages that use
+// them show why in place of a form that can't work.
+if (!window.isSecureContext) {
+  for (const notice of document.querySelectorAll("[data-needs-https]")) {
+    /** @type {HTMLElement} */ (notice).hidden = false;
+  }
+  for (const form of document.querySelectorAll("form[data-webauthn]")) {
+    /** @type {HTMLElement} */ (form).hidden = true;
+  }
+}
+
+// The service worker keeps member pages for reading offline (public/sw.js). Browsers
+// offer it only in a secure context. Without it the app works as before, online.
+if (window.isSecureContext && "serviceWorker" in navigator) {
+  navigator.serviceWorker.register("/sw.js", { scope: "/" }).catch(() => {});
+}
+
+// Offline, a member page shows how old it is (the banner holds the time the server
+// rendered it), and every form that writes is disabled until the connection is back.
+// GET forms, such as the season picker, only read, so they stay usable.
+const offlineBanner = document.getElementById("offline");
+const writeForms = [...document.forms].filter((form) => form.method === "post");
+
+function showConnection() {
+  const offline = !navigator.onLine;
+  if (offlineBanner) offlineBanner.hidden = !offline;
+  for (const form of writeForms) {
+    // Only buttons disabled here are enabled again: a passkey form disables its own
+    // while it runs.
+    for (const button of form.querySelectorAll("button")) {
+      if (offline && !button.disabled) {
+        button.disabled = true;
+        button.dataset.offline = "";
+      } else if (!offline && button.dataset.offline !== undefined) {
+        button.disabled = false;
+        delete button.dataset.offline;
+      }
+    }
+    const note = form.querySelector(".needs-connection");
+    if (offline && !note) {
+      const added = document.createElement("span");
+      added.className = "needs-connection";
+      added.textContent = "Needs a connection";
+      form.append(added);
+    } else if (!offline && note) {
+      note.remove();
+    }
+  }
+}
+window.addEventListener("online", showConnection);
+window.addEventListener("offline", showConnection);
+showConnection();
+
+// Sign-out clears every cache, so the member pages kept for offline reading don't stay
+// on a shared device. Then the form posts as usual, which ends the session: it does even
+// if clearing failed.
+for (const form of document.querySelectorAll('form[action="/signout"]')) {
+  const signOut = /** @type {HTMLFormElement} */ (form);
+  signOut.addEventListener("submit", (event) => {
+    if (!("caches" in window)) return;
+    event.preventDefault();
+    caches
+      .keys()
+      .then((names) => Promise.all(names.map((name) => caches.delete(name))))
+      .catch(() => {})
+      .finally(() => signOut.submit());
+  });
+}
+
+// A page rendered without a session (sign-in, invite, setup) means the session that kept
+// member pages here has ended: signed out, lapsed or revoked, since its next page lands on
+// /signin. Its kept pages go, so the next player on the device can't read them offline.
+// Every sign-in starts on such a page. "pages" is public/sw.js's cache of member pages.
+if (!document.querySelector("[data-waiting]") && "caches" in window) {
+  caches.delete("pages").catch(() => {});
+}
+
+// The app badge shows the count of games waiting for you, as the nav bar does. A page
+// without the count (signed out) clears it.
+if ("setAppBadge" in navigator) {
+  const count = Number(document.querySelector("[data-waiting]")?.getAttribute("data-waiting"));
+  const badge = count > 0 ? navigator.setAppBadge(count) : navigator.clearAppBadge();
+  badge.catch(() => {});
 }
