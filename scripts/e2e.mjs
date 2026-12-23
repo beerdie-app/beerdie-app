@@ -17,12 +17,17 @@
 // records 7–5, Di rejects it, Ada edits it to 8–6, and the other three confirm it;
 // standings: empty until then, and Ada and Bo on 1016, Cy and Di on 984 after; the pairs
 // table empty, and each player's page with their Elo and the game; seasons: Ada starts
-// Season 2, whose table is empty, while All time is unchanged).
+// Season 2, whose table is empty, while All time is unchanged; export: a member is refused,
+// and Ada's export carries both seasons and no credential, and is saved to a new temp
+// directory, readable only by you, its path printed and kept in the state file as
+// `exportFile` for the import phase).
 //
 // The recover phase needs an instance that full has run against with --state, restarted
 // with a new SETUP_TOKEN (given the same way), and the same --state file: Ada recovers
 // admin access with a new passkey, and her old one stops working.
-import { readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { parseArgs } from "node:util";
 // TypeScript, run directly: Node strips the types. The tests use the same authenticator.
 import {
@@ -930,6 +935,135 @@ async function seasons({ request, cookie, postForm, sessions }) {
   console.log("ok   Ada starts Season 2: its table is empty, and All time is unchanged");
 }
 
+// SPEC.md §3.9: the export's keys, and each table's columns, written out here rather than
+// read from src/, as the tests do. A row with any other key fails, so a credential column
+// can't come along unseen.
+const EXPORT_KEYS = [
+  "format",
+  "version",
+  "exported_at",
+  "players",
+  "rules",
+  "seasons",
+  "games",
+  "game_players",
+  "confirmations",
+  "audit_log",
+];
+const EXPORT_COLUMNS = {
+  players: [
+    "id",
+    "display_name",
+    "display_name_key",
+    "is_admin",
+    "status",
+    "anonymized",
+    "created_at",
+    "removed_at",
+  ],
+  rules: ["id", "target", "win_by", "sink_rule", "sink_points", "created_by", "created_at"],
+  seasons: ["id", "name", "started_at", "started_by"],
+  games: [
+    "id",
+    "status",
+    "revision",
+    "submitted_by",
+    "season_id",
+    "rules_id",
+    "played_at",
+    "updated_at",
+    "expires_at",
+    "score_a",
+    "score_b",
+    "winner",
+    "dispute_by",
+    "dispute_reason",
+    "confirmed_at",
+    "voided_by",
+    "voided_at",
+    "void_reason",
+  ],
+  game_players: ["game_id", "player_id", "team", "points", "sinks"],
+  confirmations: ["game_id", "player_id", "revision", "confirmed_at"],
+  audit_log: ["id", "at", "actor_id", "action", "target", "detail"],
+};
+
+// SPEC.md §3.9 "Export", §6 step 4 and S14's Done-when: a member can't export, and Ada's
+// export, taken after Season 2 starts, carries both seasons and no credential. It's saved to
+// a new temp directory, readable only by you (it holds names: personal data), for S15's
+// import phase.
+async function exportLeague({ request, cookie, sessions, state }) {
+  const member = await request("/admin/export", { headers: { Cookie: sessions.Di } });
+  check(member.status === 403, `/admin/export as Di: status ${member.status}, expected 403`);
+  await member.arrayBuffer();
+
+  const response = await request("/admin/export", { headers: { Cookie: cookie } });
+  check(response.status === 200, `/admin/export: status ${response.status}, expected 200`);
+  checkSecurityHeaders(response, "/admin/export");
+  const type = response.headers.get("content-type") ?? "";
+  check(type.startsWith("application/json"), `/admin/export: Content-Type ${type}`);
+  const cacheControl = response.headers.get("cache-control");
+  check(cacheControl === "private, no-store", `/admin/export: Cache-Control ${cacheControl}`);
+  const disposition = response.headers.get("content-disposition") ?? "";
+  const filename = /^attachment; filename="(beerdie-export-\d{4}-\d{2}-\d{2}\.json)"$/.exec(
+    disposition,
+  )?.[1];
+  check(filename, `/admin/export: Content-Disposition ${disposition}`);
+  const text = await response.text();
+  const file = JSON.parse(text);
+
+  const keys = Object.keys(file).join(", ");
+  check(keys === EXPORT_KEYS.join(", "), `export keys: ${keys}`);
+  check(file.format === "beerdie-export" && file.version === 1, "export format or version");
+  check(Number.isSafeInteger(file.exported_at), `export exported_at: ${file.exported_at}`);
+  for (const [table, columns] of Object.entries(EXPORT_COLUMNS)) {
+    check(Array.isArray(file[table]) && file[table].length > 0, `export ${table}: no rows`);
+    for (const row of file[table]) {
+      const found = Object.keys(row).sort().join(", ");
+      check(found === [...columns].sort().join(", "), `export ${table} row has ${found}`);
+    }
+  }
+  // No session token, and none of Ada's passkey's identifiers (from the state file, when
+  // there is one), in any field.
+  const secrets = [cookie, ...Object.values(sessions)].map((value) => value.split("=")[1]);
+  if (state?.ada) secrets.push(state.ada.credentialId, state.ada.userHandle);
+  for (const secret of secrets) {
+    check(secret && !text.includes(secret), "the export carries a credential");
+  }
+  console.log("ok   a member can't export; Ada's export has every table and no credential");
+
+  // Eve was removed and anonymized, and Fay joined later to try a confirm she can't make.
+  check(!/\bEve\b/.test(text), "the export still names Eve");
+  const anonymized = file.players.filter((player) => player.anonymized === 1);
+  const named = file.players.filter((player) => player.anonymized === 0);
+  const names = named.map((player) => player.display_name).join(", ");
+  check(names === "Ada, Bo, Cy, Di, Fay", `export players: ${names}`);
+  check(
+    anonymized.length === 1 && /^Former player \d+$/.test(anonymized[0].display_name),
+    `export anonymized players: ${anonymized.map((player) => player.display_name).join(", ")}`,
+  );
+  const seasonNames = file.seasons.map((season) => season.name).join(", ");
+  check(seasonNames === "Season 1, Season 2", `export seasons: ${seasonNames}`);
+  const second = file.seasons[1].id;
+  check(
+    file.audit_log.some(
+      (entry) => entry.action === "season.start" && entry.target === `season:${second}`,
+    ),
+    `export audit_log: no season.start for season:${second}`,
+  );
+  const confirmed = file.games.filter((game) => game.status === "confirmed");
+  check(
+    confirmed.length === 1 && confirmed[0].score_a === 8 && confirmed[0].score_b === 6,
+    `export confirmed games: ${JSON.stringify(confirmed.map((game) => game.id))}`,
+  );
+  console.log("ok   the export carries both seasons, the 8–6, and Eve only as a former player");
+
+  const path = join(await mkdtemp(join(tmpdir(), "beerdie-export-")), filename);
+  await writeFile(path, text, { mode: 0o600 });
+  if (state) state.exportFile = path;
+  console.log(`ok   export saved to ${path}`);
+}
+
 // SPEC.md §6 step 4, as far as the slices built so far go.
 async function full(context) {
   const cookie = await setup(context);
@@ -938,6 +1072,7 @@ async function full(context) {
   const game = await games({ ...context, cookie, postForm: enrolled.postForm, sessions });
   await lifecycle({ ...context, cookie, postForm: enrolled.postForm, sessions, ...game });
   await seasons({ ...context, cookie, postForm: enrolled.postForm, sessions });
+  await exportLeague({ ...context, cookie, sessions });
 }
 
 const PHASES = { health, setup, full, recover };

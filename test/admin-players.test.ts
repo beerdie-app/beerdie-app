@@ -18,6 +18,7 @@ import {
   listOpenInvites as listOpenInvitesService,
   revokeInvite as revokeInviteService,
 } from "../src/auth/invites";
+import { confirm, reject, submit, voidGame, withdraw } from "./helpers/games";
 import {
   acceptInvite,
   anonymize,
@@ -460,6 +461,87 @@ it("a removed player can be anonymized later", async () => {
     ["2026-12-17 20:01 UTC", "Ada", "anonymized Former player 2"],
     ["2026-12-17 20:00 UTC", "Ada", "removed Former player 2"],
   ]);
+});
+
+it("anonymizing clears the reasons the player wrote, and a void reason becomes a placeholder", async () => {
+  // Their own words (S9's note, decided with the user): a dispute reason goes, and a void
+  // reason, which a voided game must keep, becomes a placeholder. Anyone else's stay. A name
+  // inside someone else's reason can't be found reliably (SPEC.md §4 "Privacy").
+  const PLACEHOLDER = "Removed when its author was anonymized.";
+  const { league, admin, players } = await leagueWithPlayers(["Bo", "Cy", "Di"]);
+  const { Bo, Cy, Di } = players;
+  const games = () =>
+    league.query(
+      `SELECT id, status, dispute_by, dispute_reason, voided_by, voided_at, void_reason
+       FROM games ORDER BY id`,
+    );
+  // Games 1 and 2: disputed by Bo, and game 2 withdrawn then. Game 3: disputed by Cy. Game 6:
+  // disputed by Di.
+  for (const [game, player, reason] of [
+    [1, Bo, "Bo says it was 7–6"],
+    [2, Bo, "Bo again"],
+    [3, Cy, "Cy disagrees"],
+  ] as const) {
+    await expectRedirect(await submit(league, admin.cookie), "/");
+    await expectRedirect(await reject(league, player.cookie, game, 1, reason), `/games/${game}`);
+  }
+  await expectRedirect(await withdraw(league, admin.cookie, 2), "/games/2");
+  // Games 4 and 5: confirmed, then voided by Bo as an admin, and by Ada.
+  for (const game of [4, 5]) {
+    await expectRedirect(await submit(league, admin.cookie), "/");
+    for (const player of [Bo, Cy, Di]) {
+      await expectRedirect(await confirm(league, player.cookie, game, 1), `/games/${game}`);
+    }
+  }
+  await expectRedirect(await promote(league, admin.cookie, 2), "/admin");
+  await expectRedirect(await voidGame(league, Bo.cookie, 4, "Bo voided this"), "/games/4");
+  await expectRedirect(await voidGame(league, admin.cookie, 5, "Ada voided this"), "/games/5");
+  await expectRedirect(await submit(league, admin.cookie), "/");
+  await expectRedirect(await reject(league, Di.cookie, 6, 1, "Di disagrees"), "/games/6");
+  const before = await games();
+
+  // Removing Bo without anonymizing keeps their words, as it keeps their name.
+  await expectRedirect(await removePlayer(league, admin.cookie, 2), "/admin");
+  expect(await games()).toEqual(before);
+
+  league.clock.now = T0 + MINUTE;
+  await expectRedirect(await anonymize(league, admin.cookie, 2), "/admin");
+  const voidedAt = before[3]?.voided_at;
+  expect(await games()).toEqual([
+    {
+      id: 1,
+      status: "disputed",
+      dispute_by: 2,
+      dispute_reason: null,
+      voided_by: null,
+      voided_at: null,
+      void_reason: null,
+    },
+    {
+      id: 2,
+      status: "withdrawn",
+      dispute_by: 2,
+      dispute_reason: null,
+      voided_by: null,
+      voided_at: null,
+      void_reason: null,
+    },
+    before[2],
+    { ...before[3], voided_by: 2, voided_at: voidedAt, void_reason: PLACEHOLDER },
+    before[4],
+    before[5],
+  ]);
+  const page = await (await get(league, "/games/4", Cy.cookie)).text();
+  expect(page).toContain(`by Former player 2: <bdi>${PLACEHOLDER}</bdi>`);
+  expect(page).not.toContain("Bo voided this");
+  const disputed = await (await get(league, "/games/1", Cy.cookie)).text();
+  expect(disputed).toContain("Disputed by Former player 2");
+  expect(disputed).not.toContain("Bo says");
+
+  // Removing with the box ticked does the same at once.
+  await expectRedirect(await removePlayer(league, admin.cookie, 4, { anonymize: true }), "/admin");
+  expect((await games())[5]).toEqual({ ...before[5], dispute_reason: null });
+  expect((await games())[2]).toEqual(before[2]);
 });
 
 it("only a removed player who keeps their name can be anonymized", async () => {

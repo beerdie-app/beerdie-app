@@ -1,7 +1,8 @@
-// The admin pages (SPEC.md §3.8): players and invites, league rules, seasons, and the audit
-// log. Export arrives with its slice. Every action is a plain form post.
+// The admin pages (SPEC.md §3.8): players and invites, league rules, seasons, the audit log,
+// and the export. Every action is a plain form post; the export is a plain link.
 import type { Context, Handler } from "hono";
 import { createInvite, createReenrollInvite, listOpenInvites, revokeInvite } from "../auth/invites";
+import { exportFilename, exportLeague } from "../export/export";
 import { currentRules } from "../games/service";
 import { validateRules } from "../games/validate";
 import { type AppEnv, signedIn } from "../http/context";
@@ -218,6 +219,35 @@ export const adminStartSeason: Handler<AppEnv> = async (c) => {
     return renderAdmin(c, result.status, { seasonForm: { name: typed, error: result.error } });
   }
   return c.redirect("/admin", 303);
+};
+
+// Whether a request for the export came from somewhere other than the admin clicking it or
+// typing its address: another site's navigation, which SameSite=Lax sends the session with,
+// or a prefetch or prerender. Each would download the league to the admin's device and use
+// up one of the day's exports (S14's security review). A client that sends no fetch
+// metadata (an older browser, a script) is let through: the session and the cap still apply.
+export const NOT_FROM_ADMIN_PAGE = "Open the export from the admin page.";
+function notFromAdmin(c: Context<AppEnv>): boolean {
+  const site = c.req.header("Sec-Fetch-Site");
+  if (site !== undefined && site !== "same-origin" && site !== "none") return true;
+  const purpose = `${c.req.header("Sec-Purpose") ?? ""} ${c.req.header("Purpose") ?? ""}`;
+  return /\bprefetch\b/i.test(purpose);
+}
+
+// The export (§3.9): the league as a JSON file, saved by the browser as a download. It holds
+// every player's name and results, so no cache may keep a copy, the browser's included, and
+// the service worker never stores it (public/sw-policy.js). Set first, so a refusal carries it
+// too.
+export const adminExport: Handler<AppEnv> = (c) => {
+  c.header("Cache-Control", "private, no-store");
+  if (notFromAdmin(c)) return c.text(NOT_FROM_ADMIN_PAGE, 403);
+  const result = exportLeague(c.var.league, signedIn(c));
+  if (!result.ok) return refused(c, result);
+  c.header(
+    "Content-Disposition",
+    `attachment; filename="${exportFilename(result.file.exported_at)}"`,
+  );
+  return c.json(result.file);
 };
 
 export const adminAudit: Handler<AppEnv> = (c) => {
