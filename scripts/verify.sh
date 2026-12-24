@@ -79,6 +79,18 @@ new_token() {
   export SETUP_TOKEN
 }
 
+# secrets_only_from <wrangler log> <file name>: wrangler logs "Using secrets defined in
+# <path>" for each file it reads secrets from. Succeeds only if there is at least one such
+# line and each names that file. Requiring the line means a wrangler whose message changes
+# fails here, rather than passing unchecked.
+secrets_only_from() {
+  local sources source
+  sources="$(grep -o 'Using secrets defined in .*' "$1" | sed 's/^Using secrets defined in //')" || return 1
+  while IFS= read -r source; do
+    [[ "$source" == "$2" || "$source" == */"$2" ]] || return 1
+  done <<<"$sources"
+}
+
 ensure_free "$BASE"
 ensure_free "$DEV_BASE"
 
@@ -88,16 +100,21 @@ npm run typecheck
 npm test
 # Starts and removes its own container on 8080, so it runs before step 3 claims the port.
 npm run test:browser
-# zizmor given the directory collects no inputs (it looks for .github/workflows), so each
-# draft is named.
+# The workflows in .github/workflows, and any drafts in docs/ci waiting for a person to move
+# them there. zizmor given a directory looks only in .github/workflows, so each file is
+# named, and only those files are mounted, read-only.
 shopt -s nullglob
-workflows=(docs/ci/*.yml docs/ci/*.yaml)
+workflows=(.github/workflows/*.yml .github/workflows/*.yaml docs/ci/*.yml docs/ci/*.yaml)
 shopt -u nullglob
 if ((${#workflows[@]} == 0)); then
-  echo "verify: no workflow drafts in docs/ci" >&2
+  echo "verify: no workflows in .github/workflows or docs/ci" >&2
   exit 1
 fi
-docker run --rm --network none -v "$PWD/docs/ci:/work/docs/ci:ro" -w /work "$ZIZMOR_IMAGE" \
+mounts=()
+for workflow in "${workflows[@]}"; do
+  mounts+=(-v "$PWD/$workflow:/work/$workflow:ro")
+done
+docker run --rm --network none "${mounts[@]}" -w /work "$ZIZMOR_IMAGE" \
   --offline --persona pedantic "${workflows[@]}"
 
 step "2/9: bundle and image"
@@ -158,6 +175,14 @@ setsid bash -c 'echo $$ >"$0" && exec "$@"' "$WORK/wrangler.pid" \
 if ! wait_for "$DEV_BASE" || ! kill -0 -- -"$(cat "$WORK/wrangler.pid")" 2>/dev/null; then
   cat "$WORK/wrangler.log" >&2
   echo "verify: wrangler dev didn't start" >&2
+  exit 1
+fi
+# And it took its secrets from dev.env alone. --env-file keeping wrangler off .dev.vars is
+# how wrangler 4.173.1 behaves, and package.json allows newer 4.x. The lines name paths,
+# never values.
+if ! secrets_only_from "$WORK/wrangler.log" dev.env; then
+  grep 'Using secrets defined in' "$WORK/wrangler.log" >&2 || true
+  echo "verify: wrangler dev didn't take its secrets from dev.env alone" >&2
   exit 1
 fi
 e2e --base "$DEV_BASE" --phase full

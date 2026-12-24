@@ -54,8 +54,8 @@ standings and stats follow from confirmed results alone.
   supported.
 - JSON export (admins) and import (only during `/setup` on a fresh instance).
 - Distribution: a "Deploy to Cloudflare" button, a published multi-arch image on GHCR
-  (release workflow drafted under `docs/ci/` for a person to move into
-  `.github/workflows/`), and documented update and HTTPS recipes.
+  (release workflow at `.github/workflows/release.yml`, drafted under `docs/ci/` and
+  moved in by a person), and documented update and HTTPS recipes.
 
 ### Out (explicitly)
 
@@ -774,8 +774,10 @@ and the form re-renders with the errors next to the fields.
   - Host pinning (§3.4) redirects any other host to `PUBLIC_ORIGIN`. So a proxy that
     rewrites `Host` (nginx's `proxy_pass` does by default) sends every request into a
     redirect loop.
-- **Release workflow.** It is drafted at `docs/ci/release.yml`, because Claude cannot
-  write `.github/workflows/`; a person reviews it and moves it there.
+- **Release workflow.** It lives at `.github/workflows/release.yml`. Claude cannot write
+  `.github/workflows/`, so it was drafted at `docs/ci/release.yml`; the user reviewed it
+  and moved it in on 2026-12-23. Later changes go the same way: a draft in `docs/ci/`, or
+  a person's edit.
   - Trigger: a `v*` tag push.
   - Steps: `npm ci`, the tests, the bundle build, then a buildx multi-arch
     (amd64/arm64) image pushed to GHCR. Last, the image's SLSA build provenance is signed
@@ -840,7 +842,7 @@ test/helpers/{league,games,headers,schema,import}.ts
 test/**/*.test.ts
 test/browser/{smoke,recovery,import}.spec.ts, device.ts, playwright.config.ts, tsconfig.json   # Chromium smoke test (Node); recovery.spec.ts added in S5, import.spec.ts in S15
 docs/self-hosting.md           # Cloudflare and Docker: setup, updates, recovery, HTTPS recipes, PWA checklist
-docs/ci/release.yml            # drafted release workflow, for a person to move into .github/workflows/
+.github/workflows/release.yml  # release workflow (drafted in docs/ci/, moved in by the user, 2026-12-23)
 README.md                      # the Deploy button
 ```
 
@@ -1421,9 +1423,10 @@ npm run verify        # runs scripts/verify.sh
 
 1. Runs `npm run lint && npm run typecheck && npm test && npm run test:browser`. The
    browser test starts and removes its own container, so it runs before step 3 claims
-   port 8080. Then it runs zizmor on each `docs/ci/*.yml` by name: given the directory,
-   zizmor collects no inputs. It uses a pinned image, offline, with the pedantic persona
-   (added in S16, 2026-12-23).
+   port 8080. Then it runs zizmor on each workflow in `.github/workflows/` and each draft
+   in `docs/ci/`, by name, since zizmor given a directory looks only in
+   `.github/workflows/`. Only those files are mounted. It uses a pinned image, offline,
+   with the pedantic persona (added in S16, 2026-12-23).
 2. Builds the bundle with `wrangler deploy --dry-run --outdir dist`, then the image
    through `docker/compose.scratch.yml` (`beerdie-app:scratch`). Every container step
    runs as compose project `beerdie-verify`, so they run `docker-compose.yml` itself
@@ -1461,7 +1464,8 @@ npm run verify        # runs scripts/verify.sh
    step 5.
 8. Starts `wrangler dev` on port 8787 on a fresh store and runs `--phase full` against
    it. Its token comes from a file (`--env-file`, which wins over a `.dev.vars` in the
-   checkout), never from a command line.
+   checkout), never from a command line. It fails unless wrangler's log names that file,
+   and only that file, as where its secrets came from (added 2026-12-23).
 9. Stops everything it started.
 
 **Manual (once, before archiving):**
@@ -2604,6 +2608,41 @@ It does not build S1.
         - zizmor (pedantic) is clean. `test/distribution.test.ts` checks that the
           attest job alone holds `id-token: write`, runs only that action, and signs
           the digest `publish` pushed.
+      - Two minor points first skipped, then done at the user's request the same day:
+        - The rule the review proposed for `.claude/claude-security-guidance.md`: a script
+          that saves a credential creates the file with `{ flag: "wx", mode: 0o600 }`
+          and renames it into place, and saved sessions go only to their own origin.
+          - The file was already 15 characters past the security-guidance plugin's
+            cap, which cuts it at 8,192 characters after its own heading. So the
+            plugin's reviews had been losing the end of the last rule.
+          - Its header comment moved to `.claude/SETTINGS-NOTES.md` to make room, and
+            it now stands at 8,174.
+          - `test/security-guidance.test.ts` fails if it outgrows the cap again.
+        - `verify.sh` step 8 fails unless wrangler's log names `dev.env`, and nothing
+          else, as where its secrets came from (§6).
+          - Tried on a scratch app with a throwaway `.dev.vars`. Without `--env-file`,
+            wrangler 4.173.1 logs "Using secrets defined in .dev.vars", and the check
+            fails. With it, the log names the env file, and the check passes.
+          - A log with no such line fails too, so a changed message can't pass
+            unchecked.
+    - The workflow move (2026-12-23):
+      - The user reviewed `docs/ci/release.yml` and moved it to
+        `.github/workflows/release.yml` unchanged.
+      - `verify.sh` now runs zizmor on `.github/workflows/` as well as on any drafts in
+        `docs/ci/`. The test reads the workflow from its new path.
+      - The user then updated the workflow's header, which had read as a draft, with
+        text Claude suggested. Claude can't edit `.github/workflows/`.
+      - The `release` tag ruleset, as checked with `gh api` that day:
+        - It was first disabled, and only blocked deleting and force-pushing tags.
+          Anyone with write access could still push a tag whose commit carries an
+          edited workflow.
+        - At Claude's prompting, the user made it active, added "Restrict creations" and
+          "Restrict updates", and gave the admin role a bypass. It now covers every tag
+          with all four rules, as the workflow's header requires.
+        - The API hides the bypass list from accounts that can't edit the ruleset, so
+          the bypass rests on the user's word. The agent account, with push access but
+          not admin, gets `current_user_can_bypass: never`: it can't create or move a
+          release tag.
     - For the Deploy run in §6 "Manual": Workers Builds defaults to Node 24 and npm 10,
       not 26 and 11, and `engines` doesn't change that. The build should work on 24,
       since it only runs `scripts/build-assets.mjs` and wrangler. If it fails, try

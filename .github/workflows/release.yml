@@ -2,12 +2,12 @@
 # sign its build provenance (SPEC.md §3.10). docker-compose.yml runs the image this
 # publishes.
 #
-# Drafted here because agents can't write .github/workflows/. Review it, then move it to
-# .github/workflows/release.yml. Once it's there, Dependabot's github-actions entry keeps the
-# pinned SHAs current. Held to .claude/rules/ci.md, and checked by zizmor
-# (scripts/verify.sh) and test/distribution.test.ts.
+# Drafted by an agent in docs/ci/ and moved here after review. Agents can't write
+# .github/workflows/, so changes come as a new draft there or a person's edit. Dependabot's
+# github-actions entry keeps the pinned SHAs current. Held to .claude/rules/ci.md, and
+# checked by zizmor (scripts/verify.sh) and test/distribution.test.ts.
 #
-# Before moving it in, add a repository tag ruleset that lets only maintainers create,
+# The repository's `release` tag ruleset must stay active and let only maintainers create,
 # update or delete v* tags. A tag runs the workflow file in the commit it points at, so
 # anyone who can push one can publish an image of any commit with any workflow. The checks
 # below (the tag is on main, the version is new) catch mistakes, not an attacker.

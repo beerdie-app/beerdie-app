@@ -6,7 +6,7 @@
 #   PUBLIC_ORIGIN=https://league.example
 # then run `docker compose up -d`. docs/self-hosting.md walks through it, and HTTPS.
 #
-# Until docs/ci/release.yml is moved into .github/workflows/ and a release is tagged, the
+# Until the first release is tagged (.github/workflows/release.yml publishes it), the
 # image isn't published: build it locally first:
 #   npm run build && docker compose up -d --build
 # To update: bump the image tag below and run `docker compose up -d`.

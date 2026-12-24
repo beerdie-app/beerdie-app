@@ -200,6 +200,17 @@ check" and lets the call through. So:
 - `enabledPlugins` turns on `security-guidance@claude-plugins-official`. Its model-backed
   reviews read `.claude/claude-security-guidance.md`, and `env` pins their model with
   `SECURITY_REVIEW_MODEL` and `SG_AGENTIC_MODEL`.
+- `.claude/claude-security-guidance.md` is also read, whole, by the `security-reviewer`
+  subagent. Keep it to rules specific to this repo: the plugin already carries a general
+  vulnerability checklist.
+  - The plugin sends it with every review as `### Project security guidance` plus the
+    stripped file. It cuts that at 8,192 characters (`GUIDANCE_MAX_BYTES` in its
+    `hooks/extensibility.py`), user and local guidance files included. Anything past
+    the cap is dropped without a warning.
+  - `test/security-guidance.test.ts` fails when the file outgrows the cap. It was 15
+    characters over until 2026-12-23. That day, its header comment moved here to make room
+    for S16's credential-file rule, leaving it at 8,174.
+  - So a new rule means shortening or retiring an old one.
 - Model names are exact strings, never aliases: `claude-opus-5-5` for those reviews, and
   `claude-haiku-5-5` for the verifier subagent (`.claude/agents/verifier.md`). An alias
   moves to a new model with no change in the repo.

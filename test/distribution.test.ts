@@ -2,8 +2,8 @@
 // time (test/raw.d.ts); the checks here are what a reader or a build would trip over.
 import { describe, expect, it } from "vitest";
 import devVarsExample from "../.dev.vars.example?raw";
+import releaseWorkflow from "../.github/workflows/release.yml?raw";
 import dockerfile from "../Dockerfile?raw";
-import releaseWorkflow from "../docs/ci/release.yml?raw";
 import selfHosting from "../docs/self-hosting.md?raw";
 import packageJson from "../package.json?raw";
 import readme from "../README.md?raw";
@@ -125,7 +125,7 @@ it("the image runs as a numeric non-root user", () => {
 
 // .claude/rules/ci.md, which zizmor doesn't hold it to in full: it accepts actions/* pinned
 // by tag.
-describe("docs/ci/release.yml", () => {
+describe(".github/workflows/release.yml", () => {
   // Each job's text, by its id: the keys two spaces in under `jobs:`.
   const jobs = Object.fromEntries(
     releaseWorkflow
