@@ -1,10 +1,5 @@
 # Security guidance for this repository
 
-<!-- Read by the security-guidance plugin's model-backed reviews and by the
-     security-reviewer subagent. Combined cap across all locations is 8 KB. Keep it to
-     rules specific to THIS repo — the plugin already carries a general vulnerability
-     checklist. -->
-
 ## Data handling
 - Data classification is SPEC.md §4 (Data stored, Never stored, Redacted). Never logged:
   setup, invite and session tokens; WebAuthn challenges, credentials and client data;
@@ -20,6 +15,9 @@
   Unicode category C (`HIDDEN`, `src/players.ts`). Showing a value
   inside `<bdi>` isn't enough on its own: a value that carries its own U+2069 closes the
   isolate early, and an override after it reorders the text that follows.
+- A script that saves a credential (sessions, tokens, an export) creates the file with
+  `{ flag: "wx", mode: 0o600 }` and renames it into place (`writeState` in
+  `scripts/e2e.mjs`). Saved sessions go only to the origin they came from.
 
 ## Forms and CSRF
 - `Referrer-Policy` stays `same-origin`. Under `no-referrer` browsers send `Origin: null`
