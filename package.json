@@ -27,7 +27,7 @@
     }
   },
   "devDependencies": {
-    "@biomejs/biome": "^2.6.10",
+    "@biomejs/biome": "^2.6.11",
     "@cloudflare/vitest-plugin": "^1.11.3",
     "@playwright/test": "1.66.0",
     "typescript": "^7.0.2",
