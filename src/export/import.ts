@@ -647,8 +647,7 @@ export function parseImport(file: unknown, now: number): ParsedImport {
 }
 
 export type HashedImport =
-  | { ok: true; hash: Uint8Array }
-  | { ok: false; status: 413; error: string };
+  { ok: true; hash: Uint8Array } | { ok: false; status: 413; error: string };
 
 // The uploaded file's size as the export wrote it (it arrives parsed, inside the request's
 // JSON, and serializes back to the same bytes), and the SHA-256 that ties the two setup steps

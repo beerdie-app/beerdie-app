@@ -3,8 +3,7 @@
 
 // What an admin action returns: its result, or why it was refused, with the HTTP status.
 export type AdminResult<T extends object = object> =
-  | ({ ok: true } & T)
-  | { ok: false; status: 400 | 403 | 404 | 409 | 429; error: string };
+  ({ ok: true } & T) | { ok: false; status: 400 | 403 | 404 | 409 | 429; error: string };
 
 export type Refusal = Extract<AdminResult, { ok: false }>;
 
