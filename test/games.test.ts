@@ -4,6 +4,7 @@
 import { runInDurableObject } from "cloudflare:test";
 import { expect, it } from "vitest";
 import { submitGame } from "../src/games/service";
+import { ROUTES } from "../src/http/routes";
 import {
   edit,
   expectRedirect,
@@ -267,6 +268,41 @@ it("pending game appears in the other three's waiting list and badge", async () 
   );
   expect(home).toContain('<a href="/games/new">Record a game</a>');
   expect(waitingBadge(home)).toBe("0");
+});
+
+// SPEC.md §3.8: the nav bar of every member page counts the games waiting for you, and
+// app.js takes a page without the count for one rendered without a session, which clears
+// the kept pages. Each handler passes its player to c.render itself, so the walk covers
+// every member GET in the route table: a new one without an id here fails until it's added.
+it("every member page shows the waiting count", async () => {
+  const { league, admin, players } = await leagueWithPlayers(["Bo", "Cy", "Di", "Eve", "Fay"]);
+  // Game 1: Bo's, with Ada in it, so one game waits for Ada. Game 2: Ada's, for /edit.
+  await expectRedirect(await submit(league, players.Bo.cookie, { a1: IDS.Bo, a2: IDS.Ada }), "/");
+  await expectRedirect(await submit(league, admin.cookie), "/");
+  // Eve (5) is removed and keeps her name, for /anonymize; Fay (6) is active, for /remove.
+  await expectRedirect(await removePlayer(league, admin.cookie, 5), "/admin");
+  const ids: Record<string, string> = {
+    "/players/:id": IDS.Bo,
+    "/games/:id": "1",
+    "/games/:id/edit": "2",
+    "/admin/players/:id/remove": "6",
+    "/admin/players/:id/anonymize": "5",
+  };
+  // A download, not a page: it has no nav bar, and each one spends one of the day's exports.
+  const pages = ROUTES.filter(
+    ({ method, access, path }) =>
+      method === "GET" && access !== "public" && path !== "/admin/export",
+  );
+  expect(pages.length).toBeGreaterThan(5);
+
+  for (const { path } of pages) {
+    const id = ids[path];
+    if (path.includes(":id")) expect(id, `an id for ${path}`).toBeDefined();
+    const url = path.replace(":id", id ?? "");
+    const response = await get(league, url, admin.cookie);
+    expect(response.status, url).toBe(200);
+    expect(waitingBadge(await response.text()), url).toBe("1");
+  }
 });
 
 it("an invalid game re-renders the form with errors next to the fields", async () => {

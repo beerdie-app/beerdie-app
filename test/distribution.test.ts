@@ -93,6 +93,14 @@ describe("docs/self-hosting.md", () => {
   });
 });
 
+// SPEC.md §4, trust boundary 5: the export leaves the system, so the README says what it
+// holds before anyone takes one.
+it("the README warns that an export is personal data", () => {
+  const paragraph = readme.split(/\n\s*\n/).find((text) => /\bexport\b/i.test(text)) ?? "";
+  expect(paragraph).toMatch(/personal data/);
+  expect(paragraph).toMatch(/every player's name/);
+});
+
 describe("Deploy to Cloudflare", () => {
   it("the README's button deploys this repository", () => {
     const button = /\[!\[Deploy to Cloudflare\]\(([^)]+)\)\]\(([^)]+)\)/.exec(readme);

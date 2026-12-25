@@ -31,3 +31,12 @@ it("serves embedded assets with ETag and 304", async () => {
   expect(head.headers.get("etag")).toBe(etag);
   expect(await head.text()).toBe("");
 });
+
+// SPEC.md §4 "Privacy": nothing is for search engines. Served as a static asset, so a
+// crawler reads it without a session.
+it("robots.txt disallows every crawler", async () => {
+  const response = await exports.default.fetch("https://beerdie.test/robots.txt");
+  expect(response.status).toBe(200);
+  expect(response.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+  expect(await response.text()).toBe("User-agent: *\nDisallow: /\n");
+});

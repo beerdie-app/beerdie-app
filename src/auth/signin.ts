@@ -101,14 +101,16 @@ export async function finishSignIn(
   // during the awaits above, so a removal, a re-enrollment or another sign-in with this
   // passkey may have landed since it was first read.
   return league.storage.transactionSync(() => {
-    // One check for both: a passkey revoked during the awaits can't be staged by a
-    // deterministic test, so it shares the branch a removed player's test reaches.
+    // One check for both a removed player and a revoked passkey. The passkey is found by its
+    // credential id as well as its row id: a re-enrollment or recovery during the awaits
+    // deletes it and inserts the new device's passkey, which SQLite can give the same id.
     const current = sql
       .exec<{ sign_count: number }>(
         `SELECT passkeys.sign_count
          FROM passkeys JOIN players ON players.id = passkeys.player_id
-         WHERE passkeys.id = ? AND players.status = 'active'`,
+         WHERE passkeys.id = ? AND passkeys.credential_id = ? AND players.status = 'active'`,
         passkey.id,
+        rawId,
       )
       .toArray()[0];
     if (!current) throw new WebAuthnError("removed player or revoked passkey");
