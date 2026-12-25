@@ -9,11 +9,7 @@
 export type CoseAlg = -7 | -257 | -8;
 
 export type CborInput =
-  | number
-  | string
-  | Uint8Array
-  | CborInput[]
-  | Map<number | string, CborInput>;
+  number | string | Uint8Array | CborInput[] | Map<number | string, CborInput>;
 
 // The JSON form of PublicKeyCredentialCreationOptions, as the server sends it.
 export interface CreationOptionsJSON {
