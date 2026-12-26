@@ -1055,8 +1055,13 @@ device), plaintext tokens.
 **Privacy.**
 
 - Members only.
-- `X-Robots-Tag: noindex, nofollow` on every response, and `robots.txt` disallows
-  everything.
+- `X-Robots-Tag: noindex, nofollow` on every response, and `robots.txt` allows every
+  path, so a crawler fetches a page and reads that header.
+  - Changed in Final (2026-12-26), decided with the user: `robots.txt` disallowed
+    everything. A crawler that obeys that never fetches a page, so it never reads
+    `noindex`, and Google can still list a blocked URL that a public page links to.
+    Crawlers that obey `robots.txt` but not the header (archives, AI training) may now
+    fetch the public pages, which name no league or player.
 - Removing a player can anonymize their display name, at removal or later (S5,
   2026-12-19). Their results stay, so other players' standings stay correct.
   - Added in S14 (2026-12-23): anonymizing also removes the player's own words.
@@ -1106,8 +1111,8 @@ real container instead.
 - Every response carries the CSP, `nosniff`, `Referrer-Policy: same-origin` and `noindex`
   headers.
 - A request log line contains the route pattern, not the raw path, query or body.
-- Added in Final (2026-12-25): `robots.txt` disallows every crawler, served as a static
-  asset.
+- Added in Final (2026-12-25): `robots.txt` is served as a static asset. Since 2026-12-26
+  it allows every path rather than disallowing every crawler (§4 "Privacy").
 
 **Setup and recovery**
 
@@ -2712,7 +2717,7 @@ passing.
 | # | Item | Evidence | Status |
 | --- | --- | --- | --- |
 | 1 | Push, email, SMS, third-party messaging | No `PushManager`, `Notification`, `showNotification`, mail or SMS code in `src/` or `public/` (`rg`) | done |
-| 2 | Public standings, share links, indexing | No public route beyond §2's list (`src/http/routes.ts:76-99`); `X-Robots-Tag` (`src/http/middleware.ts:18`); `public/robots.txt` | done |
+| 2 | Public standings, share links, indexing | No public route beyond §2's list (`src/http/routes.ts:76-99`); `X-Robots-Tag` on every response, assets included (`src/http/middleware.ts:18`, `src/assets.ts:42`) | done |
 | 3 | Recording offline, Background Sync | No `sync` handler in `public/sw.js`; write forms disabled offline (`public/app.js:216-240`) | done |
 | 4 | Fixed teams, tournaments, brackets, scheduling | No such table (row 3.3a) or route | done |
 | 5 | More than one league per deployment | One DO name (`src/index.ts:14`) | done |
@@ -2852,7 +2857,7 @@ passing.
 | 19 | Abuse by a member: open-game cap, 50 a day, one season a day, 10 voids, 3 exports, body limits, failure limits, kept standings | Rows 3.5b, 3.5c, 3.5h, 3.7c, 3.7g, 3.9a, and §4 row 2 | done |
 | 20 | Shared device: only `private` pages without `no-store` kept; sign-out clears; a page without a session clears kept pages | `public/sw-policy.js:55-61`; `public/app.js:248-267`; `test/browser/smoke.spec.ts` › "sign-out clears every cache", "a page without a session clears the kept pages"; `test/pwa.test.ts` › "cache policy keeps only member pages, as the server marks them" | done |
 | 21 | Downgrade: 503, never a write | Row 3.2b | done |
-| 22 | Privacy: members only; `X-Robots-Tag`; `robots.txt` disallows everything | `src/http/middleware.ts:18`; `public/robots.txt`; `test/assets.test.ts` › "robots.txt disallows every crawler" | done (closed in Final: there was no `robots.txt`) |
+| 22 | Privacy: members only; `X-Robots-Tag`; `robots.txt` allows every path, so crawlers read the header | `src/http/middleware.ts:18`; `public/robots.txt`; `test/assets.test.ts` › "robots.txt lets crawlers fetch every page, so they read its noindex" | done (closed in Final: there was no `robots.txt`. Changed 2026-12-26 from disallowing everything; see Review findings) |
 | 23 | Anonymizing removes the name and the player's own reasons | `test/admin-players.test.ts` › "anonymizing clears the reasons the player wrote, and a void reason becomes a placeholder" | done |
 | 24 | Logged: one JSON line per request; errors `{ route, name }`; `HTTPException` not logged | `src/http/middleware.ts:26-85`; `test/middleware.test.ts` (4 tests) | done |
 | 25 | Redacted: bodies, headers, tokens, names, error messages | `test/invites.test.ts` › "invite token never appears in logs"; `test/middleware.test.ts` › "request log contains the route pattern only", "error log carries the route and error name only" | done |
@@ -2872,7 +2877,7 @@ Every case below is a passing test in the 387-test suite or the 29 browser cases
 | R6 | Assets: type, ETag, 304 | `test/assets.test.ts` › "serves embedded assets with ETag and 304" | done |
 | R7 | Security headers on every response | `test/middleware.test.ts` › "every response carries the security headers"; `test/worker-entry.test.ts` › "a failing Durable Object still answers with the security headers" | done |
 | R8 | Log line has the route pattern only | `test/middleware.test.ts` › "request log contains the route pattern only" | done |
-| R9 | `robots.txt` (Final) | `test/assets.test.ts` › "robots.txt disallows every crawler" | done (closed in Final) |
+| R9 | `robots.txt` (Final) | `test/assets.test.ts` › "robots.txt lets crawlers fetch every page, so they read its noindex" | done (closed in Final) |
 | S1 | Setup refuses an unset, short or repetitive token | `test/setup.test.ts` › "setup refuses when the token is unset or weak" | done |
 | S2 | Wrong token 403, sixth 429, window resets after 15 minutes | `test/setup.test.ts` › "wrong token is 403 and the sixth failure is 429" | done |
 | S3 | The correct token works under the limit | `test/setup.test.ts` › "the correct token works while the failure limit holds" | done |
@@ -3046,9 +3051,12 @@ stages the race rather than passing vacuously, and that no other recheck after a
   the `app.js` comment and §3.4 now say so, and that such a link should be revoked.
 - **Low: `robots.txt` with `Disallow: /` stops crawlers from seeing `noindex`.** A crawler
   that obeys it never fetches a page, so it never reads `X-Robots-Tag`. A URL that a
-  public page links to can then be listed with no content. §4 asks for both, so Final
-  keeps both. The alternative is an allow-all `robots.txt`, relying on the header alone.
-  That's a change to §4, for the user to decide.
+  public page links to can then be listed with no content. **Fixed in Final**
+  (2026-12-26), decided with the user: `robots.txt` allows every path, so the header,
+  which every response carries, does the job. §4 is changed to match. Given up: crawlers
+  that obey `robots.txt` but not the header may fetch the public pages, which name no
+  league or player. Test: `test/assets.test.ts` › "robots.txt lets crawlers fetch every
+  page, so they read its noindex", which failed against the old file.
 - **Noted:** the README's export paragraph now names the dispute and void reasons and the
   audit log as well as names and results (`README.md:13-16`).
 - **Optional hardening, not done:** the sign-in recheck could also match `player_id` and
