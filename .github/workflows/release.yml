@@ -7,6 +7,10 @@
 # github-actions entry keeps the pinned SHAs current. Held to .claude/rules/ci.md, and
 # checked by zizmor (scripts/verify.sh) and test/distribution.test.ts.
 #
+# Every job runs only in this repository. A Cloudflare league's copy gets this file at its
+# first update (docs/self-hosting.md), and a fork gets it too: a v* tag there must not
+# publish an image to that repository's GHCR.
+#
 # The repository's `release` tag ruleset must stay active and let only maintainers create,
 # update or delete v* tags. A tag runs the workflow file in the commit it points at, so
 # anyone who can push one can publish an image of any commit with any workflow. The checks
@@ -15,7 +19,9 @@
 # To release: bump the image tag in docker-compose.yml, merge, then tag that merge on main
 # (v0.2.0, say) and push the tag. Docker leagues run the image tagged 0.2.0, and Cloudflare
 # leagues fast-forward their copy to the tag (docs/self-hosting.md). Each release must be on
-# main so that it is a fast-forward from the one before.
+# main so that it is a fast-forward from the one before. The GHCR package must stay public,
+# so leagues pull the image without signing in: GHCR creates a package private, and the
+# organization must allow public packages. Both were set once, by hand, on 2026-12-27.
 name: release
 
 on:
@@ -32,6 +38,7 @@ concurrency:
 jobs:
   build:
     name: Test and build the bundle
+    if: github.repository == 'beerdie-app/beerdie-app'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -67,6 +74,7 @@ jobs:
 
   publish:
     name: Publish the image
+    if: github.repository == 'beerdie-app/beerdie-app'
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -135,6 +143,7 @@ jobs:
   # else: no checkout, no run step (.claude/rules/ci.md).
   attest:
     name: Sign the build provenance
+    if: github.repository == 'beerdie-app/beerdie-app'
     needs: publish
     runs-on: ubuntu-24.04
     timeout-minutes: 10

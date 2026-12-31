@@ -17,6 +17,18 @@ it("docker config and wrangler config share a compatibility date", () => {
   expect(docker).toBe(cloudflare);
 });
 
+// SPEC.md §3.10: both set, so deploys don't warn that they're unset. workers.dev stays on
+// (host pinning redirects it), and Preview URLs stay off.
+it("wrangler.jsonc keeps workers.dev on and turns preview URLs off", () => {
+  const json = wrangler
+    .split("\n")
+    .filter((line) => !line.trim().startsWith("//"))
+    .join("\n");
+  const config = JSON.parse(json);
+  expect(config.workers_dev).toBe(true);
+  expect(config.preview_urls).toBe(false);
+});
+
 // workerd gives null for a missing variable, and docker-compose.yml passes "" for an
 // unset one (SPEC.md §3.4).
 it("reads a null or empty setting as unset", () => {

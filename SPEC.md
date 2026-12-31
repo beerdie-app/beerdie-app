@@ -1,6 +1,6 @@
 # SPEC: beerdie-app v1 — confirmed 2v2 results, standings, one-click self-hosting
 
-Status: implemented and verified (Final, 2026-12-25; see the Verification report). §6's manual checks remain before archiving. Spec written 2026-12-17.
+Status: implemented and verified (Final, 2026-12-25; see the Verification report). §6's manual checks ran from 2026-12-27 to 2026-12-31. Only the fast-forward to v0.1.1 remains before archiving. Spec written 2026-12-17.
 
 ## 1. Problem
 
@@ -763,14 +763,44 @@ and the form re-renders with the errors next to the fields.
     written the steps with `main`.
   - The Deploy flow's copy shares no history with this repo, so the first update resets
     it once (`git reset --hard vX.Y.Z`, `git push --force-with-lease origin main`, after
-    an export). Several projects report this; it is still to be confirmed on the manual
-    Deploy run (§6).
+    an export). Confirmed on the manual Deploy run (2026-12-27 to 2026-12-28; the
+    Verification report's §6 Manual).
     - The copy is `main` as it was that day, so the reset goes to a release published
       after it. An older one could find the database newer than itself and refuse to
       serve; if none is newer yet, the league waits.
-    - The reset should be safe: Cloudflare documents that Workers Builds overrides the
-      Worker name, and the DO keeps no IDs in the repo.
+    - The reset is safe, as Cloudflare documents. Confirmed 2026-12-28: every build
+      warns "Failed to match Worker name… Overriding using the CI provided Worker name"
+      and deploys to the connected Worker, and `--phase health` gave the same
+      `instanceId` and `schemaVersion` before and after. The log says Cloudflare "will
+      attempt to open a pull request" to rename the Worker in the copy. None had opened
+      by 2026-12-31. `docs/self-hosting.md` says to close one unmerged, since a merged
+      one stops the next `--ff-only`: then the league resets again.
     - Decided with the user in S16 (2026-12-23).
+  - Found on the manual Deploy run, and handled in `docs/self-hosting.md` (2026-12-31,
+    with the user):
+    - The copy has the rest of `.github/` but not `.github/workflows/`, so the first
+      reset adds `release.yml`. Its jobs run only in this repository (the release
+      workflow, below). GitHub refuses that push without the `workflow` scope. The docs
+      give `gh auth refresh -s workflow`, then `-r workflow` to drop the scope once the
+      push is done. They also say to turn off Actions in the copy.
+    - Dependabot's config comes with the copy, and it opens pull requests there. The
+      reset's force push closed the first ones. The docs say to close them unmerged.
+      Whether more come with Actions off is open until 2027-01-04.
+    - The Deploy flow turns on **Enable Preview Builds**. The docs say to clear it right
+      after the deploy, before setup (§4, trust boundary 7).
+    - The workers.dev address stays on after a custom domain is added, and redirects to
+      it. A deploy turns it back on if it was turned off in the dashboard.
+    - Workers Builds runs Node 24 and npm 10, not the Node 26 and npm 11 the repo uses.
+      The build works, with an `EBADENGINE` warning the docs call expected. A trial of
+      `NODE_VERSION=26` runs with the v0.1.1 upgrade and decides on a `.node-version`.
+    - `wrangler.jsonc` sets `workers_dev: true` and `preview_urls: false`, so deploys
+      don't warn that they're unset. Neither changes behaviour. workers.dev was on by
+      default. A Worker with a Durable Object never gets Version URLs, and workers.dev
+      Preview URLs are now off.
+    - Open question: Cloudflare doesn't document whether a deploy with no `routes` keeps
+      a custom domain added in the dashboard. It wasn't tried, as the test account has
+      no zone. The docs say to check the domain after each update and add it again if
+      it's gone. Data and passkeys are kept either way.
 - **Docker.**
   - `docker-compose.yml` runs `ghcr.io/<owner>/beerdie-app:<version>` with the `/data`
     volume and the `SETUP_TOKEN` and `PUBLIC_ORIGIN` env vars.
@@ -788,7 +818,14 @@ and the form re-renders with the errors next to the fields.
   `.github/workflows/`, so it was drafted at `docs/ci/release.yml`; the user reviewed it
   and moved it in on 2026-12-23. Later changes go the same way: a draft in `docs/ci/`, or
   a person's edit.
-  - Trigger: a `v*` tag push.
+  - Trigger: a `v*` tag push. Each job carries
+    `if: github.repository == 'beerdie-app/beerdie-app'`, so a tag in a league's copy or
+    a fork runs nothing (added 2026-12-31, from the manual Deploy run; drafted in
+    `docs/ci/` and moved in by the user).
+  - The GHCR package must be public, so leagues pull without signing in. GHCR created
+    it private, and the organization didn't allow public packages. The user allowed them
+    and made the package public by hand once, on 2026-12-27, after the first release.
+    The workflow's header says so.
   - Steps: `npm ci`, the tests, the bundle build, then a buildx multi-arch
     (amd64/arm64) image pushed to GHCR. Last, the image's SLSA build provenance is signed
     (added 2026-12-23, at the user's request).
@@ -1033,6 +1070,31 @@ device), plaintext tokens.
    - Each released image's build provenance is signed (Sigstore, through
      `actions/attest`), and `docs/self-hosting.md` shows how to verify it before pinning
      the digest (§3.10; added 2026-12-23).
+   - A Cloudflare league's own builds (added 2026-12-31, from the manual Deploy run):
+     - The Deploy flow turns on Workers Builds' **Enable Preview Builds**, which builds
+       every branch of the copy that isn't its production branch. Dependabot's branches
+       are such branches.
+     - Each build runs `npm ci` and the build command on the branch's code, in the
+       container where the deploy and preview commands get the build's API token. The
+       token Workers Builds makes has Workers Scripts, Workers KV and R2 edit for the
+       whole account, and Workers Routes edit on every zone. On npm 10 the install
+       scripts run (esbuild, workerd). So a bad dependency update on a branch could run
+       next to a token that can change every Worker, KV namespace and R2 bucket in the
+       account, not only the league's. The 7-day cooldown lowers this, but doesn't
+       remove it. Cloudflare doesn't say whether the token reaches the install step. It's
+       the same container, so assume it does.
+     - A Preview itself exposes nothing. Previews "do not inherit production settings",
+       and each is "configured with its own variables, secrets, and bindings", so it
+       doesn't get `SETUP_TOKEN`. A Durable Object class in the same Worker gets "its own
+       namespace and storage" in each Preview. The default preview command is
+       `npx wrangler preview`, not `wrangler versions upload`. (Cloudflare's Worker
+       Previews, Previews resources and Workers Builds configuration pages, read
+       2026-12-31.)
+     - Mitigation: `docs/self-hosting.md` tells a league, right after the deploy and
+       before setup, to clear **Enable Preview Builds**, turn off Actions in the copy and
+       close any Dependabot pull requests unmerged. A `.node-version` of 26 (npm 11 skips
+       install scripts) wouldn't be enough on its own, because the branch's wrangler
+       still runs.
 
 **New attack surface and mitigations.**
 
@@ -1113,6 +1175,17 @@ real container instead.
 - A request log line contains the route pattern, not the raw path, query or body.
 - Added in Final (2026-12-25): `robots.txt` is served as a static asset. Since 2026-12-26
   it allows every path rather than disallowing every crawler (§4 "Privacy").
+- Added 2026-12-31, from the §6 manual run (§3.10):
+  - `wrangler.jsonc` sets `workers_dev` to `true` and `preview_urls` to `false`
+    (`test/config.test.ts`);
+  - every job of the release workflow carries the repository guard;
+  - `docs/self-hosting.md`'s Cloudflare steps tell a league to clear **Enable Preview
+    Builds** before setup, say the build token can change every Worker in the account, say
+    to turn off Actions, and call `EBADENGINE` expected. Its updating steps add
+    `release.yml`, give `gh auth refresh -s workflow` and then `-r workflow`. They expect
+    the "Failed to match Worker name" warning, say a merged pull request stops
+    `--ff-only`, and say to check a custom domain after each update
+    (`test/distribution.test.ts`).
 
 **Setup and recovery**
 
@@ -1493,6 +1566,9 @@ npm run verify        # runs scripts/verify.sh
 9. Stops everything it started.
 
 **Manual (once, before archiving):**
+
+Run from 2026-12-27 to 2026-12-31. The results are in the Verification report's §6 Manual
+table. The fast-forward waits for v0.1.1.
 
 - Click the Deploy button on a test Cloudflare account. Run
   `node scripts/e2e.mjs --base https://<worker>.<sub>.workers.dev --phase full`
@@ -2671,6 +2747,10 @@ It does not build S1.
       not 26 and 11, and `engines` doesn't change that. The build should work on 24,
       since it only runs `scripts/build-assets.mjs` and wrangler. If it fails, try
       `.node-version` (or `NODE_VERSION`) set to 26 first.
+      - It passed on 2026-12-27, on Node 24.22.1 and npm 10.9.2, with only an
+        `EBADENGINE` warning. A `NODE_VERSION=26` trial on the test Worker is set for
+        the v0.1.1 upgrade. If it passes, a `.node-version` of 26 follows in the next
+        release (§3.10).
 
 - [x] **Final: Verify the spec is fully implemented** — every item in this spec is
   checked against the code, with evidence, and the results recorded below.
@@ -2729,7 +2809,7 @@ passing.
 | 11 | Charts | No `<svg>`, `<canvas>` or chart code; Elo history is a table | done |
 | 12 | TLS proxy or `cloudflared` in Docker | `docker-compose.yml` has one service | done |
 | 13 | workerd cluster mode, shared volume | One worker service in `docker/config.capnp` | done |
-| 14 | Scheduled backups, point-in-time recovery tooling | None; backups are documented by hand (`docs/self-hosting.md:167-181`) | done |
+| 14 | Scheduled backups, point-in-time recovery tooling | None; backups are documented by hand (`docs/self-hosting.md:209-223`) | done |
 | 15 | Attestation other than `none`; algorithms other than ES256/RS256 | `src/auth/webauthn.ts:297-299`; `test/webauthn-registration.test.ts` › "rejects an attestation format other than none", "rejects an unsupported algorithm" | done |
 | 16 | A full browser suite; a PR CI workflow | 29 Chromium cases in three specs; `.github/workflows/` holds `release.yml` only | done |
 | 17 | IP-based rate limits; storing IPs or user agents | No `CF-Connecting-IP`, `X-Forwarded-*` or `User-Agent` read (`rg`); no such column | done |
@@ -2798,11 +2878,11 @@ passing.
 | 3.8f | Not a secure context: "Passkeys need HTTPS", linking the recipes | `src/views/https-notice.tsx:5`; `public/app.js:194-203`; `test/browser/smoke.spec.ts` › "insecure context shows the passkeys-need-HTTPS page" | done |
 | 3.9a | Export: name, attachment, format, tables and columns, no user handle, expiry first, `private, no-store`, 3 a day, no audit row, other sites and prefetches refused | `src/export/export.ts:19-130`; `src/admin/routes.tsx:230-250`; `test/export.test.ts` (6 tests) | done |
 | 3.9b | Import: setup only, fresh, after the token; 5 MB; every check; one transaction; the importer names themselves; two steps with the file's hash; 90,000 rows; 100 seasons; new user handles; no audit row | `src/export/import.ts:17,28,59,579-717`; `src/auth/setup.ts:177,333-377`; `src/auth/routes.tsx:120`; `test/import.test.ts` (42 tests); e2e `import`; `test/browser/import.spec.ts` | done |
-| 3.10a | Deploy button; it prompts for `SETUP_TOKEN` | `README.md:7`; `.dev.vars.example`; `package.json:22-28`; `test/distribution.test.ts` › "the README's button deploys this repository", "prompts for SETUP_TOKEN alone, with no value and a description". The run itself is in §6 Manual | done |
-| 3.10b | Cloudflare updates go from release tag to release tag; the first resets once | `docs/self-hosting.md:36-90`; `test/distribution.test.ts` › "updates a Cloudflare league to a release tag, never to main". Confirmed on a real copy only by the §6 Manual run | done |
-| 3.10c | Docker image from GHCR with the volume and env; updated by its tag; runs as non-root | `docker-compose.yml:15-27`; `Dockerfile:16`; `test/distribution.test.ts` › "updates a Docker league by its image tag", "the image runs as a numeric non-root user"; verify step 3 "the container runs as 65532:65532" | done |
-| 3.10d | HTTPS recipes for Tunnel, Caddy and Serve, each forwarding `Host` | `docs/self-hosting.md:188-296`; `test/distribution.test.ts` › "has the three HTTPS recipes, each saying how it forwards the original Host". Caddy run in S16; Tunnel and Serve are in §6 Manual | done |
-| 3.10e | Release workflow: `v*` tags, tests, multi-arch buildx to GHCR, signed provenance, SHA pins, least permissions, zizmor clean | `.github/workflows/release.yml`; the seven release tests in `test/distribution.test.ts`; verify step 1 zizmor "No findings to report" | done |
+| 3.10a | Deploy button; it prompts for `SETUP_TOKEN` | `README.md:7`; `.dev.vars.example`; `package.json:22-28`; `test/distribution.test.ts` › "the README's button deploys this repository", "prompts for SETUP_TOKEN alone, with no value and a description". Run on a test account 2026-12-27, prompt included (§6 Manual, below) | done |
+| 3.10b | Cloudflare updates go from release tag to release tag; the first resets once | `docs/self-hosting.md:54-132`; `test/distribution.test.ts` › "updates a Cloudflare league to a release tag, never to main", and the nine "a Cloudflare league, as the Deploy run found it" tests. The first reset was confirmed on the test copy on 2026-12-28. The fast-forward waits for v0.1.1 (§6 Manual, below) | done |
+| 3.10c | Docker image from GHCR with the volume and env; updated by its tag; runs as non-root | `docker-compose.yml:15-27`; `Dockerfile:16`; `test/distribution.test.ts` › "updates a Docker league by its image tag", "the image runs as a numeric non-root user"; verify step 3 "the container runs as 65532:65532". `ghcr.io/beerdie-app/beerdie-app:0.1.0` was pulled from GHCR without signing in for the Tunnel and Serve runs (§6 Manual, below) | done |
+| 3.10d | HTTPS recipes for Tunnel, Caddy and Serve, each forwarding `Host` | `docs/self-hosting.md:230-338`; `test/distribution.test.ts` › "has the three HTTPS recipes, each saying how it forwards the original Host". Caddy was run in S16. Tunnel and Serve were run on 2026-12-31, with the steps as written (§6 Manual, below) | done |
+| 3.10e | Release workflow: `v*` tags, tests, multi-arch buildx to GHCR, signed provenance, SHA pins, least permissions, zizmor clean | `.github/workflows/release.yml`; the eight release tests in `test/distribution.test.ts`, the repository guard among them (2026-12-31); verify step 1 zizmor "No findings to report". The first release, `v0.1.0`, ran on 2026-12-27, and `gh attestation verify` passed on its image (§6 Manual, below) | done |
 | 3.10f | Dependabot `npm` and `docker` with a 7-day cooldown | `.github/dependabot.yml:18-33` | done |
 | 3.11a | File map | Every listed file exists; `public/styles.css` is marked planned. `src/admin/games.ts` was missing from the map: added in Final | done (closed in Final) |
 | 3.11b | Dependencies: `hono` alone at runtime; the dev list; Playwright pinned to its image | `package.json`; `npm ls --depth=0`; `scripts/browser-test.sh:14` | done |
@@ -2839,7 +2919,7 @@ passing.
 | 1 | Data stored; never stored (email, phone, IP, user agent, plaintext tokens) | Columns as §3.3 (row 3.3a); tokens stored as SHA-256 (`src/auth/invites.ts:126`, `src/auth/session.ts:37-57`, `setup_tokens`) | done |
 | 2 | Trust boundary 1: explicit parsers; 16 KB bodies, 5 MB imports | `src/http/middleware.ts:89-94`; `src/auth/routes.tsx:120`; `test/routes.test.ts` › "every POST route refuses a body over 16 KB, except the import's" | done |
 | 3 | Boundary 2: the DO makes every check; the entry only serves assets | `src/index.ts:9-24` | done |
-| 4 | Boundary 3: the hosting account recovers admin by rotating the token | Row 3.4g; `docs/self-hosting.md:91-98,183-186` | done |
+| 4 | Boundary 3: the hosting account recovers admin by rotating the token | Row 3.4g; `docs/self-hosting.md:133-140,225-228` | done |
 | 5 | Boundary 4: trusts `PUBLIC_ORIGIN`, never `Host` or `X-Forwarded-*` | `src/http/middleware.ts:106-119` compares the host only to redirect; no `X-Forwarded-*` read (`rg`) | done |
 | 6 | Boundary 5: export for admins, an attachment, no credentials; the README warns it's personal data | Row 3.9a; `README.md:13-16`; `test/distribution.test.ts` › "the README warns that an export is personal data" | done (closed in Final: the README had no warning) |
 | 7 | Boundary 6: import after the token, on an empty instance, strict, one transaction | Row 3.9b | done |
@@ -2960,7 +3040,7 @@ Every case below is a passing test in the 387-test suite or the 29 browser cases
 | P4 | Every member page shows the badge | `test/games.test.ts` › "every member page shows the waiting count" (Final: walks every member GET route) | done (closed in Final: two pages were tested) |
 | P5 | Browser: "as of" banner, forms disabled offline, sign-out clears caches, installable | `test/browser/smoke.spec.ts` › "offline, a cached member page shows the 'as of' banner", "write forms are disabled offline", "sign-out clears every cache", "Chrome reports the app installable" | done |
 | P6 | S13: shell served, banner time, insecure context, badge, no-session clear, policy and public-page marks | `test/pwa.test.ts` › "the shell the service worker precaches is all served", "member pages carry the offline banner with the time they were rendered", "auth pages carry the passkeys-need-HTTPS notice, hidden", "cache policy keeps only member pages, as the server marks them", "public pages aren't marked private, so the worker never keeps them"; `test/browser/smoke.spec.ts` › "insecure context shows the passkeys-need-HTTPS page", "the app badge shows the waiting count", "a page without a session clears the kept pages" | done |
-| P7 | The manual checklist is in `docs/self-hosting.md` | `test/distribution.test.ts` › "has the manual PWA checklist" (walking it is in §6 Manual) | done |
+| P7 | The manual checklist is in `docs/self-hosting.md` | `test/distribution.test.ts` › "has the manual PWA checklist". Walked on iOS, with the badge in desktop Chrome, on 2026-12-29. Not walked on Android (§6 Manual, below) | done |
 | E1 | Export tables, no credential fields | `test/export.test.ts` › "export includes every listed table", "export contains no passkey, session, invite, challenge, meta, setup_tokens, stats_cache, history_cache, schema_migrations or user-handle fields" | done |
 | E2 | S14: admins only; the 4th a day 429; dated `private, no-store` attachment | `test/export.test.ts` › "members cannot export", "exports are capped per UTC day, league-wide", "the export downloads as a dated JSON attachment that nothing keeps", "an export another site opens, or a prefetch, is refused and counts for nothing" | done |
 | E3 | The README warns (Final) | `test/distribution.test.ts` › "the README warns that an export is personal data" | done (closed in Final) |
@@ -2986,18 +3066,71 @@ Every case below is a passing test in the 387-test suite or the 29 browser cases
 | 8 | wrangler dev, token from `--env-file`, secrets from that file alone | "e2e full: passed against http://localhost:8787"; `scripts/verify.sh:183-187` fails otherwise | done |
 | 9 | Stop everything | "verify: every step passed"; afterwards no container, volume, wrangler or workerd left running | done |
 
-### §6 Manual (before archiving): not run
+### §6 Manual (before archiving)
 
-These need accounts or a phone, so they are for a person. Decided with the user in Final
-(2026-12-25): they don't block Final, but the spec isn't archived until they're done.
+The user ran these from 2026-12-27 to 2026-12-31, on a test Cloudflare account ("the test
+Worker"), the copy its Deploy button made ("the test copy") and their own devices. Neither
+the test Worker's address nor the copy's name is recorded. Decided with the user in Final
+(2026-12-25): these don't block Final. The spec is archived after v0.1.1, once M8 has run.
 
-- The Deploy button on a test Cloudflare account, with `e2e.mjs --phase full` against it.
-  The same run checks the `SETUP_TOKEN` prompt, the build on Node 24 and npm 10, and,
-  once a release is tagged, the update steps' reset and fast-forward.
-- `--phase health` through Cloudflare Tunnel and Tailscale Serve.
-- After the first release: `gh attestation verify` on its image.
-- The PWA checklist in `docs/self-hosting.md` on a phone, and the badge item on desktop
-  Chrome or Edge.
+| # | Check | Date | Evidence | Status |
+| --- | --- | --- | --- | --- |
+| M1 | Deploy button on a test Cloudflare account | 2026-12-27 | Workers Builds log: "Cloning seed repository… Overwriting files… Pushing to destination". The copy has none of this repo's history | pass |
+| M2 | The Deploy page prompts for `SETUP_TOKEN` | 2026-12-27 | Seen by the user | pass |
+| M3 | The build on Workers Builds' default toolchain | 2026-12-27 | "Detected the following tools from environment: npm@10.9.2, nodejs@24.22.1". Only an `EBADENGINE` warning (`>=26`); the build and deploy completed (F4) | pass |
+| M4 | `e2e.mjs --phase full` against the test Worker | 2026-12-27 | Run by the user | pass |
+| M5 | The first release | 2026-12-27 | `v0.1.0`, annotated, on `77ed3e4` (main). Release run `52180258701` succeeded in 1m21s. `ghcr.io/beerdie-app/beerdie-app:0.1.0` is `sha256:280ddeab83cca690ccaee429f12a832926e59695e0f864838c95b2945173f9f7`. The package was created private, and the user made it public (F8). Afterwards `docker buildx imagetools inspect` read it with an empty `DOCKER_CONFIG` | pass |
+| M6 | `gh attestation verify` on that image, with `docs/self-hosting.md`'s flags | 2026-12-27 | Run by the user | pass |
+| M7 | The first Cloudflare update resets the copy to `v0.1.0` | 2026-12-28 | Before the reset, `git diff --stat v0.1.0 HEAD` in the copy listed `package.json` and `wrangler.jsonc` (the Deploy flow's renames), and `.github/workflows/release.yml`, which the copy lacked (F1). Build log: "Failed to match Worker name… Overriding using the CI provided Worker name", then the upload and a new version (F2). `--phase health` before and after: `instanceId` and `schemaVersion` unchanged. Actions were off in the copy. The push used an account with the `workflow` scope. The force push closed Dependabot's pull requests (F3) | pass |
+| M8 | A later update fast-forwards the copy to the next release | — | Needs v0.1.1. The same build tries `NODE_VERSION=26` on the test Worker (F4) | open |
+| M9 | Cloudflare Tunnel: `--phase health`, then setup and a passkey through it | 2026-12-31 | Reported by the user. The published `0.1.0` image, pulled from GHCR, with `docs/self-hosting.md`'s steps as written | pass |
+| M10 | Tailscale Serve: the same | 2026-12-31 | Reported by the user, as M9 | pass |
+| M11 | The PWA checklist on iOS: passkeys, install, offline, plain HTTP, badge | 2026-12-29 | Reported by the user | pass |
+| M12 | The PWA checklist on Android | — | No device, so not run (the user's decision, 2026-12-29). Two questions stay open: whether Google Password Manager passkeys and **Install app** work, and the Chrome-on-Android badge, where sources disagree | not run |
+| M13 | The badge in desktop Chrome | 2026-12-29 | Reported by the user | pass |
+| M14 | A custom domain added in the dashboard survives an update (F10) | — | The test account has no zone, and moving nameservers can take 48 hours (the user's decision, 2026-12-28). The docs say to check after each update | not run |
+| M15 | Follow-up: does Dependabot open new pull requests in the copy with Actions off, and do preview builds build them? | by 2027-01-04 | Its schedule is weekly. Preview builds stay on in the test Worker until then, to find out (F3, F9) | open |
+| M16 | Follow-up: does Workers Builds ever open the rename pull request its log mentions? | — | None by 2026-12-31 (F2) | open |
+
+### Manual verification findings
+
+From the runs above. Each was planned with the user (2026-12-28 to 2026-12-31) and handled
+on `fix/final-verification` for v0.1.1, unless marked open.
+
+- **F1: the Deploy copy leaves out `.github/workflows/`, and the first reset brings
+  `release.yml` back.** Then a `v*` tag in a copy or a fork would publish an image to that
+  repository's GHCR. Every job now carries `if: github.repository ==
+  'beerdie-app/beerdie-app'`. The docs say the reset adds the file, give
+  `gh auth refresh -s workflow` for a refused push and `-r workflow` once it's done, and say
+  to turn off Actions in the copy.
+- **F2: Workers Builds deploys to the connected Worker after the reset (confirmed).** It
+  warns on every build and says it may open a pull request to rename the Worker. The docs
+  call the warning expected, say to close such a pull request unmerged, and say to reset
+  again if `--ff-only` later refuses. Whether the pull request ever comes is M16.
+- **F3: Dependabot's config comes with the copy, and it opens pull requests there.** The
+  docs say to close them unmerged. Whether more come with Actions off is M15.
+- **F4: leagues build on Node 24 and npm 10, not the tested 26 and 11.** The build works.
+  But npm 10 runs the install scripts npm 11 skips (Low 4, below). v0.1.1 keeps Node 24,
+  and the docs call `EBADENGINE` expected (decided 2026-12-31). The trial in M8 decides on
+  a `.node-version` of 26.
+- **F5: `workers_dev` and `preview_urls` were unset, so every deploy warned.**
+  `wrangler.jsonc` sets them to `true` and `false` (decided 2026-12-29). Neither changes
+  behaviour (§3.10).
+- **F6: the image is published.** `docker-compose.yml` no longer says to build first
+  "until the first release", and its tag moves to `0.1.1` for this release.
+- **F7: these results**, recorded here (this table, rows 3.10a–e and P7).
+- **F8: the first release's GHCR package was private,** so no Docker league could pull
+  it without signing in. A one-time setting, done by the user on 2026-12-27. The release
+  workflow's header and §3.10 record it.
+- **F9: preview builds in a league's copy run unreviewed branches next to the deploy
+  token,** which can change every Worker, KV namespace and R2 bucket in the account. The
+  docs say to clear **Enable Preview Builds** right after the deploy, before setup
+  (decided 2026-12-29, moved earlier after the review below). §4, trust boundary 7 has
+  the details.
+- **F10: does an update keep a custom domain added in the dashboard?** Cloudflare doesn't
+  say, and it wasn't tried (M14). If one is dropped, the league is down, but nothing is
+  lost: adding the same domain back restores it. The docs say to check the domain after
+  each update. Open.
 
 ### Review findings
 
@@ -3030,7 +3163,10 @@ and found nothing Critical or High.
   git and netrc credential files). Not changed: `.claude/**` is a person's edit.
 - **Low 4: four toolchain packages have install scripts** (esbuild, fsevents, workerd).
   No change: npm 11 skips them, here and in the release job (Node 26). An explicit
-  `npm ci --ignore-scripts` in the workflow would be a person's edit.
+  `npm ci --ignore-scripts` in the workflow would be a person's edit. The manual Deploy
+  run (F4, above) found a gap: a Cloudflare league's own builds use Workers Builds'
+  npm 10, which runs them. Clearing **Enable Preview Builds** (F9) keeps unreviewed
+  branches out of those builds. Whether leagues move to Node 26 waits for the trial in M8.
 - **Proposed rule** for `.claude/claude-security-guidance.md`: a check repeated in a
   transaction after an await finds its row by a key that is never reused, not by the
   rowid of a table that deletes rows. Not added: `.claude/**` is a person's edit, and the
@@ -3061,3 +3197,31 @@ stages the race rather than passing vacuously, and that no other recheck after a
   audit log as well as names and results (`README.md:13-16`).
 - **Optional hardening, not done:** the sign-in recheck could also match `player_id` and
   the public key, so it relies on nothing about how SQLite hands out row ids.
+
+A third `security-reviewer` pass covered the v0.1.1 changes from the manual run
+(2026-12-31). It found nothing Critical, High or Medium. It confirmed the repository guard:
+a skipped `build` skips the jobs that need it, `github.repository` is the repository's own
+name, and the build's `npm test` fails on a workflow without the guard. It also confirmed
+that `.claude/rules/ci.md` still holds and that nothing about the test Worker or the test
+copy is disclosed.
+
+- **Low: the docs understated the build token.** It can change every Worker, KV namespace
+  and R2 bucket in the account, not only the league. **Fixed**: the docs and §4 say so,
+  per Cloudflare's Workers Builds configuration page.
+- **Low: clearing preview builds came after setup,** leaving the first Dependabot branches
+  a window. **Fixed**: it's now the first thing after the deploy, with turning off Actions
+  and closing any open Dependabot pull requests. A test checks the order.
+- **Low: `gh auth refresh -s workflow` leaves the scope on the token.** **Fixed**: the
+  docs add `gh auth refresh -r workflow` once the push is done.
+- **Low, not changed: "a Preview itself exposes nothing" (§4).** The review thought a
+  preview build uploads a version of the same Worker, sharing its secrets and Durable
+  Object. Cloudflare's pages (read 2026-12-31) say otherwise. A Preview gets its own
+  secrets and its own Durable Object namespace and storage, and the default command is
+  `npx wrangler preview`. §4 now quotes them.
+- **Noted:** the `wrangler.jsonc` comment said a dashboard change wouldn't come back. With
+  `workers_dev: true` it's the reverse: each deploy turns workers.dev back on, which host
+  pinning makes harmless. **Fixed** in the comment, and §3.10 and the docs now say that
+  workers.dev stays on and redirects.
+- **Proposed rule** for `.claude/claude-security-guidance.md`: every job in
+  `.github/workflows/` with a write permission carries the repository guard. Not added:
+  `.claude/**` is a person's edit.

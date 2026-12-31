@@ -24,13 +24,31 @@ Keep it somewhere safe, such as a password manager. The app never shows it or lo
    repository into a new repository in your GitHub or GitLab account. It creates the Worker
    and its Durable Object, which holds the league's data, and asks for `SETUP_TOKEN`. Paste
    your setup token there.
-2. When the deploy finishes, open `/setup` on the address the league will use, such as
+2. When the deploy finishes, before anything else:
+   - In the Worker's **Settings → Build → Branch control**, clear
+     **Enable Preview Builds**. The Deploy flow turns it on, but a league needs no
+     previews. A preview build runs the code on a branch of your copy, such as a
+     Dependabot pull request's. It runs in a build whose token can change
+     every Worker, KV namespace and R2 bucket in your Cloudflare account, not only the
+     league.
+   - If your copy is on GitHub, turn off its Actions: in the copy's **Settings → Actions →
+     General**, choose **Disable actions**. The league needs none.
+   - Close any pull requests Dependabot has already opened in your copy, without merging
+     them.
+3. Then open `/setup` on the address the league will use, such as
    `https://<worker>.<your-subdomain>.workers.dev/setup`. Enter the token, choose your
    display name, and create a passkey. You are now the league's admin.
 
+The build log shows an `EBADENGINE` warning, because this repository asks for Node 26 and
+Workers Builds runs Node 24. That's expected: the build works on 24.
+
+Dependabot comes with the copy and keeps opening pull requests in it. Close them without
+merging. Updates come from releases (below), and a merged pull request stops the next one.
+
 The first setup fixes the league's address: passkeys belong to it, and every other address
 redirects there. If you want a custom domain, add it first (the Worker's **Settings →
-Domains & Routes**), then run setup from it. Moving a league to a new domain later means
+Domains & Routes**), then run setup from it. The workers.dev address stays on, and
+redirects to it. Moving a league to a new domain later means
 exporting it and importing it into a new deployment, and every player enrolls again.
 
 ### Updating
@@ -66,9 +84,9 @@ Durable Object, not in the repository. Database changes apply on the first reque
 deploy, and there is no going back to an older version afterwards. That's why the export
 comes first. `--ff-only` only moves forward, so naming an older release changes nothing.
 
-**The first time**, `git merge` will probably refuse with "refusing to merge unrelated
-histories". That happens because the Deploy button copies the files into a new repository,
-without this one's history. It copies `main` as it was that day, not a release.
+**The first time**, `git merge` refuses with "refusing to merge unrelated histories". That
+happens because the Deploy button copies the files into a new repository, without this
+one's history. It copies `main` as it was that day, not a release.
 
 So the first time, pick a release published *after* the day you clicked Deploy. An older one
 could find the database newer than itself, and refuse to serve until you update again. If no
@@ -80,13 +98,37 @@ git reset --hard v0.2.0
 git push --force-with-lease origin main
 ```
 
+The reset adds `.github/workflows/release.yml`, which the Deploy button leaves out of your
+copy. It's this repository's release workflow, and from v0.1.1 on it runs only here, so your
+copy's Actions can stay off. GitHub refuses a push that adds a workflow file unless your
+token has the `workflow` scope. If yours is refused for that, and `gh` is git's credential
+helper, add the scope and push again:
+
+```sh
+gh auth refresh -s workflow
+```
+
+The scope lets the token change workflows in every repository you can push to, so once the
+push is done, drop it again with `gh auth refresh -r workflow`.
+
 From then on, the update steps above work. The reset discards any changes of your own, so if
-you made some, keep a copy of them first. It also brings back this repository's
-Worker name in `wrangler.jsonc`. Cloudflare's docs say Workers Builds deploys to the Worker
-it's connected to whatever that name is, and the Durable Object needs no IDs from the
-repository. A real Deploy-button league hasn't been through this yet, though. If the build
-fails on the Worker's name, the version already deployed keeps running: report it as an
-issue on this repository.
+you made some, keep a copy of them first. The force push also closes any pull requests
+Dependabot opened in your copy.
+
+The reset brings back this repository's Worker name in `wrangler.jsonc`. Workers Builds
+deploys to the Worker it's connected to whatever that name is, so every build's log warns
+"Failed to match Worker name… Overriding using the CI provided Worker name". That's
+expected. The log also says Cloudflare "will attempt to open a pull request" to rename the
+Worker in your copy. If one opens, close it without merging.
+
+If `git merge --ff-only` refuses on a later update, your copy has a commit of its own, such
+as a merged pull request. Take an export, then reset to the release as the first time.
+
+If your league has a custom domain, check after each update that it still answers there.
+Cloudflare doesn't document whether a deploy keeps a domain added in the dashboard. If it
+doesn't answer, add the domain again in the Worker's **Settings → Domains & Routes**.
+Nothing is lost: the data lives in the Durable Object, and passkeys belong to the domain,
+so adding the same one back brings the league back as it was.
 
 ### Recovering admin access
 
