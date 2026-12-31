@@ -6,6 +6,15 @@
   // than the workerd that runs it: the Docker base image and the tests' miniflare.
   // No nodejs_compat: Cloudflare and standalone workerd must expose the same API surface.
   "compatibility_date": "2026-12-01",
+  // Both stated, so deploys don't warn that they're unset (SPEC.md §3.10). Each deploy
+  // applies them, whatever the dashboard says. workers.dev stays on, as the default has
+  // it: it's a league's address unless it adds a custom domain, and the app redirects
+  // every other host to the one setup pinned. So a deploy turning it back on after it was
+  // turned off in the dashboard is harmless.
+  "workers_dev": true,
+  // Off: a Worker with a Durable Object never gets Version URLs, and a league needs no
+  // workers.dev Preview URLs.
+  "preview_urls": false,
   // Embeds public/ into the bundle (src/generated/assets.ts). Watching public/ only:
   // the script writes into src/, which wrangler's bundler already watches.
   "build": {

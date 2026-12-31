@@ -6,13 +6,13 @@
 #   PUBLIC_ORIGIN=https://league.example
 # then run `docker compose up -d`. docs/self-hosting.md walks through it, and HTTPS.
 #
-# Until the first release is tagged (.github/workflows/release.yml publishes it), the
-# image isn't published: build it locally first:
+# The image is the one .github/workflows/release.yml publishes for each release. To run a
+# checkout's own code instead, build it first (the build tags it with the name below):
 #   npm run build && docker compose up -d --build
 # To update: bump the image tag below and run `docker compose up -d`.
 services:
   beerdie:
-    image: ghcr.io/beerdie-app/beerdie-app:0.1.0
+    image: ghcr.io/beerdie-app/beerdie-app:0.1.1
     build: .
     restart: unless-stopped
     environment:

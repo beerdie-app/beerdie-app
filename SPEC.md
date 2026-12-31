@@ -1,6 +1,6 @@
 # SPEC: beerdie-app v1 — confirmed 2v2 results, standings, one-click self-hosting
 
-Status: in progress (spec written 2026-12-17)
+Status: implemented and verified (Final, 2026-12-25; see the Verification report). §6's manual checks ran from 2026-12-27 to 2026-12-31. Only the fast-forward to v0.1.1 remains before archiving. Spec written 2026-12-17.
 
 ## 1. Problem
 
@@ -229,6 +229,12 @@ This is audited.
 - The link is `<origin>/invite#<token>`. The token is in the fragment, so it never
   reaches the server in a URL, a log line, or a `Referer`. `public/app.js` reads the
   fragment and POSTs it.
+  - Added in Final (2026-12-25), from the whole-feature security review: once it has read
+    the token, `app.js` takes it out of the address bar and the tab's back/forward history
+    (`history.replaceState`), so it can't be read or copied from there. The browser's own
+    history list still keeps the link as it was opened, so a link opened on a shared
+    device and not finished should be revoked. Retrying in the form still works; a reload
+    needs the link again.
 - A successful `reenroll` revokes the player's existing passkeys and sessions.
   - Added in S5 (2026-12-19): the new passkey keeps the player's WebAuthn user handle,
     so an old passkey fails as an unknown credential.
@@ -266,7 +272,11 @@ dependency.**
     WebCrypto;
   - ES256 signatures are converted from DER to raw r‖s before `verify`;
   - sign-count regression is rejected when the stored count is above 0;
-  - credentials of removed players are rejected.
+  - credentials of removed players are rejected;
+  - added in Final (2026-12-25), from the whole-feature security review: the transaction
+    that finishes a sign-in finds the passkey again by its credential id as well as its
+    row id. A re-enrollment or recovery during the signature check deletes it and inserts
+    the new device's passkey, which SQLite can give the same row id.
 - Challenges expire after 5 minutes and are deleted when used.
 
 **Sessions.** On successful registration or sign-in the server issues a 32-byte random
@@ -753,14 +763,44 @@ and the form re-renders with the errors next to the fields.
     written the steps with `main`.
   - The Deploy flow's copy shares no history with this repo, so the first update resets
     it once (`git reset --hard vX.Y.Z`, `git push --force-with-lease origin main`, after
-    an export). Several projects report this; it is still to be confirmed on the manual
-    Deploy run (§6).
+    an export). Confirmed on the manual Deploy run (2026-12-27 to 2026-12-28; the
+    Verification report's §6 Manual).
     - The copy is `main` as it was that day, so the reset goes to a release published
       after it. An older one could find the database newer than itself and refuse to
       serve; if none is newer yet, the league waits.
-    - The reset should be safe: Cloudflare documents that Workers Builds overrides the
-      Worker name, and the DO keeps no IDs in the repo.
+    - The reset is safe, as Cloudflare documents. Confirmed 2026-12-28: every build
+      warns "Failed to match Worker name… Overriding using the CI provided Worker name"
+      and deploys to the connected Worker, and `--phase health` gave the same
+      `instanceId` and `schemaVersion` before and after. The log says Cloudflare "will
+      attempt to open a pull request" to rename the Worker in the copy. None had opened
+      by 2026-12-31. `docs/self-hosting.md` says to close one unmerged, since a merged
+      one stops the next `--ff-only`: then the league resets again.
     - Decided with the user in S16 (2026-12-23).
+  - Found on the manual Deploy run, and handled in `docs/self-hosting.md` (2026-12-31,
+    with the user):
+    - The copy has the rest of `.github/` but not `.github/workflows/`, so the first
+      reset adds `release.yml`. Its jobs run only in this repository (the release
+      workflow, below). GitHub refuses that push without the `workflow` scope. The docs
+      give `gh auth refresh -s workflow`, then `-r workflow` to drop the scope once the
+      push is done. They also say to turn off Actions in the copy.
+    - Dependabot's config comes with the copy, and it opens pull requests there. The
+      reset's force push closed the first ones. The docs say to close them unmerged.
+      Whether more come with Actions off is open until 2027-01-04.
+    - The Deploy flow turns on **Enable Preview Builds**. The docs say to clear it right
+      after the deploy, before setup (§4, trust boundary 7).
+    - The workers.dev address stays on after a custom domain is added, and redirects to
+      it. A deploy turns it back on if it was turned off in the dashboard.
+    - Workers Builds runs Node 24 and npm 10, not the Node 26 and npm 11 the repo uses.
+      The build works, with an `EBADENGINE` warning the docs call expected. A trial of
+      `NODE_VERSION=26` runs with the v0.1.1 upgrade and decides on a `.node-version`.
+    - `wrangler.jsonc` sets `workers_dev: true` and `preview_urls: false`, so deploys
+      don't warn that they're unset. Neither changes behaviour. workers.dev was on by
+      default. A Worker with a Durable Object never gets Version URLs, and workers.dev
+      Preview URLs are now off.
+    - Open question: Cloudflare doesn't document whether a deploy with no `routes` keeps
+      a custom domain added in the dashboard. It wasn't tried, as the test account has
+      no zone. The docs say to check the domain after each update and add it again if
+      it's gone. Data and passkeys are kept either way.
 - **Docker.**
   - `docker-compose.yml` runs `ghcr.io/<owner>/beerdie-app:<version>` with the `/data`
     volume and the `SETUP_TOKEN` and `PUBLIC_ORIGIN` env vars.
@@ -778,7 +818,14 @@ and the form re-renders with the errors next to the fields.
   `.github/workflows/`, so it was drafted at `docs/ci/release.yml`; the user reviewed it
   and moved it in on 2026-12-23. Later changes go the same way: a draft in `docs/ci/`, or
   a person's edit.
-  - Trigger: a `v*` tag push.
+  - Trigger: a `v*` tag push. Each job carries
+    `if: github.repository == 'beerdie-app/beerdie-app'`, so a tag in a league's copy or
+    a fork runs nothing (added 2026-12-31, from the manual Deploy run; drafted in
+    `docs/ci/` and moved in by the user).
+  - The GHCR package must be public, so leagues pull without signing in. GHCR created
+    it private, and the organization didn't allow public packages. The user allowed them
+    and made the package public by hand once, on 2026-12-27, after the first release.
+    The workflow's header says so.
   - Steps: `npm ci`, the tests, the bundle build, then a buildx multi-arch
     (amd64/arm64) image pushed to GHCR. Last, the image's SLSA build provenance is signed
     (added 2026-12-23, at the user's request).
@@ -825,7 +872,7 @@ src/players.ts                 # display names
 src/seasons.ts                 # the current season, the picker's periods, season names
 src/games/{validate,service}.ts, src/games/routes.tsx
 src/stats/{elo,standings,player}.ts   # standings.ts keeps the pass (stats_cache, history_cache)
-src/admin/{access,audit,players,rules,seasons}.ts, src/admin/routes.tsx
+src/admin/{access,audit,games,players,rules,seasons}.ts, src/admin/routes.tsx   # games.ts: the void (S12)
 src/views/*.tsx, src/views/time.ts
 src/export/export.ts           # the export (S14)
 src/export/import.ts           # the import's checks and writes (S15)
@@ -1023,6 +1070,31 @@ device), plaintext tokens.
    - Each released image's build provenance is signed (Sigstore, through
      `actions/attest`), and `docs/self-hosting.md` shows how to verify it before pinning
      the digest (§3.10; added 2026-12-23).
+   - A Cloudflare league's own builds (added 2026-12-31, from the manual Deploy run):
+     - The Deploy flow turns on Workers Builds' **Enable Preview Builds**, which builds
+       every branch of the copy that isn't its production branch. Dependabot's branches
+       are such branches.
+     - Each build runs `npm ci` and the build command on the branch's code, in the
+       container where the deploy and preview commands get the build's API token. The
+       token Workers Builds makes has Workers Scripts, Workers KV and R2 edit for the
+       whole account, and Workers Routes edit on every zone. On npm 10 the install
+       scripts run (esbuild, workerd). So a bad dependency update on a branch could run
+       next to a token that can change every Worker, KV namespace and R2 bucket in the
+       account, not only the league's. The 7-day cooldown lowers this, but doesn't
+       remove it. Cloudflare doesn't say whether the token reaches the install step. It's
+       the same container, so assume it does.
+     - A Preview itself exposes nothing. Previews "do not inherit production settings",
+       and each is "configured with its own variables, secrets, and bindings", so it
+       doesn't get `SETUP_TOKEN`. A Durable Object class in the same Worker gets "its own
+       namespace and storage" in each Preview. The default preview command is
+       `npx wrangler preview`, not `wrangler versions upload`. (Cloudflare's Worker
+       Previews, Previews resources and Workers Builds configuration pages, read
+       2026-12-31.)
+     - Mitigation: `docs/self-hosting.md` tells a league, right after the deploy and
+       before setup, to clear **Enable Preview Builds**, turn off Actions in the copy and
+       close any Dependabot pull requests unmerged. A `.node-version` of 26 (npm 11 skips
+       install scripts) wouldn't be enough on its own, because the branch's wrangler
+       still runs.
 
 **New attack surface and mitigations.**
 
@@ -1045,8 +1117,13 @@ device), plaintext tokens.
 **Privacy.**
 
 - Members only.
-- `X-Robots-Tag: noindex, nofollow` on every response, and `robots.txt` disallows
-  everything.
+- `X-Robots-Tag: noindex, nofollow` on every response, and `robots.txt` allows every
+  path, so a crawler fetches a page and reads that header.
+  - Changed in Final (2026-12-26), decided with the user: `robots.txt` disallowed
+    everything. A crawler that obeys that never fetches a page, so it never reads
+    `noindex`, and Google can still list a blocked URL that a public page links to.
+    Crawlers that obey `robots.txt` but not the header (archives, AI training) may now
+    fetch the public pages, which name no league or player.
 - Removing a player can anonymize their display name, at removal or later (S5,
   2026-12-19). Their results stay, so other players' standings stay correct.
   - Added in S14 (2026-12-23): anonymizing also removes the player's own words.
@@ -1096,6 +1173,19 @@ real container instead.
 - Every response carries the CSP, `nosniff`, `Referrer-Policy: same-origin` and `noindex`
   headers.
 - A request log line contains the route pattern, not the raw path, query or body.
+- Added in Final (2026-12-25): `robots.txt` is served as a static asset. Since 2026-12-26
+  it allows every path rather than disallowing every crawler (§4 "Privacy").
+- Added 2026-12-31, from the §6 manual run (§3.10):
+  - `wrangler.jsonc` sets `workers_dev` to `true` and `preview_urls` to `false`
+    (`test/config.test.ts`);
+  - every job of the release workflow carries the repository guard;
+  - `docs/self-hosting.md`'s Cloudflare steps tell a league to clear **Enable Preview
+    Builds** before setup, say the build token can change every Worker in the account, say
+    to turn off Actions, and call `EBADENGINE` expected. Its updating steps add
+    `release.yml`, give `gh auth refresh -s workflow` and then `-r workflow`. They expect
+    the "Failed to match Worker name" warning, say a merged pull request stops
+    `--ff-only`, and say to check a custom domain after each update
+    (`test/distribution.test.ts`).
 
 **Setup and recovery**
 
@@ -1129,7 +1219,9 @@ real container instead.
   - a bad signature;
   - an unknown credential;
   - a removed player's credential;
-  - a sign-count regression when the stored count is above 0.
+  - a sign-count regression when the stored count is above 0;
+  - added in Final (2026-12-25): a passkey a re-enrollment replaced while its assertion
+    was checked, though the new passkey took its row id.
 - A zero sign count on both sides is accepted (synced passkeys).
 
 **Sessions and authorization**
@@ -1279,7 +1371,8 @@ real container instead.
 - The service worker's cache policy (a pure function) rejects `/setup`, `/invite`,
   `/signin`, `/admin/export` and non-GET requests, and accepts member navigations.
 - The manifest is valid JSON with the required fields.
-- Every member page shows the pending-count badge.
+- Every member page shows the pending-count badge. Since Final (2026-12-25) the test walks
+  every member GET in the route table, so a new page joins it.
 - Browser cases (in `test/browser/`, see "Browser" below):
   - offline, a cached member page shows the "as of" banner;
   - write forms are disabled offline;
@@ -1315,6 +1408,8 @@ real container instead.
 - Added in S14 (2026-12-23): only admins can export, in the route and in the service. The
   4th export in a UTC day gets 429, from any admin, and a new day starts a new count.
   The download is an attachment named for its UTC date, marked `private, no-store`.
+- Added in Final (2026-12-25): the README warns that an export is personal data (§4,
+  trust boundary 5).
 - An export → fresh import → export round trip is equal apart from `exported_at`.
 - Imported standings are identical, for All time and each season (added after S11,
   2026-12-22).
@@ -1385,6 +1480,8 @@ What the API tests can't see, because they choose the headers themselves.
   - sign-out, a plain form post, carries the page's `Origin` (not `null`) and ends the
     session;
   - the passkey signs back in with no username;
+  - added in Final (2026-12-25): an invite link and a re-enroll link leave no fragment in
+    the URL once the page has read the token, which is still posted;
   - added in S5 (2026-12-19): promote, demote, the re-enroll link (and the new device
     using it), remove with anonymize, and remove without it then anonymize later, each
     a plain form post carrying the page's `Origin`;
@@ -1469,6 +1566,9 @@ npm run verify        # runs scripts/verify.sh
 9. Stops everything it started.
 
 **Manual (once, before archiving):**
+
+Run from 2026-12-27 to 2026-12-31. The results are in the Verification report's §6 Manual
+table. The fast-forward waits for v0.1.1.
 
 - Click the Deploy button on a test Cloudflare account. Run
   `node scripts/e2e.mjs --base https://<worker>.<sub>.workers.dev --phase full`
@@ -2647,9 +2747,481 @@ It does not build S1.
       not 26 and 11, and `engines` doesn't change that. The build should work on 24,
       since it only runs `scripts/build-assets.mjs` and wrangler. If it fails, try
       `.node-version` (or `NODE_VERSION`) set to 26 first.
+      - It passed on 2026-12-27, on Node 24.22.1 and npm 10.9.2, with only an
+        `EBADENGINE` warning. A `NODE_VERSION=26` trial on the test Worker is set for
+        the v0.1.1 upgrade. If it passes, a `.node-version` of 26 follows in the next
+        release (§3.10).
 
-- [ ] **Final: Verify the spec is fully implemented** — every item in this spec is
+- [x] **Final: Verify the spec is fully implemented** — every item in this spec is
   checked against the code, with evidence, and the results recorded below.
   - Depends on: every numbered slice
   - Tests: the full suite, and the Verification procedure end to end
   - Done when: the Verification report shows nothing missing or different
+
+## Verification report
+
+Checked 2026-12-25, in the Final slice. Each item of §2–§6 is listed with its evidence: a
+`path:line`, a test (`file` › "name"), or `npm run verify` output. Every test named here
+passes. A status is **done**, **missing** or **differs**. Four gaps the check found were
+closed in Final, with a test each, and are marked "closed in Final".
+
+`npm run verify` ran twice. It exited 0 before the Final changes (383 tests) and again
+after them (387 tests), each time with 29 browser cases, zizmor clean, and every e2e phase
+passing.
+
+### §2 In scope
+
+| # | Item | Evidence | Status |
+| --- | --- | --- | --- |
+| 1 | One deployment = one league in one SQLite-backed DO | `src/index.ts:14` (`idFromName("league")`); `wrangler.jsonc:18` (`new_sqlite_classes`) | done |
+| 2 | One bundle on Workers and on `cloudflare/workerd` in Docker, data on a volume | `Dockerfile:8-11` runs `dist/index.js`; `docker-compose.yml:27`; verify step 4 (container) and step 8 (wrangler dev) run e2e `full` | done |
+| 3 | `SETUP_TOKEN` bootstrap; recovery by rotating it | `test/setup.test.ts` › "setup creates an admin, season 1, default rules and a session"; `test/recovery.test.ts` › "rotated token reopens setup once and revokes the chosen player's old passkeys"; e2e `recover` | done |
+| 4 | Passkey sign-in, single-use invites, no email or passwords | `test/webauthn-authentication.test.ts` › "signs in with ES256"; `test/invites.test.ts` › "invite works once" | done |
+| 5 | Player and admin roles, several admins, last admin protected | `test/admin-players.test.ts` › "promote and demote admins", "cannot demote or remove the last admin" | done |
+| 6 | Admin: invite, re-enroll, promote/demote, remove (anonymize then or later), rules, seasons, void, audit log, export | Routes `src/http/routes.ts:125-154`; `test/invites.test.ts` › "admins list and revoke open invites"; `test/admin-players.test.ts` › "re-enroll invite revokes old passkeys and sessions", "anonymized player shows as Former player N", "a removed player can be anonymized later", "every admin action writes an audit row"; `test/rules.test.ts` › "rules change inserts an immutable row and an audit entry"; `test/seasons.test.ts` › "starting a season inserts a row and an audit entry"; `test/void.test.ts` › "voided game leaves standings"; `test/export.test.ts` › "export includes every listed table" | done |
+| 7 | Recording: four distinct active players, two teams, score, points and sinks | `test/games.test.ts` › "submit records the submitter's confirmation"; `test/validate.test.ts` › "a duplicate player", "fewer than 4 players" | done |
+| 8 | League rules; scores validated against the rules in effect | `src/games/validate.ts:264`; `test/lifecycle.test.ts` › "edit revalidates against current rules" | done |
+| 9 | Lifecycle: pending → confirmed at 4/4, reject → disputed, edit, withdraw, 7-day expiry, void | `test/lifecycle.test.ts` (23 tests); `test/void.test.ts` | done |
+| 10 | In-app badge and "waiting for you" list, no push | `test/games.test.ts` › "pending game appears in the other three's waiting list and badge", "every member page shows the waiting count"; `test/browser/smoke.spec.ts` › "the app badge shows the waiting count" | done |
+| 11 | Standings per season and all time: Elo, W–L, win %, PF/PA, +/-, points per game, sinks | `test/standings.test.ts` › "equal teams move by exactly 16" (headings and rows); `test/seasons.test.ts` › "all time spans seasons" | done |
+| 12 | Pair standings at 3+ games together | `test/players.test.ts` › "pairs appear only at 3 games" | done |
+| 13 | Player page: stats row, Elo history table, partners, opponents, recent games | `test/players.test.ts` › "partner and opponent tables match the fixture", "elo history lists rating after each game", "the player page lists the last 20 games of every status" | done |
+| 14 | Admin-defined seasons reset standings and Elo; All time always available | `test/seasons.test.ts` › "new season resets elo to 1000", "the season picker lists every season, the current one by default" | done |
+| 15 | Members only, except sign-in, setup, invite, `/health` and assets | Public routes are `/health`, `/setup*`, `/signin*`, `/invite*` only (`src/http/routes.ts:76-99`); `test/routes.test.ts` › "anonymous requests reach only public routes" | done |
+| 16 | PWA: installable, cached shell and pages with "as of", writes need a connection, app badge | `test/browser/smoke.spec.ts` › "Chrome reports the app installable", "offline, a cached member page shows the 'as of' banner", "write forms are disabled offline", "the app badge shows the waiting count" | done |
+| 17 | JSON export (admins); import only during `/setup` on a fresh instance | `test/export.test.ts`; `test/import.test.ts` › "import is refused when the instance already has players"; e2e `import` | done |
+| 18 | Distribution: Deploy button, multi-arch GHCR image (release workflow), update and HTTPS docs | `README.md:7`; `.github/workflows/release.yml`; `docs/self-hosting.md`; `test/distribution.test.ts` (17 tests) | done |
+
+### §2 Out of scope (nothing built)
+
+| # | Item | Evidence | Status |
+| --- | --- | --- | --- |
+| 1 | Push, email, SMS, third-party messaging | No `PushManager`, `Notification`, `showNotification`, mail or SMS code in `src/` or `public/` (`rg`) | done |
+| 2 | Public standings, share links, indexing | No public route beyond §2's list (`src/http/routes.ts:76-99`); `X-Robots-Tag` on every response, assets included (`src/http/middleware.ts:18`, `src/assets.ts:42`) | done |
+| 3 | Recording offline, Background Sync | No `sync` handler in `public/sw.js`; write forms disabled offline (`public/app.js:216-240`) | done |
+| 4 | Fixed teams, tournaments, brackets, scheduling | No such table (row 3.3a) or route | done |
+| 5 | More than one league per deployment | One DO name (`src/index.ts:14`) | done |
+| 6 | Detailed stat events, configurable counters | `game_players` holds `points` and `sinks` only | done |
+| 7 | Backdating | `played_at` is set to `now` at submit (`src/games/service.ts:303-311`); the form has no date field | done |
+| 8 | Force-confirm; editing a confirmed game | No route; edits need `pending` or `disputed`; trigger `games_closed_update` (`src/db/migrations.ts:486`) | done |
+| 9 | Self-service "add another device" | No route | done |
+| 10 | Moving to a new domain with passkeys | No tool; the RP ID is the pinned origin's host | done |
+| 11 | Charts | No `<svg>`, `<canvas>` or chart code; Elo history is a table | done |
+| 12 | TLS proxy or `cloudflared` in Docker | `docker-compose.yml` has one service | done |
+| 13 | workerd cluster mode, shared volume | One worker service in `docker/config.capnp` | done |
+| 14 | Scheduled backups, point-in-time recovery tooling | None; backups are documented by hand (`docs/self-hosting.md:209-223`) | done |
+| 15 | Attestation other than `none`; algorithms other than ES256/RS256 | `src/auth/webauthn.ts:297-299`; `test/webauthn-registration.test.ts` › "rejects an attestation format other than none", "rejects an unsupported algorithm" | done |
+| 16 | A full browser suite; a PR CI workflow | 29 Chromium cases in three specs; `.github/workflows/` holds `release.yml` only | done |
+| 17 | IP-based rate limits; storing IPs or user agents | No `CF-Connecting-IP`, `X-Forwarded-*` or `User-Agent` read (`rg`); no such column | done |
+| 18 | Internationalisation | None (`src/views/time.ts:1`) | done |
+
+### §3 Design
+
+| # | Decision | Evidence | Status |
+| --- | --- | --- | --- |
+| 3.1a | One DO holds the league; reads and writes serialized | `src/league.ts:17-19` | done |
+| 3.1b | Thin Worker entry: assets, else forward to the DO | `src/index.ts:9-24` | done |
+| 3.1c | Assets embedded by `build.command` into `src/generated/assets.ts` | `wrangler.jsonc:11-14`; `scripts/build-assets.mjs`; `test/assets.test.ts` › "serves embedded assets with ETag and 304" | done |
+| 3.1d | One build, two hosts, no `nodejs_compat` | `wrangler.jsonc` (no compatibility flags); verify step 2 builds `dist/` and the image from it | done |
+| 3.1e | Docker: base pinned by digest; `enableSql`, `localDisk`, socket 8080, `fromEnvironment`, `RUNTIME = "docker"` | `Dockerfile:8`; `docker/config.capnp:12,23,25,30-32` | done |
+| 3.1f | Same compatibility date in both configs | `test/config.test.ts` › "docker config and wrangler config share a compatibility date" | done |
+| 3.1g | No alarms or cron: expiry applied before reads of games | `src/games/service.ts:125-130`; `test/lifecycle.test.ts` › "expires exactly at expires_at" | done |
+| 3.2a | Ordered migrations in `blockConcurrencyWhile`, each in a transaction with its `schema_migrations` row | `src/db/migrate.ts:20-43`; `src/league.ts:30-33` | done |
+| 3.2b | Forward-only; a newer database gets 503 on every DO route, assets still served | `src/db/migrate.ts:33`; `src/league.ts:67`; `test/migrations.test.ts` › "refuses to serve when the database schema is newer than the code" | done |
+| 3.2c | A new image migrates on first request | The DO constructor; verify step 5 `/health` reports schemaVersion 13 | done |
+| 3.3a | 17 tables, columns as listed | `test/migrations.test.ts` › "applies migrations to an empty database"; every table's columns, read with `node:sqlite` from `src/db/migrations.ts`, match the table | done |
+| 3.3b | `season_id` fixed at submit; edits update `rules_id`; `winner` stored | `src/games/service.ts:303-311,502`; `test/seasons.test.ts` › "an edit after a new season keeps the game's season"; `test/rules.test.ts` › "pending game keeps its rules_id" | done |
+| 3.4a | Origin from `PUBLIC_ORIGIN`, else the first setup; 308 for GET, 403 otherwise | `src/config.ts:39-61`; `src/auth/setup.ts:321`; `src/http/middleware.ts:109-119`; `test/origin.test.ts` › "origin is pinned from the setup request", "foreign host is redirected or refused" | done |
+| 3.4b | Docker with `PUBLIC_ORIGIN` unset or `""` serves the configuration-error page; `SETUP_TOKEN` read the same way | `src/config.ts:21-23,45-51`; `test/origin.test.ts` › "docker mode with an unset or empty PUBLIC_ORIGIN serves the configuration-error page"; `test/config.test.ts` › "reads a null or empty setting as unset" | done |
+| 3.4c | Token of 32+ characters, 8+ distinct, else refused with the `openssl` hint | `src/auth/setup.ts:38-46`; `src/views/setup.tsx:155`; `test/setup.test.ts` › "setup refuses when the token is unset or weak" | done |
+| 3.4d | Constant-time hash compare; wrong tokens counted, 429 after 5 in 15 minutes, the right token always accepted | `src/auth/setup.ts:98-103`; `src/auth/rate-limit.ts:11`; `test/setup.test.ts` › "wrong token is 403 and the sixth failure is 429", "the correct token works while the failure limit holds" | done |
+| 3.4e | Setup makes an admin, Season 1, default rules, stores the token hash; an import uses the file's seasons and rules | `src/auth/setup.ts:71,288-316`; `test/import.test.ts` › "the importer becomes the admin, with the league's only passkey" | done |
+| 3.4f | `/setup` 404 while the token is any used one, read without surrounding whitespace | `src/auth/setup.ts:57-72`; `src/config.ts:44`; `test/recovery.test.ts` › "a token that setup or a recovery used never reopens setup", "whitespace around a used token doesn't reopen setup" | done |
+| 3.4g | Recovery: name typed, user handle kept, old passkeys, sessions and links revoked, audited, rechecked in its transaction, dropped on removal, "setup token" in italics | `src/auth/setup.ts:280-296`; `src/views/admin.tsx:457`; `test/recovery.test.ts` (11 tests); `test/admin-players.test.ts` › "the audit log tells a recovery from a player named Setup token" | done |
+| 3.4h | Invite: 32-byte token, SHA-256 stored, 7 days, once; link in the fragment, posted by `app.js`, then taken out of the address bar (Final) | `src/auth/invites.ts:45,125-126`; `src/admin/routes.tsx:90`; `public/app.js:172-182`; `test/invites.test.ts`; `test/browser/smoke.spec.ts` › "the invitee opens the link, creates a passkey and is signed in" | done |
+| 3.4i | Re-enroll revokes passkeys and sessions, keeps the handle, one open per player, audited, revokes the player's links | `src/auth/invites.ts:178,385-396`; `test/admin-players.test.ts` › "re-enroll invite revokes old passkeys and sessions", "a player has at most one open re-enroll link", "re-enrolling revokes the links the player created" | done |
+| 3.4j | Demote or remove revokes the admin's links; promote revokes the player's re-enroll link | `src/admin/players.ts:49,76,125-126`; `test/admin-players.test.ts` › "demoting or removing an admin revokes the links they created", "promoting a player revokes their open re-enroll link" | done |
+| 3.4k | Failed redemptions: 429 after 20 in 15 minutes, a valid invite always works; admins list and revoke | `src/auth/invites.ts:293-295`; `test/invites.test.ts` › "21st failed redemption is 429", "a valid invite works while the failure limit holds" | done |
+| 3.4l | Registration options: `none`, resident key and UV required, ES256 and RS256 | `src/auth/webauthn.ts:66-75` | done |
+| 3.4m | Discoverable sign-in; `userHandle` maps to `webauthn_user_id` | `src/auth/signin.ts:74-90` | done |
+| 3.4n | Every verification check, the minimal CBOR decoder, DER to raw, sign count, removed players; the recheck by credential id (Final) | `src/auth/webauthn.ts:285-318,399-439`; `src/auth/cbor.ts`; `src/auth/signin.ts:103-114`; `test/webauthn-registration.test.ts` (27), `test/webauthn-authentication.test.ts` (27), `test/cbor.test.ts` (12), `test/der.test.ts` (2) | done |
+| 3.4o | Challenges last 5 minutes and are deleted on use | `src/auth/webauthn.ts:10`; `src/auth/signin.ts:57-65` | done |
+| 3.4p | Sessions: 32-byte token, SHA-256, `__Host-bd_session` (`HttpOnly`, `Secure`, `Lax`, `/`), 90 days sliding after a day, sign-out deletes row and cookie, a new session deletes expired ones | `src/auth/session.ts:7-19,37-63,94-98,139-140`; `test/sessions.test.ts` (4 tests); `test/browser/smoke.spec.ts` › "setup registers a passkey and lands signed in" (cookie flags) | done |
+| 3.4q | CSRF: unsafe methods need `Origin` equal to the pinned origin | `src/http/middleware.ts:123-129`; `test/origin.test.ts` › "POST without matching Origin is 403" | done |
+| 3.4r | Access level on every route, startup fails without; route walk; service checks session and role; participant and submitter from `:id` | `src/http/routes.ts:157-196`; `src/admin/access.ts:24`; `test/routes.test.ts` (6 tests); `test/admin-players.test.ts` › "an admin action is refused once the session behind it is gone" | done |
+| 3.5a | Submitting: submitter plays, four distinct active players, auto-confirm, times, season and rules | `src/games/service.ts:280-320`; `test/games.test.ts` › "submit records the submitter's confirmation" | done |
+| 3.5b | 10 open games per submitter, then 429 | `src/games/service.ts:24,288-289`; `test/games.test.ts` › "11th open game is 429" | done |
+| 3.5c | 50 games recorded or edited per player per UTC day; only successes count; fails closed if the clock goes back | `src/games/service.ts:31,292,488`; `src/auth/rate-limit.ts:43-73`; the six daily-cap tests in `test/games.test.ts` | done |
+| 3.5d | Confirming: pending only, revision or 409, idempotent, the 4th confirms in the same transaction | `src/games/service.ts:403-442`; `test/lifecycle.test.ts` | done |
+| 3.5e | Rejecting: non-submitter, pending, reason ≤ 200 code points, no control or bidi, revision or 409, `<bdi>`, expiry kept | `src/games/service.ts:445-470`; `src/games/validate.ts:401`; `test/lifecycle.test.ts` › "reject makes it disputed", "a reject reason is optional, at most 200 characters, and has no control characters" | done |
+| 3.5f | Editing: submitter, revalidated, revision + 1, confirmations cleared, auto-confirm, pending, 7 days, `played_at` kept, revision or 409 | `src/games/service.ts:472-520`; `test/lifecycle.test.ts` › "edit clears confirmations and bumps revision" | done |
+| 3.5g | Withdrawing: submitter, pending or disputed | `test/lifecycle.test.ts` › "only the submitter edits or withdraws"; `test/browser/smoke.spec.ts` › "the submitter withdraws an open game" | done |
+| 3.5h | Voiding: admins, confirmed only, required reason, 10 per UTC day league-wide, audited | `src/admin/games.ts:28-70`; `test/void.test.ts` (12 tests) | done |
+| 3.5i | Removed players can't confirm; their open games expire | Removal revokes sessions (`src/admin/players.ts:124`); `test/validate.test.ts` › "a removed player, or an id that is no player's" | done |
+| 3.6a | Rules settings: ranges, defaults, immutable rows with audit, identical 409, `sink_points` only under `points` | `src/admin/rules.ts:23-55`; `src/games/validate.ts:28,349-371`; `src/db/migrations.ts:531-548`; `test/rules.test.ts` (7 tests) | done |
+| 3.6b | Common checks and ranges | `test/validate.test.ts` › "points must sum to team score", "scores, points and sinks must be whole numbers in range" | done |
+| 3.6c | `finished` and `in_play` | `src/games/validate.ts:72-80` | done |
+| 3.6d | `tally`, `points` (with the search over states), `ends_game` | `src/games/validate.ts:157-260`; `test/validate.test.ts` (28 tests) | done |
+| 3.6e | Validator result; the form re-renders with errors by the fields | `src/games/validate.ts:60`; `test/games.test.ts` › "an invalid game re-renders the form with errors next to the fields" | done |
+| 3.7a | Period: a season or all time, confirmed games only | `test/standings.test.ts` › "only confirmed games count" | done |
+| 3.7b | Elo 1000, K = 32, `(played_at, id)` order, team mean, both players move alike | `src/stats/elo.ts:6-38`; `src/stats/standings.ts:65`; `test/standings.test.ts` › "elo is zero-sum", "confirmation order does not change ratings" | done |
+| 3.7c | Kept pass in `stats_cache` and `history_cache`, cleared by triggers; closed games guarded; `TALLY_VERSION`; no names kept | `src/db/migrations.ts:288-464`; `src/stats/standings.ts:337,469-520`; `test/standings.test.ts` › "standings are recomputed only when the confirmed games change", "the kept pass is pinned to TALLY_VERSION"; `test/migrations.test.ts` › "a confirmed or voided game keeps its players and is never deleted" | done |
+| 3.7d | Standings row, rounding, shared ranks, labels | `src/views/standings.tsx:100-130`; `test/standings.test.ts` › "equal teams move by exactly 16", "removed and anonymized players are labelled" | done |
+| 3.7e | Pairs table | `test/players.test.ts` › "pairs appear only at 3 games", "pair order is irrelevant" | done |
+| 3.7f | Player page contents, order, 404 | `test/players.test.ts` (7 tests) | done |
+| 3.7g | Seasons: names, 409 duplicates, audit, one a UTC day, the picker, `?season=`, links keep their season | `src/seasons.ts`; `src/admin/seasons.ts:19-60`; `test/seasons.test.ts` (16 tests) | done |
+| 3.8a | Hono JSX only, no `dangerouslySetInnerHTML`, no inline script | None in `src/` (`rg`); CSP `script-src 'self'` (`src/http/middleware.ts:12`) | done |
+| 3.8b | Plain forms, POST-redirect-GET, one `// @ts-check` script | `public/app.js:1`; `test/lifecycle.test.ts` › "confirming twice is idempotent" (303s) | done |
+| 3.8c | Pages for public, members and admins | `src/http/routes.ts:76-154` | done |
+| 3.8d | Waiting count in every member page's nav; the app badge | `src/views/layout.tsx:64-67,100`; `public/app.js:271-275`; `test/games.test.ts` › "every member page shows the waiting count" | done |
+| 3.8e | Service worker: shell precached; member navigations network-first with the banner; never `/setup`, `/invite`, `/signin`, `/admin/export` or non-GET; forms disabled offline; sign-out clears caches | `public/sw-policy.js:12-61`; `public/sw.js`; `public/app.js:216-267`; `test/pwa.test.ts` (9 tests). The shell is the script, manifest, icons and offline page. §3.8 names CSS too, but there is no stylesheet: §3.11 lists `public/styles.css` as planned, and no slice builds it | done |
+| 3.8f | Not a secure context: "Passkeys need HTTPS", linking the recipes | `src/views/https-notice.tsx:5`; `public/app.js:194-203`; `test/browser/smoke.spec.ts` › "insecure context shows the passkeys-need-HTTPS page" | done |
+| 3.9a | Export: name, attachment, format, tables and columns, no user handle, expiry first, `private, no-store`, 3 a day, no audit row, other sites and prefetches refused | `src/export/export.ts:19-130`; `src/admin/routes.tsx:230-250`; `test/export.test.ts` (6 tests) | done |
+| 3.9b | Import: setup only, fresh, after the token; 5 MB; every check; one transaction; the importer names themselves; two steps with the file's hash; 90,000 rows; 100 seasons; new user handles; no audit row | `src/export/import.ts:17,28,59,579-717`; `src/auth/setup.ts:177,333-377`; `src/auth/routes.tsx:120`; `test/import.test.ts` (42 tests); e2e `import`; `test/browser/import.spec.ts` | done |
+| 3.10a | Deploy button; it prompts for `SETUP_TOKEN` | `README.md:7`; `.dev.vars.example`; `package.json:22-28`; `test/distribution.test.ts` › "the README's button deploys this repository", "prompts for SETUP_TOKEN alone, with no value and a description". Run on a test account 2026-12-27, prompt included (§6 Manual, below) | done |
+| 3.10b | Cloudflare updates go from release tag to release tag; the first resets once | `docs/self-hosting.md:54-132`; `test/distribution.test.ts` › "updates a Cloudflare league to a release tag, never to main", and the nine "a Cloudflare league, as the Deploy run found it" tests. The first reset was confirmed on the test copy on 2026-12-28. The fast-forward waits for v0.1.1 (§6 Manual, below) | done |
+| 3.10c | Docker image from GHCR with the volume and env; updated by its tag; runs as non-root | `docker-compose.yml:15-27`; `Dockerfile:16`; `test/distribution.test.ts` › "updates a Docker league by its image tag", "the image runs as a numeric non-root user"; verify step 3 "the container runs as 65532:65532". `ghcr.io/beerdie-app/beerdie-app:0.1.0` was pulled from GHCR without signing in for the Tunnel and Serve runs (§6 Manual, below) | done |
+| 3.10d | HTTPS recipes for Tunnel, Caddy and Serve, each forwarding `Host` | `docs/self-hosting.md:230-338`; `test/distribution.test.ts` › "has the three HTTPS recipes, each saying how it forwards the original Host". Caddy was run in S16. Tunnel and Serve were run on 2026-12-31, with the steps as written (§6 Manual, below) | done |
+| 3.10e | Release workflow: `v*` tags, tests, multi-arch buildx to GHCR, signed provenance, SHA pins, least permissions, zizmor clean | `.github/workflows/release.yml`; the eight release tests in `test/distribution.test.ts`, the repository guard among them (2026-12-31); verify step 1 zizmor "No findings to report". The first release, `v0.1.0`, ran on 2026-12-27, and `gh attestation verify` passed on its image (§6 Manual, below) | done |
+| 3.10f | Dependabot `npm` and `docker` with a 7-day cooldown | `.github/dependabot.yml:18-33` | done |
+| 3.11a | File map | Every listed file exists; `public/styles.css` is marked planned. `src/admin/games.ts` was missing from the map: added in Final | done (closed in Final) |
+| 3.11b | Dependencies: `hono` alone at runtime; the dev list; Playwright pinned to its image | `package.json`; `npm ls --depth=0`; `scripts/browser-test.sh:14` | done |
+| 3.11c | Node 26 with npm 11; CI on the same major | `package.json:8-9`; `.github/workflows/release.yml:55` | done |
+| 3.12 | Alternatives rejected: none built | No D1 or KV binding (`wrangler.jsonc`), no mail, no `@simplewebauthn`, no Web Push, no force-confirm, Biome rather than ESLint (`biome.json`) | done |
+| 3.13 #1 | The submitter plays | `test/validate.test.ts` › "a submitter who isn't a participant" | done |
+| 3.13 #2 | 10 open games | `test/games.test.ts` › "11th open game is 429" | done |
+| 3.13 #3 | 7-day expiry; a reject doesn't extend it | `src/games/service.ts:22`; `test/lifecycle.test.ts` › "expires exactly at expires_at" | done |
+| 3.13 #4 | The submitter withdraws | `test/lifecycle.test.ts` › "only the submitter edits or withdraws" | done |
+| 3.13 #5 | A stale confirm gets 409 | `test/lifecycle.test.ts` › "stale revision is 409" | done |
+| 3.13 #6 | 90-day sliding sessions, `Lax`, no cap | `src/auth/session.ts:7-19`; `test/sessions.test.ts` › "session expiry slides after a day" | done |
+| 3.13 #7 | Elo 1000, K = 32, team mean | `src/stats/elo.ts:6-38` | done |
+| 3.13 #8 | Pairs at 3 games | `test/players.test.ts` › "pairs appear only at 3 games" | done |
+| 3.13 #9 | Default rules 7, win by 2, tally | `src/auth/setup.ts:315-316`; `test/rules.test.ts` › "the admin page shows the default rules after setup" | done |
+| 3.13 #10 | `played_at` kept on edit | `src/games/service.ts:502-504` (not set); `test/lifecycle.test.ts` › "edit clears confirmations and bumps revision" | done |
+| 3.13 #11 | Display-name rules | `src/players.ts:4-60`; `test/display-names.test.ts` (5 tests) | done |
+| 3.13 #12 | Re-enroll revokes old passkeys and sessions | `test/admin-players.test.ts` › "an old passkey can't sign in after re-enroll" | done |
+| 3.13 #13 | User verification required | `src/auth/webauthn.ts:75,87,318`; `test/webauthn-authentication.test.ts` › "rejects a missing UV flag" | done |
+| 3.13 #14 | Origin pinned from `PUBLIC_ORIGIN` or the first setup | `test/origin.test.ts` › "origin is pinned from the setup request" | done |
+| 3.13 #15 | Token strength; setup and invite failure limits | Rows 3.4c, 3.4d and 3.4k | done |
+| 3.13 #16 | Invites 7 days, challenges 5 minutes | `src/auth/invites.ts:45`; `src/auth/webauthn.ts:10`; `test/invites.test.ts` › "expired invite fails" | done |
+| 3.13 #17 | Imports 5 MB, fresh instance only | `src/export/import.ts:17`; `test/import.test.ts` › "an export over 5 MB is refused" | done |
+| 3.13 #18 | Anonymizing: "Former player N", reserved names, suffix, invites rewritten, `is_admin` cleared, later anonymizing | `test/admin-players.test.ts` › "anonymizing never collides with an existing or invited name", "a removed player can be anonymized later"; `test/display-names.test.ts` › "a display name in the form Former player N is rejected" | done |
+| 3.13 #19 | The last admin stays | `test/admin-players.test.ts` › "cannot demote or remove the last admin" | done |
+| 3.13 #20 | 10 voids a UTC day | `test/void.test.ts` › "voids beyond the day's bound are refused" | done |
+| 3.13 #21 | 3 exports a UTC day | `src/export/export.ts:87`; `test/export.test.ts` › "exports are capped per UTC day, league-wide" | done |
+| 3.13 #22 | An import writes at most 90,000 rows | `src/export/import.ts:28`; `test/import.test.ts` › "an export that would write more rows than an import may is refused" | done |
+| 3.13 #23 | An import takes at most 100 seasons | `src/export/import.ts:59`; `test/import.test.ts` › "an export with more seasons than an import may is refused" | done |
+
+### §4 Security & privacy
+
+| # | Point | Evidence | Status |
+| --- | --- | --- | --- |
+| 1 | Data stored; never stored (email, phone, IP, user agent, plaintext tokens) | Columns as §3.3 (row 3.3a); tokens stored as SHA-256 (`src/auth/invites.ts:126`, `src/auth/session.ts:37-57`, `setup_tokens`) | done |
+| 2 | Trust boundary 1: explicit parsers; 16 KB bodies, 5 MB imports | `src/http/middleware.ts:89-94`; `src/auth/routes.tsx:120`; `test/routes.test.ts` › "every POST route refuses a body over 16 KB, except the import's" | done |
+| 3 | Boundary 2: the DO makes every check; the entry only serves assets | `src/index.ts:9-24` | done |
+| 4 | Boundary 3: the hosting account recovers admin by rotating the token | Row 3.4g; `docs/self-hosting.md:133-140,225-228` | done |
+| 5 | Boundary 4: trusts `PUBLIC_ORIGIN`, never `Host` or `X-Forwarded-*` | `src/http/middleware.ts:106-119` compares the host only to redirect; no `X-Forwarded-*` read (`rg`) | done |
+| 6 | Boundary 5: export for admins, an attachment, no credentials; the README warns it's personal data | Row 3.9a; `README.md:13-16`; `test/distribution.test.ts` › "the README warns that an export is personal data" | done (closed in Final: the README had no warning) |
+| 7 | Boundary 6: import after the token, on an empty instance, strict, one transaction | Row 3.9b | done |
+| 8 | Boundary 7: `hono` alone; base image by digest; `min-release-age=7`; 7-day Dependabot; actions by SHA; signed provenance | `Dockerfile:8`; `npm config get min-release-age` gives 7; `.github/dependabot.yml`; the release tests in `test/distribution.test.ts` | done |
+| 9 | `/setup` | Rows 3.4c to 3.4f | done |
+| 10 | Invite links; `Referrer-Policy: same-origin` | Rows 3.4h, 3.4k; `src/http/middleware.ts:16` | done |
+| 11 | Hand-written WebAuthn: a negative test per check; `security-reviewer` on S2 and S3 | Row 3.4n; the S2 and S3 commits (`d69374a`, `440e5df`) list their reviews | done |
+| 12 | Sessions: 256-bit, hashed, `__Host-`; revoked on removal, re-enroll and sign-out | Row 3.4p; `test/admin-players.test.ts` › "removing a player revokes their sessions" | done |
+| 13 | CSRF | Row 3.4q | done |
+| 14 | XSS: escaping, no raw HTML, the CSP as written | `src/http/middleware.ts:11-12`; `test/middleware.test.ts` › "every response carries the security headers"; `test/display-names.test.ts` › "display name with markup renders escaped" | done |
+| 15 | Clickjacking: `frame-ancestors 'none'` | `src/http/middleware.ts:12` | done |
+| 16 | `nosniff`, `Referrer-Policy`, `Permissions-Policy` | `src/http/middleware.ts:13-17` | done |
+| 17 | Authorization | Row 3.4r | done |
+| 18 | Host confusion | Row 3.4a | done |
+| 19 | Abuse by a member: open-game cap, 50 a day, one season a day, 10 voids, 3 exports, body limits, failure limits, kept standings | Rows 3.5b, 3.5c, 3.5h, 3.7c, 3.7g, 3.9a, and §4 row 2 | done |
+| 20 | Shared device: only `private` pages without `no-store` kept; sign-out clears; a page without a session clears kept pages | `public/sw-policy.js:55-61`; `public/app.js:248-267`; `test/browser/smoke.spec.ts` › "sign-out clears every cache", "a page without a session clears the kept pages"; `test/pwa.test.ts` › "cache policy keeps only member pages, as the server marks them" | done |
+| 21 | Downgrade: 503, never a write | Row 3.2b | done |
+| 22 | Privacy: members only; `X-Robots-Tag`; `robots.txt` allows every path, so crawlers read the header | `src/http/middleware.ts:18`; `public/robots.txt`; `test/assets.test.ts` › "robots.txt lets crawlers fetch every page, so they read its noindex" | done (closed in Final: there was no `robots.txt`. Changed 2026-12-26 from disallowing everything; see Review findings) |
+| 23 | Anonymizing removes the name and the player's own reasons | `test/admin-players.test.ts` › "anonymizing clears the reasons the player wrote, and a void reason becomes a placeholder" | done |
+| 24 | Logged: one JSON line per request; errors `{ route, name }`; `HTTPException` not logged | `src/http/middleware.ts:26-85`; `test/middleware.test.ts` (4 tests) | done |
+| 25 | Redacted: bodies, headers, tokens, names, error messages | `test/invites.test.ts` › "invite token never appears in logs"; `test/middleware.test.ts` › "request log contains the route pattern only", "error log carries the route and error name only" | done |
+| 26 | Audit log: admin actions, recovery, re-enroll; not players' game actions | `test/admin-players.test.ts` › "every admin action writes an audit row"; `test/void.test.ts` › "void writes an audit row" | done |
+
+### §5 Test plan
+
+Every case below is a passing test in the 387-test suite or the 29 browser cases.
+
+| # | Case | Test | Status |
+| --- | --- | --- | --- |
+| R1 | Migrations apply in order, recorded in `schema_migrations` | `test/migrations.test.ts` › "applies migrations to an empty database" | done |
+| R2 | Re-running migrations changes nothing | `test/migrations.test.ts` › "re-running migrations is a no-op" | done |
+| R3 | Newer schema: 503 on DO routes, assets served | `test/migrations.test.ts` › "refuses to serve when the database schema is newer than the code" | done |
+| R4 | `/health` | `test/health.test.ts` › "health reports ok, schema version and instance id" | done |
+| R5 | Same compatibility date | `test/config.test.ts` › "docker config and wrangler config share a compatibility date" | done |
+| R6 | Assets: type, ETag, 304 | `test/assets.test.ts` › "serves embedded assets with ETag and 304" | done |
+| R7 | Security headers on every response | `test/middleware.test.ts` › "every response carries the security headers"; `test/worker-entry.test.ts` › "a failing Durable Object still answers with the security headers" | done |
+| R8 | Log line has the route pattern only | `test/middleware.test.ts` › "request log contains the route pattern only" | done |
+| R9 | `robots.txt` (Final) | `test/assets.test.ts` › "robots.txt lets crawlers fetch every page, so they read its noindex" | done (closed in Final) |
+| S1 | Setup refuses an unset, short or repetitive token | `test/setup.test.ts` › "setup refuses when the token is unset or weak" | done |
+| S2 | Wrong token 403, sixth 429, window resets after 15 minutes | `test/setup.test.ts` › "wrong token is 403 and the sixth failure is 429" | done |
+| S3 | The correct token works under the limit | `test/setup.test.ts` › "the correct token works while the failure limit holds" | done |
+| S4 | Setup creates admin, Season 1, rules, session | `test/setup.test.ts` › "setup creates an admin, season 1, default rules and a session" | done |
+| S5 | `/setup` 404 after setup | `test/setup.test.ts` › "setup is 404 once used" | done |
+| S6 | A rotated token reopens setup once; old passkeys and sessions stop | `test/recovery.test.ts` › "rotated token reopens setup once and revokes the chosen player's old passkeys" | done |
+| S7 | Origin pinned from setup; 308 or 403 elsewhere | `test/origin.test.ts` › "origin is pinned from the setup request", "foreign host is redirected or refused" | done |
+| S8 | Docker without `PUBLIC_ORIGIN`, or with `""` | `test/origin.test.ts` › "docker mode with an unset or empty PUBLIC_ORIGIN serves the configuration-error page" | done |
+| W1 | ES256 and RS256 register and sign in | `test/webauthn-registration.test.ts` › "registers a passkey with ES256", "registers a passkey with RS256"; `test/webauthn-authentication.test.ts` › "signs in with ES256", "signs in with RS256" | done |
+| W2 | Wrong origin | Both files › "rejects a wrong origin" | done |
+| W3 | Wrong `rpIdHash` | Both files › "rejects a wrong rpIdHash" | done |
+| W4 | Wrong `type` | Both files › "rejects a wrong type" | done |
+| W5 | Unknown, expired or reused challenge | Both files › "rejects an unknown challenge", "rejects an expired challenge", "rejects a reused challenge" | done |
+| W6 | UP missing | Both files › "rejects a missing UP flag" | done |
+| W7 | UV missing | Both files › "rejects a missing UV flag" | done |
+| W8 | Unsupported alg | `test/webauthn-registration.test.ts` › "rejects an unsupported algorithm"; `test/webauthn-authentication.test.ts` › "a passkey with an unsupported algorithm can't be stored" | done |
+| W9 | Malformed CBOR: truncated, unsupported major type | Both files › "rejects truncated CBOR", "rejects an unsupported CBOR major type"; `test/cbor.test.ts` (12 tests) | done |
+| W10 | Bad signature | `test/webauthn-authentication.test.ts` › "rejects a bad signature" | done |
+| W11 | Unknown credential | `test/webauthn-authentication.test.ts` › "rejects an unknown credential" | done |
+| W12 | Removed player's credential | `test/webauthn-authentication.test.ts` › "rejects a removed player's credential" | done |
+| W13 | Sign-count regression | `test/webauthn-authentication.test.ts` › "rejects sign-count regression" | done |
+| W14 | A passkey replaced during the check (Final) | `test/webauthn-authentication.test.ts` › "rejects a passkey replaced while its assertion was checked" | done (closed in Final) |
+| W15 | Zero sign counts accepted | `test/webauthn-authentication.test.ts` › "accepts zero sign counts" | done |
+| A1 | Expired session redirects to `/signin` | `test/sessions.test.ts` › "expired session redirects to sign-in" | done |
+| A2 | Sign-out deletes the session | `test/sessions.test.ts` › "sign-out deletes the session server-side" | done |
+| A3 | A new session deletes expired ones | `test/sessions.test.ts` › "a new session deletes expired ones" | done |
+| A4 | Removal revokes sessions | `test/admin-players.test.ts` › "removing a player revokes their sessions" | done |
+| A5 | POST without or with a foreign `Origin` | `test/origin.test.ts` › "POST without matching Origin is 403" | done |
+| A6 | Route-table walk | `test/routes.test.ts` › "every route declares an access level", "anonymous requests reach only public routes", "members reach every route except admin routes, and admins reach every route" | done |
+| A7 | `<script>` in a name renders escaped | `test/display-names.test.ts` › "display name with markup renders escaped" | done |
+| I1 | An invite enrolls and signs in | `test/invites.test.ts` › "invite enrolls a new player and signs them in" | done |
+| I2 | Used, expired or revoked invites fail | `test/invites.test.ts` › "invite works once", "expired invite fails", "revoked invite fails" | done |
+| I3 | 21st failure 429; a valid invite still works | `test/invites.test.ts` › "21st failed redemption is 429", "a valid invite works while the failure limit holds" | done |
+| I4 | Invite token in no log line | `test/invites.test.ts` › "invite token never appears in logs" | done |
+| I5 | Re-enroll revokes; the old passkey can't sign in | `test/admin-players.test.ts` › "re-enroll invite revokes old passkeys and sessions", "an old passkey can't sign in after re-enroll" | done |
+| I6 | Promote and demote; the last admin stays | `test/admin-players.test.ts` › "promote and demote admins", "cannot demote or remove the last admin" | done |
+| I7 | Anonymize now or later; the name form refused; no collisions | `test/admin-players.test.ts` › "anonymized player shows as Former player N", "a removed player can be anonymized later", "anonymizing never collides with an existing or invited name"; `test/display-names.test.ts` › "a display name in the form Former player N is rejected" | done |
+| I8 | Anonymizing clears the player's reasons; the database allows only that change to a voided game | `test/admin-players.test.ts` › "anonymizing clears the reasons the player wrote, and a void reason becomes a placeholder"; `test/migrations.test.ts` › "a voided game's reason changes only to the placeholder, once its author is anonymized" | done |
+| I9 | Duplicate by case, width or form; zero-width or bidi | `test/display-names.test.ts` › "duplicate display name differing only in case, width or composed form is rejected", "display name with zero-width or bidi characters is rejected" | done |
+| I10 | Every admin action audited | `test/admin-players.test.ts` › "every admin action writes an audit row" | done |
+| V1 | Win by 2, target 7: the valid and invalid scores | `test/validate.test.ts` › "win by 2, target 7" (each case, "7–7 is invalid: a game can't end in a tie", "100–5 is invalid: scores go up to 99") | done |
+| V2 | Win by 1: 7–6 valid, 8–6 and 8–7 invalid | `test/validate.test.ts` › "win by 1, target 7" | done |
+| V3 | Win by 2, target 1: 2–0 valid | `test/validate.test.ts` › "2–0 is valid" | done |
+| V4 | Points mode, N = 3: the four cases | `test/validate.test.ts` › "a player with 2 points and 1 sink is invalid", "9–5 with a sink on the winning team is valid", "9–5 without a sink is invalid", "10–5 with a sink is invalid" | done |
+| V5 | Ends-game mode: the six cases | `test/validate.test.ts` › "3–6 with one sink by team A is valid, and A is the winner", "6–6 with one sink is valid", "7–5 with a sink by the leader is invalid: the game was already over", "one sink by each team is invalid", "two sinks by the same team are invalid", "no sinks falls back to the tally rule" | done |
+| V6 | Tally ignores sinks | `test/validate.test.ts` › "tally mode ignores sinks" | done |
+| V7 | Points must add up | `test/validate.test.ts` › "points must sum to team score" | done |
+| V8 | Duplicate, fewer than 4, non-participant submitter, removed player | `test/validate.test.ts` › "a duplicate player", "fewer than 4 players", "a submitter who isn't a participant", "a removed player, or an id that is no player's" | done |
+| L1 | Submit: pending, submitter confirmed | `test/games.test.ts` › "submit records the submitter's confirmation" | done |
+| L2 | Confirmations 2 and 3 pending; the 4th confirms and counts | `test/lifecycle.test.ts` › "three confirmations leave it pending", "fourth confirmation confirms the game" | done |
+| L3 | Confirming twice | `test/lifecycle.test.ts` › "confirming twice is idempotent" | done |
+| L4 | Non-participant 403 | `test/lifecycle.test.ts` › "non-participant confirm is 403" | done |
+| L5 | Stale revision 409 | `test/lifecycle.test.ts` › "stale revision is 409" | done |
+| L6 | Reject, then an edit clears confirmations and bumps the revision | `test/lifecycle.test.ts` › "reject makes it disputed", "edit clears confirmations and bumps revision" | done |
+| L7 | Only the submitter edits or withdraws | `test/lifecycle.test.ts` › "only the submitter edits or withdraws" | done |
+| L8 | Pending at `expires_at − 1 ms`, expired at `expires_at` | `test/lifecycle.test.ts` › "expires exactly at expires_at" | done |
+| L9 | Confirming expired or withdrawn: 409 | `test/lifecycle.test.ts` › "confirming an expired or withdrawn game is 409" | done |
+| L10 | 11th open game 429 | `test/games.test.ts` › "11th open game is 429" | done |
+| L11 | Daily cap: 51st 429, refusals don't count, per player, lifts at midnight, a clock turned back carries on | `test/games.test.ts` › "a player's 51st game recorded in a UTC day is 429 and writes nothing", "a player's 51st edit in a UTC day is 429, on the edit form, and writes nothing", "a refused recording or edit doesn't count toward the daily cap", "the daily cap is per player", "the daily cap lifts at midnight UTC", "a clock turned back across midnight UTC carries on the daily count" | done |
+| L12 | A rules change keeps a pending game's `rules_id`; an edit revalidates | `test/rules.test.ts` › "pending game keeps its rules_id"; `test/lifecycle.test.ts` › "edit revalidates against current rules" | done |
+| L13 | Void: reason needed, leaves standings, audited; non-confirmed 409 | `test/void.test.ts` › "void requires a reason", "voided game leaves standings", "void writes an audit row", "voiding a non-confirmed game is 409" | done |
+| L14 | Void (S12): blank reasons, members refused, the page, admins only, 10 a day and its edges | `test/void.test.ts` › "a void reason is at most 200 characters and has no control or bidi characters", "members cannot void", "a voided game shows as voided, with who voided it, when and why", "the game page offers a void only to admins, on a confirmed game", "voids beyond the day's bound are refused", "a refused void doesn't count toward the day's", "voiding opens again at midnight UTC", "turning the clock back doesn't restart the day's void count" | done |
+| T1 | Elo zero-sum; ±16 between equal teams | `test/standings.test.ts` › "elo is zero-sum", "equal teams move by exactly 16" | done |
+| T2 | Confirmation order doesn't matter | `test/standings.test.ts` › "confirmation order does not change ratings" | done |
+| T3 | Voided, expired, withdrawn, pending excluded | `test/standings.test.ts` › "only confirmed games count" | done |
+| T4 | Pairs at 3, unordered | `test/players.test.ts` › "pairs appear only at 3 games", "pair order is irrelevant" | done |
+| T5 | Partners and opponents on a fixture | `test/players.test.ts` › "partner and opponent tables match the fixture" | done |
+| T6 | A season starts everyone at 1000 | `test/seasons.test.ts` › "new season resets elo to 1000" | done |
+| T7 | Submitted in Season 1, confirmed in Season 2, counts in Season 1 | `test/seasons.test.ts` › "game submitted in season 1 and confirmed in season 2 counts in season 1" | done |
+| T8 | All time covers every season | `test/seasons.test.ts` › "all time spans seasons" | done |
+| T9 | Seasons (S11): edits keep the season; members refused; row and audit; names 400 or 409; one a day and its edges; the picker; links; unknown `?season=` 404 with no pass; starting clears both caches; rows read per period; the pinned pass over two seasons | `test/seasons.test.ts` (16 tests); `test/migrations.test.ts` › "starting a season clears the kept pass and the Elo histories"; `test/standings.test.ts` › "standings are recomputed only when the confirmed games change", "the kept pass is pinned to TALLY_VERSION" | done |
+| T10 | 5,000 games within the CPU budget | `test/standings.test.ts` › "5,000 games render within budget" | done |
+| T11 | Repeat views read bounded rows, also after eviction; confirm, void and import pass again; open games don't | `test/standings.test.ts` › "standings are recomputed only when the confirmed games change" | done |
+| T12 | The kept pass shown; another `TALLY_VERSION` or a malformed one passed over; the output pinned | `test/standings.test.ts` › "the page shows the kept pass", "the page passes again over a pass other code kept", "a malformed kept pass is passed over again", "the kept pass is pinned to TALLY_VERSION" | done |
+| T13 | The database guards closed games, REPLACE and the rowid aliases | `test/migrations.test.ts` › "a confirmed or voided game keeps its players and is never deleted", "the games tables refuse rows that break the game lifecycle" | done |
+| T14 | S10: every member and admin GET bounded; history checks; last 20 games through `game_players_player` | `test/standings.test.ts` › "standings are recomputed only when the confirmed games change", "the player page shows the kept history", "a malformed kept history is passed over again", "a kept pass is reused whatever ids the players have", "a kept history is reused whatever times the games have"; `test/migrations.test.ts` › "a player's last 20 games read only those games" | done |
+| P1 | `sw.js` no-cache, scope | `test/pwa.test.ts` › "sw.js is served no-cache" | done |
+| P2 | Cache policy | `test/pwa.test.ts` › "cache policy rejects setup, invite, signin, export and non-GET", "cache policy accepts member navigations" | done |
+| P3 | Manifest | `test/pwa.test.ts` › "manifest has the required fields" | done |
+| P4 | Every member page shows the badge | `test/games.test.ts` › "every member page shows the waiting count" (Final: walks every member GET route) | done (closed in Final: two pages were tested) |
+| P5 | Browser: "as of" banner, forms disabled offline, sign-out clears caches, installable | `test/browser/smoke.spec.ts` › "offline, a cached member page shows the 'as of' banner", "write forms are disabled offline", "sign-out clears every cache", "Chrome reports the app installable" | done |
+| P6 | S13: shell served, banner time, insecure context, badge, no-session clear, policy and public-page marks | `test/pwa.test.ts` › "the shell the service worker precaches is all served", "member pages carry the offline banner with the time they were rendered", "auth pages carry the passkeys-need-HTTPS notice, hidden", "cache policy keeps only member pages, as the server marks them", "public pages aren't marked private, so the worker never keeps them"; `test/browser/smoke.spec.ts` › "insecure context shows the passkeys-need-HTTPS page", "the app badge shows the waiting count", "a page without a session clears the kept pages" | done |
+| P7 | The manual checklist is in `docs/self-hosting.md` | `test/distribution.test.ts` › "has the manual PWA checklist". Walked on iOS, with the badge in desktop Chrome, on 2026-12-29. Not walked on Android (§6 Manual, below) | done |
+| E1 | Export tables, no credential fields | `test/export.test.ts` › "export includes every listed table", "export contains no passkey, session, invite, challenge, meta, setup_tokens, stats_cache, history_cache, schema_migrations or user-handle fields" | done |
+| E2 | S14: admins only; the 4th a day 429; dated `private, no-store` attachment | `test/export.test.ts` › "members cannot export", "exports are capped per UTC day, league-wide", "the export downloads as a dated JSON attachment that nothing keeps", "an export another site opens, or a prefetch, is refused and counts for nothing" | done |
+| E3 | The README warns (Final) | `test/distribution.test.ts` › "the README warns that an export is personal data" | done (closed in Final) |
+| E4 | Round trip | `test/import.test.ts` › "export → import → export round-trips" | done |
+| E5 | Imported standings identical, All time and each season | `test/import.test.ts` › "imported standings are identical"; e2e `import` "the standings are full's" | done |
+| E6 | Every refusal listed | `test/import.test.ts`: the refusal tests from "import is refused when the instance already has players" to "an export that would write more rows than an import may is refused", among them "a game without four players, two a side, is refused", "confirmations that disagree with the game's status are refused", "a dispute or void reason not as the app stores it is refused" (bidi), "a timestamp outside 0 to the import time is refused", "season names not as startSeason stores them are refused", "audit targets must name rows in the file, except invites", "an anonymized player's reasons are refused, as anonymizing removes them", "audit actors and details must be as the app writes them"; the file changed between the steps in "a rejected import leaves the database empty" | done |
+| E7 | A refused import leaves the database empty | `test/import.test.ts` › "a rejected import leaves the database empty" | done |
+| E8 | S15: rows counted as written; the first reads counted; challenge before file; old invite entries; 16 KB elsewhere; `rules` guarded | `test/import.test.ts` › "the import writes the rows it counts", "the import counts what the first reads after it write", "the second step checks its challenge before the file", "after an import, the audit log's old invite entries don't name new invites"; `test/routes.test.ts` › "every POST route refuses a body over 16 KB, except the import's"; `test/migrations.test.ts` › "rules rows need points per sink when sinks score points, and never change" | done |
+| B1 | Runs on a scratch container and volume; recovery and import passes; read-only mount; no snapshot on failure | `scripts/browser-test.sh`; `test/browser/playwright.config.ts`; verify step 1 runs all three passes | done |
+| B2 | Each case, in order | `test/browser/smoke.spec.ts` (24), `recovery.spec.ts` (2), `import.spec.ts` (3); all 29 pass, among them the invite and re-enroll fragment checks added in Final | done |
+
+### §6 Verification
+
+| Step | What | Evidence (second run, after the Final changes) | Status |
+| --- | --- | --- | --- |
+| 1 | Lint, typecheck, tests, browser test, zizmor | "Checked 107 files … No fixes applied"; "Tests 387 passed (387)"; 24 + 2 + 3 browser cases passed; zizmor "No findings to report" on `.github/workflows/release.yml` | done |
+| 2 | Bundle, then the image through `docker/compose.scratch.yml` | `wrangler deploy --dry-run` "Total Upload: 423.50 KiB"; image built as project `beerdie-verify` | done |
+| 3 | Fresh volume, throwaway token, non-root | "ok the container runs as 65532:65532" | done |
+| 4 | e2e `full` | "e2e full: passed against http://localhost:8080" | done |
+| 5 | Restart, `after-restart` | "e2e after-restart: passed": instanceId unchanged, the four sessions work, the standings as `full` left them | done |
+| 6 | New token on the same volume, `recover` | "e2e recover: passed" | done |
+| 7 | Fresh volume, `import` | "e2e import: passed" | done |
+| 8 | wrangler dev, token from `--env-file`, secrets from that file alone | "e2e full: passed against http://localhost:8787"; `scripts/verify.sh:183-187` fails otherwise | done |
+| 9 | Stop everything | "verify: every step passed"; afterwards no container, volume, wrangler or workerd left running | done |
+
+### §6 Manual (before archiving)
+
+The user ran these from 2026-12-27 to 2026-12-31, on a test Cloudflare account ("the test
+Worker"), the copy its Deploy button made ("the test copy") and their own devices. Neither
+the test Worker's address nor the copy's name is recorded. Decided with the user in Final
+(2026-12-25): these don't block Final. The spec is archived after v0.1.1, once M8 has run.
+
+| # | Check | Date | Evidence | Status |
+| --- | --- | --- | --- | --- |
+| M1 | Deploy button on a test Cloudflare account | 2026-12-27 | Workers Builds log: "Cloning seed repository… Overwriting files… Pushing to destination". The copy has none of this repo's history | pass |
+| M2 | The Deploy page prompts for `SETUP_TOKEN` | 2026-12-27 | Seen by the user | pass |
+| M3 | The build on Workers Builds' default toolchain | 2026-12-27 | "Detected the following tools from environment: npm@10.9.2, nodejs@24.22.1". Only an `EBADENGINE` warning (`>=26`); the build and deploy completed (F4) | pass |
+| M4 | `e2e.mjs --phase full` against the test Worker | 2026-12-27 | Run by the user | pass |
+| M5 | The first release | 2026-12-27 | `v0.1.0`, annotated, on `77ed3e4` (main). Release run `52180258701` succeeded in 1m21s. `ghcr.io/beerdie-app/beerdie-app:0.1.0` is `sha256:280ddeab83cca690ccaee429f12a832926e59695e0f864838c95b2945173f9f7`. The package was created private, and the user made it public (F8). Afterwards `docker buildx imagetools inspect` read it with an empty `DOCKER_CONFIG` | pass |
+| M6 | `gh attestation verify` on that image, with `docs/self-hosting.md`'s flags | 2026-12-27 | Run by the user | pass |
+| M7 | The first Cloudflare update resets the copy to `v0.1.0` | 2026-12-28 | Before the reset, `git diff --stat v0.1.0 HEAD` in the copy listed `package.json` and `wrangler.jsonc` (the Deploy flow's renames), and `.github/workflows/release.yml`, which the copy lacked (F1). Build log: "Failed to match Worker name… Overriding using the CI provided Worker name", then the upload and a new version (F2). `--phase health` before and after: `instanceId` and `schemaVersion` unchanged. Actions were off in the copy. The push used an account with the `workflow` scope. The force push closed Dependabot's pull requests (F3) | pass |
+| M8 | A later update fast-forwards the copy to the next release | — | Needs v0.1.1. The same build tries `NODE_VERSION=26` on the test Worker (F4) | open |
+| M9 | Cloudflare Tunnel: `--phase health`, then setup and a passkey through it | 2026-12-31 | Reported by the user. The published `0.1.0` image, pulled from GHCR, with `docs/self-hosting.md`'s steps as written | pass |
+| M10 | Tailscale Serve: the same | 2026-12-31 | Reported by the user, as M9 | pass |
+| M11 | The PWA checklist on iOS: passkeys, install, offline, plain HTTP, badge | 2026-12-29 | Reported by the user | pass |
+| M12 | The PWA checklist on Android | — | No device, so not run (the user's decision, 2026-12-29). Two questions stay open: whether Google Password Manager passkeys and **Install app** work, and the Chrome-on-Android badge, where sources disagree | not run |
+| M13 | The badge in desktop Chrome | 2026-12-29 | Reported by the user | pass |
+| M14 | A custom domain added in the dashboard survives an update (F10) | — | The test account has no zone, and moving nameservers can take 48 hours (the user's decision, 2026-12-28). The docs say to check after each update | not run |
+| M15 | Follow-up: does Dependabot open new pull requests in the copy with Actions off, and do preview builds build them? | by 2027-01-04 | Its schedule is weekly. Preview builds stay on in the test Worker until then, to find out (F3, F9) | open |
+| M16 | Follow-up: does Workers Builds ever open the rename pull request its log mentions? | — | None by 2026-12-31 (F2) | open |
+
+### Manual verification findings
+
+From the runs above. Each was planned with the user (2026-12-28 to 2026-12-31) and handled
+on `fix/final-verification` for v0.1.1, unless marked open.
+
+- **F1: the Deploy copy leaves out `.github/workflows/`, and the first reset brings
+  `release.yml` back.** Then a `v*` tag in a copy or a fork would publish an image to that
+  repository's GHCR. Every job now carries `if: github.repository ==
+  'beerdie-app/beerdie-app'`. The docs say the reset adds the file, give
+  `gh auth refresh -s workflow` for a refused push and `-r workflow` once it's done, and say
+  to turn off Actions in the copy.
+- **F2: Workers Builds deploys to the connected Worker after the reset (confirmed).** It
+  warns on every build and says it may open a pull request to rename the Worker. The docs
+  call the warning expected, say to close such a pull request unmerged, and say to reset
+  again if `--ff-only` later refuses. Whether the pull request ever comes is M16.
+- **F3: Dependabot's config comes with the copy, and it opens pull requests there.** The
+  docs say to close them unmerged. Whether more come with Actions off is M15.
+- **F4: leagues build on Node 24 and npm 10, not the tested 26 and 11.** The build works.
+  But npm 10 runs the install scripts npm 11 skips (Low 4, below). v0.1.1 keeps Node 24,
+  and the docs call `EBADENGINE` expected (decided 2026-12-31). The trial in M8 decides on
+  a `.node-version` of 26.
+- **F5: `workers_dev` and `preview_urls` were unset, so every deploy warned.**
+  `wrangler.jsonc` sets them to `true` and `false` (decided 2026-12-29). Neither changes
+  behaviour (§3.10).
+- **F6: the image is published.** `docker-compose.yml` no longer says to build first
+  "until the first release", and its tag moves to `0.1.1` for this release.
+- **F7: these results**, recorded here (this table, rows 3.10a–e and P7).
+- **F8: the first release's GHCR package was private,** so no Docker league could pull
+  it without signing in. A one-time setting, done by the user on 2026-12-27. The release
+  workflow's header and §3.10 record it.
+- **F9: preview builds in a league's copy run unreviewed branches next to the deploy
+  token,** which can change every Worker, KV namespace and R2 bucket in the account. The
+  docs say to clear **Enable Preview Builds** right after the deploy, before setup
+  (decided 2026-12-29, moved earlier after the review below). §4, trust boundary 7 has
+  the details.
+- **F10: does an update keep a custom domain added in the dashboard?** Cloudflare doesn't
+  say, and it wasn't tried (M14). If one is dropped, the league is down, but nothing is
+  lost: adding the same domain back restores it. The docs say to check the domain after
+  each update. Open.
+
+### Review findings
+
+The `security-reviewer` subagent reviewed everything the spec produced (`57016d6..HEAD`)
+and found nothing Critical or High.
+
+- **Medium: anonymous `POST /signin/options` can use up the day's rows written.** Each
+  call writes about 4 rows, so about 25,000 requests stop every write in the league until
+  midnight UTC. Already tracked in #18, which names the anonymous caller and lists
+  stateless challenges as an option. Not built here: it needs a slice of its own. The
+  review recommends #18's option 2, stateless HMAC challenges recorded as used only after
+  a valid assertion, over a global window, which would let one script lock everyone out
+  of signing in. It also notes that open invites have no cap, and that `nameTaken` and
+  `listOpenInvites` (`src/auth/invites.ts:96-110,220-245`) read every open invite, so an
+  admin's invite loop grows each later invite's and admin page's reads. Both points went
+  to #18 as a comment.
+- **Low 1: the sign-in recheck could take a passkey re-enroll had just created for the
+  one that signed.** It found the passkey again by its row id, which SQLite reuses after
+  a delete. **Fixed in Final**: the recheck also matches the credential id
+  (`src/auth/signin.ts:103-114`). Test: `test/webauthn-authentication.test.ts` › "rejects a
+  passkey replaced while its assertion was checked", which stages the re-enrollment
+  during the signature check and failed before the fix.
+- **Low 2: invite and re-enroll tokens stayed in the address bar and the tab's history.**
+  **Fixed in Final** for those two (`public/app.js:172-182`; §3.4). The browser test checks
+  that the URL has no fragment once the page loads, and failed before the fix. The
+  browser's own history list still keeps the link as it was opened, which no page can
+  change (see the second review below).
+- **Low 3: the agent deny list misses credential files this toolchain creates in the home
+  directory** (wrangler's login token, cloudflared's certificate, and the Docker, npm,
+  git and netrc credential files). Not changed: `.claude/**` is a person's edit.
+- **Low 4: four toolchain packages have install scripts** (esbuild, fsevents, workerd).
+  No change: npm 11 skips them, here and in the release job (Node 26). An explicit
+  `npm ci --ignore-scripts` in the workflow would be a person's edit. The manual Deploy
+  run (F4, above) found a gap: a Cloudflare league's own builds use Workers Builds'
+  npm 10, which runs them. Clearing **Enable Preview Builds** (F9) keeps unreviewed
+  branches out of those builds. Whether leagues move to Node 26 waits for the trial in M8.
+- **Proposed rule** for `.claude/claude-security-guidance.md`: a check repeated in a
+  transaction after an await finds its row by a key that is never reused, not by the
+  rowid of a table that deletes rows. Not added: `.claude/**` is a person's edit, and the
+  file is about 16 characters under the security-guidance plugin's cap, so the rule has to
+  replace text.
+- **Accepted risk, restated:** while `/setup` is open, guessing the token is limited only
+  by its strength (§3.4). Leagues must use `openssl rand`.
+
+A second `security-reviewer` pass covered the Final changes themselves. It found nothing
+Critical, High or Medium. It confirmed the sign-in recheck is now correct, that its test
+stages the race rather than passing vacuously, and that no other recheck after an await in
+`src/auth/` finds a row by a reusable id.
+
+- **Low: the fragment change was first described as keeping the link off the device.**
+  `history.replaceState` changes the address bar and the tab's back/forward history only.
+  The browser's history list keeps `/invite#<token>` as opened. On a shared device, its
+  suggestions could offer the next person a link that wasn't finished. **Fixed in Final**:
+  the `app.js` comment and §3.4 now say so, and that such a link should be revoked.
+- **Low: `robots.txt` with `Disallow: /` stops crawlers from seeing `noindex`.** A crawler
+  that obeys it never fetches a page, so it never reads `X-Robots-Tag`. A URL that a
+  public page links to can then be listed with no content. **Fixed in Final**
+  (2026-12-26), decided with the user: `robots.txt` allows every path, so the header,
+  which every response carries, does the job. §4 is changed to match. Given up: crawlers
+  that obey `robots.txt` but not the header may fetch the public pages, which name no
+  league or player. Test: `test/assets.test.ts` › "robots.txt lets crawlers fetch every
+  page, so they read its noindex", which failed against the old file.
+- **Noted:** the README's export paragraph now names the dispute and void reasons and the
+  audit log as well as names and results (`README.md:13-16`).
+- **Optional hardening, not done:** the sign-in recheck could also match `player_id` and
+  the public key, so it relies on nothing about how SQLite hands out row ids.
+
+A third `security-reviewer` pass covered the v0.1.1 changes from the manual run
+(2026-12-31). It found nothing Critical, High or Medium. It confirmed the repository guard:
+a skipped `build` skips the jobs that need it, `github.repository` is the repository's own
+name, and the build's `npm test` fails on a workflow without the guard. It also confirmed
+that `.claude/rules/ci.md` still holds and that nothing about the test Worker or the test
+copy is disclosed.
+
+- **Low: the docs understated the build token.** It can change every Worker, KV namespace
+  and R2 bucket in the account, not only the league. **Fixed**: the docs and §4 say so,
+  per Cloudflare's Workers Builds configuration page.
+- **Low: clearing preview builds came after setup,** leaving the first Dependabot branches
+  a window. **Fixed**: it's now the first thing after the deploy, with turning off Actions
+  and closing any open Dependabot pull requests. A test checks the order.
+- **Low: `gh auth refresh -s workflow` leaves the scope on the token.** **Fixed**: the
+  docs add `gh auth refresh -r workflow` once the push is done.
+- **Low, not changed: "a Preview itself exposes nothing" (§4).** The review thought a
+  preview build uploads a version of the same Worker, sharing its secrets and Durable
+  Object. Cloudflare's pages (read 2026-12-31) say otherwise. A Preview gets its own
+  secrets and its own Durable Object namespace and storage, and the default command is
+  `npx wrangler preview`. §4 now quotes them.
+- **Noted:** the `wrangler.jsonc` comment said a dashboard change wouldn't come back. With
+  `workers_dev: true` it's the reverse: each deploy turns workers.dev back on, which host
+  pinning makes harmless. **Fixed** in the comment, and §3.10 and the docs now say that
+  workers.dev stays on and redirects.
+- **Proposed rule** for `.claude/claude-security-guidance.md`: every job in
+  `.github/workflows/` with a write permission carries the repository guard. Not added:
+  `.claude/**` is a person's edit.

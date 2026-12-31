@@ -170,9 +170,16 @@ function ceremonyForm(form, ceremony) {
 }
 
 // An invite link carries its token in the fragment, which the browser never sends to the
-// server (SPEC.md §3.4). Copied into the form, it is posted with the other fields.
-for (const input of document.querySelectorAll("input[data-from-fragment]")) {
+// server (SPEC.md §3.4). Copied into the form, it is posted with the other fields. Then it
+// leaves the address bar and the tab's back/forward history, so it can't be read or copied
+// from there. The browser's history list still keeps the link as it was opened. Retrying
+// in the form still works; a reload needs the link.
+const fragmentInputs = document.querySelectorAll("input[data-from-fragment]");
+for (const input of fragmentInputs) {
   /** @type {HTMLInputElement} */ (input).value = window.location.hash.slice(1);
+}
+if (fragmentInputs.length > 0 && window.location.hash !== "") {
+  history.replaceState(null, "", window.location.pathname + window.location.search);
 }
 
 for (const form of document.querySelectorAll("form[data-webauthn]")) {

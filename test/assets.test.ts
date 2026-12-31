@@ -31,3 +31,13 @@ it("serves embedded assets with ETag and 304", async () => {
   expect(head.headers.get("etag")).toBe(etag);
   expect(await head.text()).toBe("");
 });
+
+// SPEC.md §4 "Privacy": nothing is for search engines, and X-Robots-Tag on every response
+// says so. A crawler sees that header only on a page it may fetch, so robots.txt allows
+// every path. Served as a static asset, so a crawler's fetch never reaches the League.
+it("robots.txt lets crawlers fetch every page, so they read its noindex", async () => {
+  const response = await exports.default.fetch("https://beerdie.test/robots.txt");
+  expect(response.status).toBe(200);
+  expect(response.headers.get("content-type")).toBe("text/plain; charset=utf-8");
+  expect(await response.text()).toBe("User-agent: *\nDisallow:\n");
+});

@@ -1,10 +1,15 @@
 // SPEC.md §5 "WebAuthn": sign-in with a discoverable passkey. Every check the server makes
 // on an assertion has a test that breaks only that check.
+import { runInDurableObject } from "cloudflare:test";
 import { expect, it } from "vitest";
+import { finishSignIn } from "../src/auth/signin";
+import { type RegisteredCredential, WebAuthnError } from "../src/auth/webauthn";
+import { insertPasskey, revokeCredentials } from "../src/players";
 import {
   DAY,
   freshLeague,
   jsonPost,
+  leagueContext,
   MINUTE,
   ORIGIN,
   randomToken,
@@ -360,6 +365,47 @@ it("rejects a removed player's credential", async () => {
   const options = await signinOptions(league);
   const credential = await authenticator.authenticate(options, { origin: ORIGIN });
   await expectRejected(await verify(league, credential), "removed player or revoked passkey");
+});
+
+// Other requests run while the assertion's signature is checked. A re-enrollment that lands
+// then deletes Ada's passkey and inserts her new device's, and SQLite gives the new row the
+// old one's id: the recheck must not take it for the passkey that signed.
+it("rejects a passkey replaced while its assertion was checked", async () => {
+  const authenticator = new SoftAuthenticator();
+  const league = await registered(authenticator);
+  const options = await signinOptions(league);
+  const credential = await authenticator.authenticate(options, { origin: ORIGIN });
+  const { publicKey } = (await crypto.subtle.generateKey(
+    { name: "ECDSA", namedCurve: "P-256" },
+    true,
+    ["sign", "verify"],
+  )) as CryptoKeyPair;
+  const newDevice: RegisteredCredential = {
+    id: crypto.getRandomValues(new Uint8Array(16)),
+    alg: -7,
+    publicKeyJwk: (await crypto.subtle.exportKey("jwk", publicKey)) as JsonWebKey,
+    signCount: 0,
+  };
+
+  await runInDurableObject(league.stub, async (instance, state) => {
+    const { sql } = state.storage;
+    const passkeyIds = () => sql.exec<{ id: number }>("SELECT id FROM passkeys").toArray();
+    const [old] = passkeyIds();
+    const signingIn = finishSignIn(leagueContext(instance, state), ORIGIN, credential);
+    // Runs before signingIn resumes: what a re-enrollment writes (src/auth/invites.ts).
+    state.storage.transactionSync(() => {
+      revokeCredentials(sql, 1);
+      insertPasskey(sql, 1, newDevice, instance.now());
+    });
+    expect(passkeyIds()).toEqual([old]);
+    const error = await signingIn.then(
+      () => null,
+      (thrown: unknown) => thrown,
+    );
+    expect(error).toBeInstanceOf(WebAuthnError);
+    expect((error as Error).message).toBe("removed player or revoked passkey");
+  });
+  expect(await league.query("SELECT player_id FROM sessions")).toEqual([]);
 });
 
 it("rejects a user handle that is not the credential's player", async () => {

@@ -164,6 +164,8 @@ test("the invitee opens the link, creates a passkey and is signed in", async ({ 
   try {
     const options = nextRequest(bo.page, "/invite/options");
     await bo.page.goto(inviteLink);
+    // Once app.js has read the token, it leaves the address bar and the history entry.
+    await expect(bo.page).toHaveURL("/invite");
     await bo.page.getByRole("button", { name: "Create passkey and join" }).click();
     // The token travels in the body, read from the fragment by app.js, never in a URL.
     const request = await options;
@@ -214,6 +216,7 @@ test("a re-enroll link gives a player's new device a passkey", async ({ browser 
   const bo = await deviceWithPasskeys(browser, BASE_URL, errors);
   try {
     await bo.page.goto(link);
+    await expect(bo.page).toHaveURL("/invite");
     await bo.page.getByRole("button", { name: "Create passkey and join" }).click();
     await expect(bo.page).toHaveURL("/");
     await expect(bo.page.getByText("Signed in as Bo.")).toBeVisible();
