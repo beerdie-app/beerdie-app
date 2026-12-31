@@ -5,7 +5,7 @@
 # as new as compatibility_date in wrangler.jsonc and docker/config.capnp. It is a
 # multi-arch index (amd64, arm64), and this file runs nothing, so the release builds both
 # without emulation (.github/workflows/release.yml).
-FROM cloudflare/workerd:1.20261216.1@sha256:5e95d9e36feef21d84d0d161d736941a5f319a32a1b1f9b17dc1821e41e06570
+FROM cloudflare/workerd:1.20261217.1@sha256:21173d88ca2c990bfc90e8fa5e3d12ce9d782d6af1811f0a4e5f262adf6d622d
 
 # Root-owned and read-only to the runtime user.
 COPY dist/index.js docker/config.capnp /app/
